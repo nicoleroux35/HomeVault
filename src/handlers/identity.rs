@@ -395,9 +395,16 @@ pub async fn handle_rescue_email_set(
             .bind(&username)
             .execute(&*state.db.pool())
             .await;
-        return ResponseHelper::json_error(format!(
-            "the code could not be sent: {e}. Check the e-mail settings under Notifications."
-        ));
+        // The transport's own sentence ("Send error: msmtp not found: No such
+        // file or directory (os error 2)") is English, names a binary and a
+        // kernel errno: it belongs in the log, not in a French card. The API
+        // answers one actionable sentence, which `serverMessages.ts` turns
+        // into the reader's language.
+        tracing::warn!(error = %e, "rescue e-mail delivery failed");
+        return ResponseHelper::json_error(
+            "The code could not be sent. Check the e-mail settings under Settings › Notifications."
+                .to_string(),
+        );
     }
 
     crate::events::log_event(format!(

@@ -29,6 +29,7 @@
  * ============================================================================= */
 
 import { test, expect, type Page, type APIRequestContext } from '@playwright/test';
+import { HOST_ACCOUNT_SKIP, hostAccountCreationAvailable } from '../hostCapabilities';
 
 const BASE = process.env.BASE_URL || 'http://localhost:8080';
 const ADMIN_USER = process.env.E2E_ADMIN_USER || 'e2eadmin';
@@ -62,6 +63,7 @@ let targetGroup: GroupRow | null = null;
 const NO_HOST_GROUP = 'requires NOPASSWD sudo for groupadd (see TESTING.md)';
 
 test.beforeAll(async ({ playwright }) => {
+  test.skip(!hostAccountCreationAvailable(), HOST_ACCOUNT_SKIP);
   sharedCtx = await playwright.request.newContext({ baseURL: BASE });
   const login = await sharedCtx.post('/api/auth/login', {
     data: { username: ADMIN_USER, password: ADMIN_PASS },

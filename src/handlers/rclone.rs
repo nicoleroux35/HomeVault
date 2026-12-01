@@ -121,6 +121,9 @@ pub struct MountedRemote {
     pub child: Child,
     pub remote: String,
     pub mount_point: String,
+    /// Sub-path inside the remote that was mounted (`Documents`, `Photos/2024`),
+    /// so the mounts table can show it instead of always claiming "root".
+    pub path: Option<String>,
     /// Last bytes rclone wrote on stderr, quoted in a startup failure.
     pub log_tail: Arc<Mutex<String>>,
 }
@@ -1492,7 +1495,7 @@ pub async fn handle_list_mounts(
     }
 
     // Snapshot the mounts this process owns (and reap the dead ones).
-    let tracked: HashMap<String, (String, Option<u32>)> = {
+    let tracked: HashMap<String, (String, Option<String>, Option<u32>)> = {
         let mut registry = MOUNTS.lock().await;
         let points: Vec<String> = registry.keys().cloned().collect();
         let mut owned = HashMap::new();
@@ -1500,7 +1503,7 @@ pub async fn handle_list_mounts(
             let alive = registry
                 .get_mut(&point)
                 .and_then(|entry| match entry.child.try_wait() {
-                    Ok(None) => Some((entry.remote.clone(), entry.child.id())),
+                    Ok(None) => Some((entry.remote.clone(), entry.path.clone(), entry.child.id())),
                     Ok(Some(status)) => {
                         tracing::warn!(
                             "rclone mount of '{}' at {} exited ({})",
@@ -1553,14 +1556,18 @@ pub async fn handle_list_mounts(
             continue;
         }
 
-        let (remote, pid) = match tracked.get(&mount_point) {
-            Some((remote, pid)) => (remote.clone(), *pid),
+        // `path` is the sub-path the mount was started with. The list used to
+        // hardcode `None`, so a mount of `onedrive:Documents` reported
+        // "Racine" (root) — a screen saying the wrong thing about a live mount.
+        let (remote, path, pid) = match tracked.get(&mount_point) {
+            Some((remote, path, pid)) => (remote.clone(), path.clone(), *pid),
             None => (
                 mount_point
                     .split('/')
                     .next_back()
                     .unwrap_or("unknown")
                     .to_string(),
+                None,
                 None,
             ),
         };
@@ -1569,7 +1576,7 @@ pub async fn handle_list_mounts(
         mounts.push(Mount {
             remote,
             mount_point,
-            path: None,
+            path,
             is_active: true,
             pid,
         });
@@ -1578,14 +1585,14 @@ pub async fn handle_list_mounts(
     // A child we own whose mount is gone is a broken mount, not a healthy one:
     // report it inactive so the screen offers "Start" (or "Stop", which kills
     // the child) instead of a mount that silently reads an empty directory.
-    for (mount_point, (remote, pid)) in tracked {
+    for (mount_point, (remote, path, pid)) in tracked {
         if seen.contains(&mount_point) {
             continue;
         }
         mounts.push(Mount {
             remote,
             mount_point,
-            path: None,
+            path,
             is_active: false,
             pid,
         });
@@ -1725,6 +1732,7 @@ pub async fn handle_mount_start(
             child,
             remote: remote.clone(),
             mount_point: mount_point.clone(),
+            path: sub_path.clone(),
             log_tail,
         },
     );
@@ -1890,9 +1898,33 @@ async fn record_sync_history(
     crate::transfer_history::record_transfer(pool, record).await;
 }
 
-async fn run_sync_core(admin_username: &str, req: &SyncRequest) -> SyncOutcome {
-    let mut args = vec!["sync".to_string()];
+/// The rclone subcommand that matches the admin's "delete extra files" choice.
+///
+/// `rclone sync` **always** makes the destination identical to the source, so
+/// it deletes every destination-only file — there is no `--delete` flag on it
+/// (passing one failed the whole transfer with `unknown flag: --delete`). The
+/// old code therefore did the opposite of what it said in both directions:
+/// ticking the box broke the run, and leaving it clear still destroyed the
+/// destination's extra files. `rclone copy` is the inherently non-destructive
+/// direction, and it is what an unchecked box means.
+pub fn rclone_transfer_command(delete: bool) -> &'static str {
+    if delete {
+        "sync"
+    } else {
+        "copy"
+    }
+}
 
+/// Base argv for a transfer: the chosen subcommand plus both paths.
+pub fn rclone_transfer_args(delete: bool, source: &str, destination: &str) -> Vec<String> {
+    vec![
+        rclone_transfer_command(delete).to_string(),
+        source.to_string(),
+        destination.to_string(),
+    ]
+}
+
+async fn run_sync_core(admin_username: &str, req: &SyncRequest) -> SyncOutcome {
     // Determine path types
     let source_type = req.source_type.as_deref().unwrap_or("cloud");
     let dest_type = req.dest_type.as_deref().unwrap_or("cloud");
@@ -1909,12 +1941,7 @@ async fn run_sync_core(admin_username: &str, req: &SyncRequest) -> SyncOutcome {
         return SyncOutcome::failed("Destination is required");
     }
 
-    args.push(source.clone());
-    args.push(dest.clone());
-
-    if req.delete {
-        args.push("--delete".to_string());
-    }
+    let mut args = rclone_transfer_args(req.delete, &source, &dest);
 
     if req.dry_run {
         args.push("--dry-run".to_string());
@@ -1958,65 +1985,79 @@ async fn run_sync_core(admin_username: &str, req: &SyncRequest) -> SyncOutcome {
     let output =
         run_timed_async_result(rclone_command().args(&args), RCLONE_TRANSFER_TIMEOUT).await;
 
+    // A "copy" leaves destination-only files alone by design, so a one-way
+    // content check still proves the source arrived intact. A dry run moves
+    // nothing and has nothing to prove — running a check for it is what used
+    // to launch a bare `rclone` and report every preview as a failure.
+    let check_args = rclone_check_args(&source, &dest, req.dry_run);
+
     match output {
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
 
             if output.status.success() {
-                // `rclone sync` exiting 0 only means the transfers it planned
-                // succeeded. A second pass reads both sides and proves the
-                // destination really matches, which is the promise a backup
-                // makes.
-                let check = run_timed_async_result(
-                    rclone_command().args(rclone_check_args(&source, &dest, req.dry_run)),
-                    RCLONE_TRANSFER_TIMEOUT,
-                )
-                .await;
-                match check {
-                    Ok(check) if check.status.success() => {
-                        crate::sse::PROGRESS_MANAGER
-                            .complete_job(&job, "Sync complete and verified");
-                        crate::events::log_event(format!(
-                            "Admin '{}' ran a sync from '{}' to '{}' (verified)",
-                            admin_username, req.source, req.destination
-                        ));
-                        SyncOutcome::ok(&stdout)
-                    }
-                    Ok(check) => {
-                        let reason = String::from_utf8_lossy(&check.stderr).trim().to_string();
-                        crate::sse::PROGRESS_MANAGER.fail_job(&job, &reason);
-                        SyncOutcome::failed(format!(
-                            "Sync finished but the checksum comparison found differences: {reason}"
-                        ))
-                    }
-                    Err(e) => {
-                        crate::sse::PROGRESS_MANAGER.fail_job(&job, &e.to_string());
-                        SyncOutcome::failed(format!(
-                            "Sync finished but verification could not run: {e}"
-                        ))
+                if check_args.is_empty() {
+                    crate::sse::PROGRESS_MANAGER.complete_job(&job, "Preview complete");
+                    SyncOutcome::ok(&stdout)
+                } else {
+                    // The transfer exiting 0 only means the transfers it
+                    // planned succeeded. A second pass reads both sides and
+                    // proves the destination really holds the source, which is
+                    // the promise a backup makes.
+                    let check = run_timed_async_result(
+                        rclone_command().args(&check_args),
+                        RCLONE_TRANSFER_TIMEOUT,
+                    )
+                    .await;
+                    match check {
+                        Ok(check) if check.status.success() => {
+                            crate::sse::PROGRESS_MANAGER
+                                .complete_job(&job, "Transfer complete and verified");
+                            crate::events::log_event(format!(
+                                "Admin '{}' ran a transfer from '{}' to '{}' (verified)",
+                                admin_username, req.source, req.destination
+                            ));
+                            SyncOutcome::ok(&stdout)
+                        }
+                        Ok(check) => {
+                            let reason = String::from_utf8_lossy(&check.stderr).trim().to_string();
+                            crate::sse::PROGRESS_MANAGER.fail_job(&job, &reason);
+                            SyncOutcome::failed(format!(
+                                "Transfer finished but the checksum comparison found differences: {reason}"
+                            ))
+                        }
+                        Err(e) => {
+                            crate::sse::PROGRESS_MANAGER.fail_job(&job, &e.to_string());
+                            SyncOutcome::failed(format!(
+                                "Transfer finished but verification could not run: {e}"
+                            ))
+                        }
                     }
                 }
             } else {
                 crate::sse::PROGRESS_MANAGER.fail_job(&job, &stderr);
-                SyncOutcome::failed(format!("Sync failed: {}", stderr.trim()))
+                SyncOutcome::failed(format!("Transfer failed: {}", stderr.trim()))
             }
         }
         Err(e) => {
             crate::sse::PROGRESS_MANAGER.fail_job(&job, &e.to_string());
             crate::events::log_event(format!(
-                "Admin '{}' — sync from '{}' to '{}' aborted: {}",
+                "Admin '{}' — transfer from '{}' to '{}' aborted: {}",
                 admin_username, req.source, req.destination, e
             ));
-            SyncOutcome::failed(format!("Sync failed: {e}"))
+            SyncOutcome::failed(format!("Transfer failed: {e}"))
         }
     }
 }
 
-/// The argv for the post-sync proof. `--one-way` is correct for a backup: the
-/// destination must contain everything from the source (and `--delete` is
-/// what removes extras, already handled by `sync`). A dry run performs no
-/// copy, so a check would be meaningless.
+/// The argv for the post-transfer proof. `--one-way` is correct for a backup:
+/// the destination must contain everything from the source (destination-only
+/// files are legitimate when the admin left "delete extra files" unchecked,
+/// so the check must not demand a byte-identical tree). A dry run performs no
+/// copy, so a check would be meaningless — and returning an empty argv is not
+/// the same as "skip the check": a caller that still launches it runs a bare
+/// `rclone`, which exits 2 and failed every preview.
 pub fn rclone_check_args(source: &str, destination: &str, dry_run: bool) -> Vec<String> {
     if dry_run {
         return Vec::new();
@@ -2037,6 +2078,13 @@ pub fn sync_verified(ok: bool, dry_run: bool) -> bool {
 }
 
 /// The `SyncRequest` a stored job executes.
+///
+/// `delete` comes from the job's own stored choice, never a hardcoded `false`:
+/// the field used to be pinned to `false` while the transfer always ran
+/// `rclone sync`, which deletes — so every saved run was destructive while the
+/// screen and the docs called it non-destructive. A job created without an
+/// opinion still defaults to `copy` (non-destructive), which is the promise
+/// the docs make.
 fn request_for(job: &SyncJob) -> SyncRequest {
     SyncRequest {
         source_type: Some(job.source_type.clone()),
@@ -2045,7 +2093,7 @@ fn request_for(job: &SyncJob) -> SyncRequest {
         dest_type: Some(job.dest_type.clone()),
         destination: job.destination.clone(),
         dest_path: job.dest_path.clone(),
-        delete: false,
+        delete: job.delete_extras,
         dry_run: false,
         update: true,
         exclude: None,
@@ -2083,6 +2131,12 @@ pub struct CreateSyncJobRequest {
     pub dest_type: String,
     pub destination: String,
     pub dest_path: Option<String>,
+    /// The admin's "delete extra files" choice: `true` runs `rclone sync`,
+    /// `false` (the default) runs `rclone copy` and leaves destination-only
+    /// files alone. Defaulting to `false` keeps every existing caller on the
+    /// non-destructive side.
+    #[serde(default)]
+    pub delete_extras: bool,
     /// `none` (default — a job that only runs on demand), `interval` or `cron`.
     /// ROADMAP 16.4: the server needs a cadence to schedule anything, and a
     /// nightly sync is the whole reason this exists.
@@ -2135,6 +2189,9 @@ pub struct SyncJobView {
     pub last_message: Option<String>,
     /// The next time the scheduler will run this job.
     pub next_run_at: Option<String>,
+    /// The admin's "delete extra files" choice, so the screen can show it and
+    /// the row keeps meaning the same thing after a restart.
+    pub delete_extras: bool,
 }
 
 impl From<SyncJob> for SyncJobView {
@@ -2158,6 +2215,7 @@ impl From<SyncJob> for SyncJobView {
             last_status: job.last_status,
             last_message: job.last_message,
             next_run_at: job.next_run_at,
+            delete_extras: job.delete_extras,
         }
     }
 }
@@ -2207,6 +2265,7 @@ pub async fn handle_create_sync_job(
         schedule_kind,
         interval_minutes: req.interval_minutes,
         cron_expr: req.cron_expr,
+        delete_extras: req.delete_extras,
     };
     if let Err(msg) = job.validate() {
         return Json(ApiResponse::error(&msg));
@@ -2391,6 +2450,7 @@ pub async fn handle_update_sync_job_schedule(
         schedule_kind: kind,
         interval_minutes: req.interval_minutes,
         cron_expr: req.cron_expr.clone(),
+        delete_extras: existing.delete_extras,
     };
     if let Err(msg) = probe.validate_schedule() {
         return Json(ApiResponse::error(&msg));
@@ -2519,7 +2579,7 @@ async fn tick_due(state: &AppStateArc) -> Result<(), String> {
     Ok(())
 }
 
-/// Run copy operation/// Run copy operation
+/// Run copy operation
 pub async fn handle_copy(
     State(state): State<AppStateArc>,
     headers: HeaderMap,
@@ -2529,8 +2589,6 @@ pub async fn handle_copy(
         Ok(u) => u,
         Err(e) => return Json(ApiResponse::error(&e)),
     };
-
-    let mut args = vec!["copy".to_string()];
 
     // Determine path types
     let source_type = req.source_type.as_deref().unwrap_or("cloud");
@@ -2548,20 +2606,17 @@ pub async fn handle_copy(
         return Json(ApiResponse::error("Destination is required"));
     }
 
-    args.push(source.clone());
-    args.push(dest.clone());
-
-    if req.delete {
-        args.push("--delete".to_string());
-    }
+    let mut args = rclone_transfer_args(req.delete, &source, &dest);
 
     if req.dry_run {
         args.push("--dry-run".to_string());
     }
 
-    if req.interactive {
-        args.push("--interactive".to_string());
-    }
+    // `--interactive` is deliberately not passed: this handler runs the
+    // subprocess with stdin closed, so an interactive rclone reads EOF on its
+    // first question and exits 1 without copying anything. The field stays in
+    // the request body for API compatibility but cannot change the outcome;
+    // the confirmation the admin needs is the one the screen already asks for.
 
     // Integrity and resilience (tasklist P1-25): compare checksums instead of
     // size+mtime, and let a flaky remote recover instead of failing the job.
@@ -2600,7 +2655,10 @@ pub async fn handle_copy(
                 Json(ApiResponse::success(stdout.to_string()))
             } else {
                 crate::sse::PROGRESS_MANAGER.fail_job(&job, &stderr);
-                Json(ApiResponse::error(&format!("Copy failed: {}", stderr)))
+                Json(ApiResponse::error(&format!(
+                    "Copy failed: {}",
+                    stderr.trim()
+                )))
             }
         }
         Err(e) => {
@@ -2825,6 +2883,26 @@ pub async fn handle_delete_remote(
     };
 
     let config_path = rclone_config_path();
+
+    // Refuse to delete a remote that is mounted right now: the FUSE child has
+    // already resolved its credentials and keeps serving, so the screen would
+    // lose the remote while the mount silently went on — and the config would
+    // no longer be able to restart it. Same reasoning as "one mount per
+    // directory": the process must not create a state it cannot unwind.
+    {
+        let rails = MOUNTS.lock().await;
+        if let Some(mounted) = rails
+            .values()
+            .find(|entry| entry.remote == name)
+            .map(|entry| entry.mount_point.clone())
+        {
+            drop(rails);
+            return Json(ApiResponse::error(&format!(
+                "Remote '{}' is mounted at {} — unmount it before deleting the remote",
+                name, mounted
+            )));
+        }
+    }
 
     // Read existing config
     let existing_config = match tokio::fs::read_to_string(&config_path).await {
@@ -3345,6 +3423,39 @@ gdrive: /mnt/rclone/vault2 fuse.rclone rw 0 0
         );
     }
 
+    /// `rclone sync` always deletes destination-only files; it has no
+    /// `--delete` flag at all (`unknown flag: --delete`, exit 1). The old code
+    /// passed one whenever the admin ticked "delete extra files", so the box
+    /// broke the run — and leaving it clear still called `sync`, which wiped
+    /// the destination's extra files anyway. Both directions were wrong, and
+    /// the second one is silent data loss.
+    #[test]
+    fn deleting_extra_files_selects_sync_and_leaving_it_clear_copies() {
+        assert_eq!(rclone_transfer_command(true), "sync");
+        assert_eq!(rclone_transfer_command(false), "copy");
+        assert_eq!(
+            rclone_transfer_args(true, "src", "/dst"),
+            vec!["sync", "src", "/dst"]
+        );
+        assert_eq!(
+            rclone_transfer_args(false, "src", "/dst"),
+            vec!["copy", "src", "/dst"]
+        );
+    }
+
+    /// No transfer argv may carry a bare `--delete`: the flag does not exist
+    /// on `sync`, and it would be an unknown flag on `copy` too.
+    #[test]
+    fn no_transfer_argv_contains_the_nonexistent_delete_flag() {
+        for delete in [true, false] {
+            let args = rclone_transfer_args(delete, "remote:photos", "/srv/photos");
+            assert!(
+                !args.iter().any(|arg| arg == "--delete"),
+                "--delete is not a flag of either transfer subcommand: {args:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_rclone_deadlines_are_bounded_and_ordered() {
         // A probe must answer faster than a mount may take to appear, which
@@ -3467,11 +3578,15 @@ gdrive: /mnt/rclone/vault2 fuse.rclone rw 0 0
     }
 
     /// The stored job is replayed through the same request shape the ad-hoc
-    /// endpoint uses, and the recorded state keeps the run's own options (a
-    /// scheduled sync must never gain `--delete` from nowhere).
+    /// endpoint uses, and the recorded state keeps the run's own options.
+    ///
+    /// The `delete` field used to be hardcoded `false` while the transfer
+    /// always ran `rclone sync`, which deletes: every saved run destroyed
+    /// destination-only files while this test asserted the opposite. It now
+    /// reads the job's stored choice, and a job with no opinion still copies.
     #[test]
-    fn a_saved_job_replays_as_a_non_destructive_sync() {
-        let job = SyncJob {
+    fn a_saved_job_replays_its_own_delete_choice() {
+        let mut job = SyncJob {
             id: 7,
             name: "nightly".into(),
             source_type: "cloud".into(),
@@ -3488,6 +3603,7 @@ gdrive: /mnt/rclone/vault2 fuse.rclone rw 0 0
             last_status: None,
             last_message: None,
             next_run_at: None,
+            delete_extras: false,
         };
         let req = request_for(&job);
         assert_eq!(req.source, "gdrive:photos");
@@ -3495,9 +3611,15 @@ gdrive: /mnt/rclone/vault2 fuse.rclone rw 0 0
         assert_eq!(req.destination, "/srv/photos");
         assert_eq!(req.source_type.as_deref(), Some("cloud"));
         assert_eq!(req.dest_type.as_deref(), Some("local"));
-        assert!(!req.delete, "a scheduled sync must never delete by default");
+        assert!(!req.delete, "a saved job without an opinion must copy");
         assert!(!req.dry_run);
         assert!(req.update);
         assert!(req.exclude.is_none());
+
+        job.delete_extras = true;
+        assert!(
+            request_for(&job).delete,
+            "a job the admin marked destructive must stay destructive"
+        );
     }
 }

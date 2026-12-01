@@ -1933,6 +1933,9 @@ pub struct ContainerDetail {
     pub privileged: bool,
     /// Memory limit in bytes (`0` when unlimited).
     pub memory_limit: Option<u64>,
+    /// Memory+swap limit in bytes (`0` means unlimited swap, which is what
+    /// Docker derives from `--memory` alone only when it is not set).
+    pub memory_swap: Option<u64>,
     pub nano_cpus: Option<i64>,
     pub env: Vec<String>,
     pub labels: Vec<(String, String)>,
@@ -2335,10 +2338,31 @@ impl DockerService {
         cpus: Option<&str>,
         restart_policy: Option<&str>,
     ) -> Result<(), DockerError> {
+        let args = Self::update_container_args(memory, cpus, restart_policy, name)?;
+        Self::expect_ok(run_docker(&args, SHORT_TIMEOUT)?)
+    }
+
+    /// The `docker update` argument list, split out so the memory/swap rule is
+    /// testable without a daemon.
+    fn update_container_args<'a>(
+        memory: Option<&'a str>,
+        cpus: Option<&'a str>,
+        restart_policy: Option<&'a str>,
+        name: &'a str,
+    ) -> Result<Vec<&'a str>, DockerError> {
         let mut args = vec!["update"];
         let mut touched = false;
         if let Some(m) = memory.filter(|m| !m.trim().is_empty()) {
             args.push("--memory");
+            args.push(m.trim());
+            // Docker refuses a memory limit on its own for a container whose
+            // swap limit is already finite ("Memory limit should be smaller
+            // than already set memoryswap limit, update the memoryswap at the
+            // same time"), which failed the Limits dialog on any container
+            // created without limits. Setting the swap to the same value keeps
+            // the contract the user reads ("Mémoire (ex : 512m)") — that is the
+            // container's total, no swap on top.
+            args.push("--memory-swap");
             args.push(m.trim());
             touched = true;
         }
@@ -2364,7 +2388,7 @@ impl DockerService {
             ));
         }
         args.push(name);
-        Self::expect_ok(run_docker(&args, SHORT_TIMEOUT)?)
+        Ok(args)
     }
 
     /// Map a successful `docker` [`Output`] to `Ok(())`, else the stderr text.
@@ -2560,6 +2584,7 @@ impl DockerService {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
             memory_limit: num("/HostConfig/Memory").map(|m| m as u64),
+            memory_swap: num("/HostConfig/MemorySwap").map(|m| m as u64),
             nano_cpus: num("/HostConfig/NanoCpus"),
             env,
             labels,
@@ -2661,6 +2686,18 @@ impl DockerService {
         if let Some(mem) = detail.memory_limit.filter(|m| *m > 0) {
             args.push("-m".into());
             args.push(mem.to_string());
+            // Replaying `-m` alone silently changes the ceiling: Docker then
+            // derives a swap of 2 × memory, so a container capped at 128 MiB
+            // came back from "update image" able to use 256 MiB. `MemorySwap`
+            // is the total (memory + swap) the source container really had;
+            // 0 means unlimited, which `--memory-swap -1` expresses.
+            let swap = detail.memory_swap.unwrap_or(0);
+            args.push("--memory-swap".into());
+            args.push(if swap == 0 {
+                "-1".to_string()
+            } else {
+                swap.to_string()
+            });
         }
         if let Some(nano) = detail.nano_cpus.filter(|n| *n > 0) {
             args.push("--cpus".into());
@@ -3197,6 +3234,7 @@ Build Cache     0         0         0B        0B
       "HostConfig": {
         "Privileged": false,
         "Memory": 2147483648,
+        "MemorySwap": 4294967296,
         "NanoCpus": 2000000000,
         "RestartPolicy": {"Name": "unless-stopped"},
         "LogConfig": {"Type": "json-file"},
@@ -3225,6 +3263,7 @@ Build Cache     0         0         0B        0B
         assert_eq!(d.working_dir, "/config");
         assert_eq!(d.restart_policy, "unless-stopped");
         assert_eq!(d.memory_limit, Some(2_147_483_648));
+        assert_eq!(d.memory_swap, Some(4_294_967_296));
         assert_eq!(d.nano_cpus, Some(2_000_000_000));
         assert!(!d.privileged);
         assert_eq!(d.env, vec!["PUID=1000", "TZ=Europe/Paris"]);
@@ -3273,6 +3312,10 @@ Build Cache     0         0         0B        0B
         assert!(joined.contains("-h jellyfin"));
         assert!(joined.contains("-u 1000"));
         assert!(joined.contains("-m 2147483648"));
+        // The swap ceiling is replayed with the memory limit: `-m` alone makes
+        // Docker derive 2 × memory and silently changes what the container may
+        // consume after an "update image".
+        assert!(joined.contains("--memory-swap 4294967296"));
         assert!(joined.contains("--cpus 2.00"));
         assert!(joined.contains("--entrypoint /init"));
 
@@ -3289,6 +3332,44 @@ Build Cache     0         0         0B        0B
         let cmd = args.iter().position(|a| a == "/jellyfin/jellyfin").unwrap();
         assert!(img < cmd, "IMAGE must come before COMMAND: {:?}", args);
         assert_eq!(cmd, args.len() - 1);
+    }
+
+    #[test]
+    fn update_container_args_sets_the_swap_with_the_memory() {
+        // Without `--memory-swap` the daemon refuses the memory alone on a
+        // container whose swap is already finite ("Memory limit should be
+        // smaller than already set memoryswap limit"), which is exactly how
+        // the Limits dialog failed on a container created without limits.
+        let args = DockerService::update_container_args(Some("128m"), None, None, "alpha").unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "update",
+                "--memory",
+                "128m",
+                "--memory-swap",
+                "128m",
+                "alpha"
+            ]
+        );
+    }
+
+    #[test]
+    fn update_container_args_takes_cpu_and_policy_without_memory() {
+        let args = DockerService::update_container_args(None, Some("0.5"), Some("always"), "alpha")
+            .unwrap();
+        assert_eq!(
+            args,
+            vec!["update", "--cpus", "0.5", "--restart", "always", "alpha"]
+        );
+    }
+
+    #[test]
+    fn update_container_args_refuses_an_unknown_policy_or_an_empty_change() {
+        assert!(
+            DockerService::update_container_args(None, None, Some("sometimes"), "alpha").is_err()
+        );
+        assert!(DockerService::update_container_args(Some("  "), Some(""), None, "alpha").is_err());
     }
 
     #[test]

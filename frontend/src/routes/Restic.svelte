@@ -27,7 +27,7 @@
   import { PageLayout, ConfirmDialog, StatCard, SectionCard, EmptyState } from '$lib/components/app';
   import { createConfirmState } from '$lib/utils/confirmDialog.svelte';
   import { notifyError } from '$lib/utils/notify';
-  import { activateOnEnterOrSpace } from '$lib/utils/activateOnEnterOrSpace';
+  import { localizeServerMessage } from '$lib/utils/serverMessages';
   import { cn } from '$lib/utils.js';
   import WindowHeader from '$lib/components/desktop/WindowHeader.svelte';
   import PathField from '$lib/components/theme/PathField.svelte';
@@ -123,6 +123,13 @@
   let resticLoading = $state(true);
   let loadingSnapshots = $state(false);
   let loadingJobs = $state(false);
+  // A refused read must never be rendered as an empty repository: the pane used
+  // to clear `snapshots` and show "No Snapshots — run your first backup" when
+  // the listing failed (a retention prune holding the exclusive lock, an
+  // unreachable backend), which read as *the backups are gone*. The failure is
+  // kept here and rendered as an error with a Retry action instead.
+  let snapshotsError: string | null = $state(null);
+  let jobsError: string | null = $state(null);
   let resticAvailable = $state(false);
   let resticFuse = $state(false);
   let resticVersion = $state('');
@@ -145,6 +152,7 @@
   );
 
   let activeView = $state<'repos' | 'repo-detail' | 'create-repo'>('repos');
+  let editingRepoId = $state<string | null>(null);
   let activeRepoSection: 'snapshots' | 'jobs' | 'schedules' = $state('snapshots');
 
   // Master-detail split — the repo list stays mounted on the left; the
@@ -315,6 +323,7 @@
       loadJobs();
       loadSchedules();
       loadMounts();
+      loadReminders();
     } else {
       loadRepos();
       loadRetentionPolicies();
@@ -386,6 +395,11 @@
     activeView = 'repo-detail';
     activeRepoSection = 'snapshots';
     mountNotice = null;
+    // A failure of the previous repository says nothing about this one.
+    snapshotsError = null;
+    jobsError = null;
+    snapshots = [];
+    backupJobs = [];
     await Promise.all([loadSnapshots(), loadJobs(), loadSchedules(), loadMounts()]);
   }
 
@@ -437,9 +451,14 @@
       const resp = await api.resticListSnapshots(selectedRepo.id);
       if (resp.success && resp.data) {
         snapshots = resp.data;
+        snapshotsError = null;
+      } else {
+        // Keep the previous rows on screen and say what failed: a lock held by
+        // a retention pass is transient, and the list itself is still true.
+        snapshotsError = resp.message || translate('restic.snapshots_failed');
       }
     } catch (e) {
-      snapshots = [];
+      snapshotsError = translate('restic.snapshots_failed');
     }
     loadingSnapshots = false;
   }
@@ -451,9 +470,12 @@
       const resp = await api.resticBackupJobs(selectedRepo.id);
       if (resp.success && resp.data) {
         backupJobs = resp.data;
+        jobsError = null;
+      } else {
+        jobsError = resp.message || translate('restic.jobs_failed');
       }
     } catch (e) {
-      backupJobs = [];
+      jobsError = translate('restic.jobs_failed');
     }
     loadingJobs = false;
   }
@@ -551,6 +573,26 @@
   }
 
   function handleAddRepo() {
+    editingRepoId = null;
+    resetNewRepoForm();
+    activeView = 'create-repo';
+  }
+
+  function handleEditRepo(repo: Repo) {
+    editingRepoId = repo.id;
+    newRepo = {
+      name: repo.name,
+      repository: repo.repository,
+      password: '',
+      source_paths: repo.source_paths.join('\n'),
+      exclude_patterns: repo.exclude_patterns || '',
+      tags: repo.tags || '',
+      snapshot_source: repo.snapshot_source || 'directory',
+      snapshot_pool: repo.snapshot_pool || '',
+      snapshot_dataset: repo.snapshot_dataset || '',
+      snapshot_create_before_backup: repo.snapshot_create_before_backup,
+      retention_policy_id: repo.retention_policy_id || '',
+    };
     activeView = 'create-repo';
   }
 
@@ -560,14 +602,14 @@
       .map(s => s.trim())
       .filter(s => s.length > 0);
 
-    if (sourcePaths.length === 0) {
+    if (!newRepo.snapshot_create_before_backup && sourcePaths.length === 0) {
       return;
     }
 
-    const resp = await api.resticCreateRepo({
+    const payload = {
       name: newRepo.name,
       repository: newRepo.repository,
-      password: newRepo.password,
+      password: newRepo.password || undefined,
       source_paths: sourcePaths,
       exclude_patterns: newRepo.exclude_patterns || undefined,
       tags: newRepo.tags || undefined,
@@ -576,10 +618,14 @@
       snapshot_dataset: newRepo.snapshot_dataset || undefined,
       snapshot_create_before_backup: newRepo.snapshot_create_before_backup,
       retention_policy_id: newRepo.retention_policy_id || undefined,
-    });
+    };
+    const resp = editingRepoId
+      ? await api.resticUpdateRepo(editingRepoId, payload)
+      : await api.resticCreateRepo({ ...payload, password: newRepo.password });
 
     if (resp.success) {
       activeView = 'repos';
+      selectedRepo = null;
       resetNewRepoForm();
       await loadRepos();
     } else {
@@ -588,6 +634,7 @@
   }
 
   function resetNewRepoForm() {
+    editingRepoId = null;
     newRepo = {
       name: '',
       repository: '',
@@ -677,10 +724,14 @@
           (resp.data as any).job_id,
           `${translate('restic.run_backup')} — ${selectedRepo.name}`,
           () => {
-            void loadSnapshots();
-            void loadJobs();
-            void loadStats();
-            void loadReminders();
+            // The progress stream can close a beat before the job row's
+            // `finished_at` is committed: reading the reminders first kept the
+            // "not backed up for — days" banner on screen after a successful
+            // run. Refresh the lists, then the reminders that depend on them.
+            void (async () => {
+              await Promise.all([loadSnapshots(), loadJobs(), loadStats()]);
+              await loadReminders();
+            })();
           }
         );
       }
@@ -729,11 +780,19 @@
 
   async function runCheck() {
     if (!selectedRepo) return;
+    const repoId = selectedRepo.id;
     checkResult = null;
 
-    const resp = await api.resticCheck({ repo_id: selectedRepo.id });
+    const resp = await api.resticCheck({ repo_id: repoId });
     if (resp.success && resp.data) {
       checkResult = resp.data.check;
+      // The endpoint records the verdict on the repository (FIAB-14) so the
+      // card's "Last check" badge is no longer stuck on "Never checked" after
+      // a successful manual check. Re-read the rows and keep the detail pane
+      // pointing at the refreshed object.
+      await loadRepos();
+      const refreshed = repos.find((r) => r.id === repoId);
+      if (refreshed) selectedRepo = refreshed;
     } else {
       notifyError(resp);
     }
@@ -936,39 +995,46 @@
       {#if repos.length === 0}
         <EmptyState data-testid="restic-empty" title={$t('restic.no_repos_title')} description={$t('restic.no_repos_desc')}>
           {#snippet iconSnippet()}<IconArchive size={32} strokeWidth={1.8} />{/snippet}
-          {#snippet action()}<Button variant="primary" data-testid="restic-btn-primary" onclick={() => activeView = 'create-repo'}><IconPlus size={15} /> <span>{$t('restic.add_repository')}</span></Button>{/snippet}
+          {#snippet action()}<Button variant="primary" data-testid="restic-btn-primary" onclick={handleAddRepo}><IconPlus size={15} /> <span>{$t('restic.add_repository')}</span></Button>{/snippet}
         </EmptyState>
       {:else}
         <div class="grid gap-4 [grid-template-columns:repeat(auto-fill,minmax(300px,1fr))]">
           {#each repos as repo}
-            <div data-testid="restic-repo-card" class="rounded-lg bg-card border border-border shadow-[var(--hv-shell-shadow-card)] overflow-hidden cursor-pointer hover:border-[var(--hv-shell-border-strong)]" onclick={() => selectRepo(repo)} onkeydown={(e) => activateOnEnterOrSpace(e, () => selectRepo(repo))} tabindex="0" role="button">
-              <div class="flex items-center gap-3 px-4 pt-4">
-                <span class="grid place-items-center w-8 h-8 rounded-[9px] flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary)]"><IconServer size={20} /></span>
-                <div class="flex-1 min-w-0">
-                  <div data-testid="restic-repo-name" class="text-sm font-bold text-[var(--hv-shell-text-strong)] truncate">{repo.name}</div>
-                  <code class="text-c-xs text-[var(--hv-shell-text-2)] font-[family-name:var(--hv-font-mono)] truncate block">{repo.repository}</code>
+            <div data-testid="restic-repo-card" class="rounded-lg bg-card border border-border shadow-[var(--hv-shell-shadow-card)] overflow-hidden hover:border-[var(--hv-shell-border-strong)]">
+              <!-- The card's own action is a real <button>, and the Delete
+                   action is its *sibling* — a role="button" container with a
+                   nested <button> is a `nested-interactive` violation
+                   (WCAG 2.2 AA; axe `nested-interactive`), which the design
+                   gate rejected on 2026-11-30. -->
+              <button type="button" class="w-full text-left bg-transparent border-none cursor-pointer p-0" onclick={() => selectRepo(repo)}>
+                <div class="flex items-center gap-3 px-4 pt-4">
+                  <span class="grid place-items-center w-8 h-8 rounded-badge flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]"><IconServer size={20} /></span>
+                  <div class="flex-1 min-w-0">
+                    <div data-testid="restic-repo-name" class="text-sm font-bold text-[var(--hv-shell-text-strong)] truncate">{repo.name}</div>
+                    <code class="text-c-xs text-[var(--hv-shell-text-2)] font-[family-name:var(--hv-font-mono)] truncate block">{repo.repository}</code>
+                  </div>
+                  <span class={cn(badge, repo.snapshot_source === 'snapshot' ? 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]' : 'bg-[var(--hv-shell-border-soft)] text-[var(--hv-shell-text-2)]')}>{repo.snapshot_source === 'snapshot' ? $t('restic.snapshot_mode_snapshot') : $t('restic.snapshot_mode_directory')}</span>
                 </div>
-                <span class={cn(badge, repo.snapshot_source === 'snapshot' ? 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]' : 'bg-[var(--hv-shell-border-soft)] text-[var(--hv-shell-text-2)]')}>{repo.snapshot_source === 'snapshot' ? $t('restic.snapshot_mode_snapshot') : $t('restic.snapshot_mode_directory')}</span>
-              </div>
-              <div class="px-4 py-3 flex flex-col gap-1.5">
-                <div class="flex items-start justify-between gap-2 text-sm"><span class="text-xs text-[var(--hv-shell-text-2)]">{$t('restic.source_label')}</span><span class="font-semibold text-[var(--hv-shell-text-strong)] text-right">{repo.source_paths.join(', ') || $t('restic.not_configured')}</span></div>
-                {#if repo.tags}<div class="flex items-center justify-between gap-2 text-sm"><span class="text-xs text-[var(--hv-shell-text-2)]">{$t('restic.tags_label')}</span><span class="font-semibold text-[var(--hv-shell-text-strong)]">{repo.tags}</span></div>{/if}
-                <div class="flex items-center justify-between gap-2 text-sm" data-testid="restic-last-check">
-                  <span class="text-xs text-[var(--hv-shell-text-2)]">{$t('restic.last_check_label')}</span>
-                  {#if repo.last_check_ok === true}
-                    <span class={cn(badge, 'bg-[var(--hv-success-bg)] text-[var(--hv-success)]')} title={repo.last_check_at || ''}>{$t('restic.last_check_verified')}</span>
-                  {:else if repo.last_check_ok === false}
-                    <span class={cn(badge, 'bg-[var(--hv-error-bg)] text-[var(--hv-error)]')} title={repo.last_check_error || repo.last_check_at || ''}>{$t('restic.last_check_failed')}</span>
-                  {:else}
-                    <span class={cn(badge, 'bg-[var(--hv-shell-border-soft)] text-[var(--hv-shell-text-2)]')}>{$t('restic.last_check_never')}</span>
+                <div class="px-4 py-3 flex flex-col gap-1.5">
+                  <div class="flex items-start justify-between gap-2 text-sm"><span class="text-xs text-[var(--hv-shell-text-2)]">{$t('restic.source_label')}</span><span class="font-semibold text-[var(--hv-shell-text-strong)] text-right">{repo.source_paths.join(', ') || $t('restic.not_configured')}</span></div>
+                  {#if repo.tags}<div class="flex items-center justify-between gap-2 text-sm"><span class="text-xs text-[var(--hv-shell-text-2)]">{$t('restic.tags_label')}</span><span class="font-semibold text-[var(--hv-shell-text-strong)]">{repo.tags}</span></div>{/if}
+                  <div class="flex items-center justify-between gap-2 text-sm" data-testid="restic-last-check">
+                    <span class="text-xs text-[var(--hv-shell-text-2)]">{$t('restic.last_check_label')}</span>
+                    {#if repo.last_check_ok === true}
+                      <span class={cn(badge, 'bg-[var(--hv-success-bg)] text-[var(--hv-success)]')} title={repo.last_check_at || ''}>{$t('restic.last_check_verified')}</span>
+                    {:else if repo.last_check_ok === false}
+                      <span class={cn(badge, 'bg-[var(--hv-error-bg)] text-[var(--hv-error)]')} title={repo.last_check_error || repo.last_check_at || ''}>{$t('restic.last_check_failed')}</span>
+                    {:else}
+                      <span class={cn(badge, 'bg-[var(--hv-shell-border-soft)] text-[var(--hv-shell-text-2)]')}>{$t('restic.last_check_never')}</span>
+                    {/if}
+                  </div>
+                  {#if repo.last_check_error}
+                    <p class="m-0 text-c-xs text-[var(--hv-error)] break-words" data-testid="restic-last-check-error">{repo.last_check_error}</p>
                   {/if}
                 </div>
-                {#if repo.last_check_error}
-                  <p class="m-0 text-c-xs text-[var(--hv-error)] break-words" data-testid="restic-last-check-error">{repo.last_check_error}</p>
-                {/if}
-              </div>
-              <div class="px-4 pb-4 flex justify-end">
-                <button data-testid="restic-action-danger" class="grid place-items-center w-9 h-9 flex-none rounded-lg border border-[var(--hv-shell-border-strong)] bg-[var(--hv-shell-fill)] text-[var(--hv-shell-text-strong)] cursor-pointer hover:bg-[var(--hv-error-bg)] hover:text-[var(--hv-error)] hv-ic" onclick={(e) => { e.stopPropagation(); deleteRepo(repo); }} title={$t('restic.remove_config_title')} aria-label={$t('restic.remove_config_title')}><IconTrash size={14} /></button>
+              </button>
+              <div class="px-4 pb-4 flex justify-end gap-2">
+                <button data-testid="restic-action-danger" class="grid place-items-center w-9 h-9 flex-none rounded-lg border border-[var(--hv-shell-border-strong)] bg-[var(--hv-shell-fill)] text-[var(--hv-shell-text-strong)] cursor-pointer hover:bg-[var(--hv-error-bg)] hover:text-[var(--hv-error)] hv-ic" onclick={() => deleteRepo(repo)} title={$t('restic.remove_config_title')} aria-label={$t('restic.remove_config_title')}><IconTrash size={14} /></button>
               </div>
             </div>
           {/each}
@@ -991,15 +1057,27 @@
         <StatCard data-testid="restic-stat-card" onClick={loadStats} label={$t('restic.stat_total_size')} value={`${statsData ? formatBytes(statsData.total_size) : $t('restic.click_to_load')}`} tone={'warning'}>
           {#snippet iconSnippet()}<IconActivity size={20} />{/snippet}
         </StatCard>
-        <StatCard data-testid="restic-stat-card" onClick={runCheck} label={$t('restic.verify_integrity')} value={`${$t('restic.check_stat')}`} tone={'success'}>
+        <StatCard data-testid="restic-stat-card" onClick={runCheck} label={$t('restic.verify_integrity')} value={`${selectedRepo.last_check_ok === true ? $t('restic.last_check_verified') : selectedRepo.last_check_ok === false ? $t('restic.last_check_failed') : $t('restic.check_stat')}`} tone={'success'}>
           {#snippet iconSnippet()}<IconShield size={20} />{/snippet}
         </StatCard>
       </div>
+
+      {#if checkResult}
+        <div data-testid="restic-check-result" class="mb-4">
+          <Alert variant={checkResult.healthy ? 'success' : 'error'}>
+            <span>{checkResult.healthy ? $t('restic.progress_check_ok') : $t('restic.progress_check_failed')}</span>
+            {#if checkResult.errors?.length}
+              <ul class="m-0 mt-1 pl-4 text-xs">{#each checkResult.errors as error}<li>{error}</li>{/each}</ul>
+            {/if}
+          </Alert>
+        </div>
+      {/if}
 
       <div class="flex flex-wrap items-center gap-2 mb-4">
         <Button variant="ghost" onclick={() => { activeView = 'repos'; selectedRepo = null; }}>&larr; {$t('restic.back_to_repos')}</Button>
         <Button variant="primary" data-testid="restic-btn-primary" onclick={() => showCreateBackupModal = true}>{$t('restic.run_backup')}</Button>
         <div class="flex-1"></div>
+        <Button variant="ghost" data-testid="restic-edit-repo" onclick={() => selectedRepo && handleEditRepo(selectedRepo)}>{$t('common.edit')}</Button>
         <Button variant="ghost" onclick={runPrune}>{$t('restic.prune')}</Button>
         <Button variant="ghost" onclick={runUnlock}>{$t('restic.unlock')}</Button>
         <Button variant="ghost" onclick={() => showForgetModal = true}>{$t('restic.forget')}</Button>
@@ -1033,12 +1111,31 @@
       {#if activeRepoSection === 'snapshots'}
         {#if loadingSnapshots}
           <div data-testid="restic-loading" class="flex items-center justify-center gap-3 py-12 text-[var(--hv-shell-text)]"><Spinner /> <span>{$t('restic.loading_snapshots')}</span></div>
+        {:else if snapshotsError && snapshots.length === 0}
+          <div data-testid="restic-snapshots-error">
+            <Alert variant="error">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="flex-1 text-sm" role="alert">{localizeServerMessage(snapshotsError)}</span>
+                <Button variant="ghost" size="sm" onclick={() => loadSnapshots()}>{$t('restic.retry')}</Button>
+              </div>
+            </Alert>
+          </div>
         {:else if snapshots.length === 0}
           <EmptyState data-testid="restic-empty" title={$t('restic.no_snapshots_title')} description={$t('restic.no_snapshots_desc')}>
             {#snippet iconSnippet()}<IconDatabase size={32} strokeWidth={1.8} />{/snippet}
             {#snippet action()}<Button variant="primary" onclick={() => showCreateBackupModal = true}>{$t('restic.run_backup')}</Button>{/snippet}
           </EmptyState>
         {:else}
+          {#if snapshotsError}
+            <div class="mb-3" data-testid="restic-snapshots-error">
+              <Alert variant="error">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="flex-1 text-sm" role="alert">{localizeServerMessage(snapshotsError)}</span>
+                  <Button variant="ghost" size="sm" onclick={() => loadSnapshots()}>{$t('restic.retry')}</Button>
+                </div>
+              </Alert>
+            </div>
+          {/if}
           <SectionCard class="overflow-x-auto">
             <div class="mb-2"><h3 class="m-0 text-c-card-title font-semibold text-[var(--hv-shell-text-strong)]">{$t('restic.snapshots_table_title')}</h3><span class="text-xs text-[var(--hv-shell-text-2)]">{$t('restic.snapshots_table_subtitle')}</span></div>
             <table class="w-full border-collapse">
@@ -1050,7 +1147,7 @@
                     <td class={td}>{formatDate(snap.time)}</td>
                     <td class={td}>{snap.hostname}</td>
                     <td class={td}><div class="flex flex-wrap gap-1">{#each snap.paths as path}<code class="text-c-xs font-[family-name:var(--hv-font-mono)] text-[var(--hv-shell-text-2)] bg-[var(--hv-shell-border-soft)] px-1.5 py-0.5 rounded">{path}</code>{/each}</div></td>
-                    <td class={td}>{#if snap.tags && snap.tags.length > 0}<div class="flex flex-wrap gap-1">{#each snap.tags as tag}<span class={cn(badge, 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]')}>{tag}</span>{/each}</div>{:else}<span class="text-xs text-[var(--hv-shell-text-2)]">-</span>{/if}</td>
+                    <td class={td}>{#if snap.tags && snap.tags.length > 0}<div class="flex flex-wrap gap-1">{#each snap.tags as tag}<span class={cn(badge, 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]')}>{tag}</span>{/each}</div>{:else}<span class="text-xs text-[var(--hv-shell-text-2)]">-</span>{/if}</td>
                     <td class={td}><div class="flex gap-2"><Button variant="ghost" size="sm" onclick={() => { pendingRestoreSnapshot = snap; showResticRestoreModal = true; }}>{$t('restic.restore_btn')}</Button><button data-testid="restic-action-danger" class="grid place-items-center w-9 h-9 flex-none rounded-lg border border-[var(--hv-shell-border-strong)] bg-[var(--hv-shell-fill)] text-[var(--hv-shell-text-strong)] cursor-pointer hover:bg-[var(--hv-error-bg)] hover:text-[var(--hv-error)] hv-ic" onclick={() => deleteSnapshot(snap)} title={$t('restic.delete_snapshot_title')} aria-label={$t('restic.delete_snapshot_title')}><IconTrash size={14} /></button></div></td>
                   </tr>
                 {/each}
@@ -1061,6 +1158,15 @@
       {:else if activeRepoSection === 'jobs'}
         {#if loadingJobs}
           <div data-testid="restic-loading" class="flex items-center justify-center gap-3 py-12 text-[var(--hv-shell-text)]"><Spinner /> <span>{$t('restic.loading_jobs')}</span></div>
+        {:else if jobsError && backupJobs.length === 0}
+          <div data-testid="restic-jobs-error">
+            <Alert variant="error">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="flex-1 text-sm" role="alert">{localizeServerMessage(jobsError)}</span>
+                <Button variant="ghost" size="sm" onclick={() => loadJobs()}>{$t('restic.retry')}</Button>
+              </div>
+            </Alert>
+          </div>
         {:else if backupJobs.length === 0}
           <EmptyState data-testid="restic-empty" title={$t('restic.no_jobs_title')} description={$t('restic.no_jobs_desc')}>
             {#snippet iconSnippet()}<IconFileText size={32} strokeWidth={1.8} />{/snippet}
@@ -1074,7 +1180,7 @@
                 {#each backupJobs as job}
                   <tr>
                     <td class={td}>{formatDate(job.started_at)}</td>
-                    <td class={td}><span class={cn(badge, 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]')}>{job.backup_type}</span></td>
+                    <td class={td}><span class={cn(badge, 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]')}>{job.backup_type}</span></td>
                     <td class={td}><span class={cn(badge, job.status === 'completed' ? 'bg-[var(--hv-success-bg)] text-[var(--hv-success)]' : job.status === 'running' ? 'bg-[var(--hv-warning-bg)] text-[var(--hv-warning)]' : 'bg-[var(--hv-error-bg)] text-[var(--hv-error)]')}>{job.status}</span></td>
                     <td class={td}>{job.files_new ?? '-'}</td>
                     <td class={td}>{job.files_changed ?? '-'}</td>
@@ -1130,8 +1236,8 @@
 
       <SectionCard class="max-w-[720px]">
         <div class="mb-4">
-          <h2 class="m-0 text-c-lg font-semibold text-[var(--hv-shell-text-strong)]">{$t('restic.add_repo_title')}</h2>
-          <p class="m-0 mt-0.5 text-xs text-[var(--hv-shell-text)]">{$t('restic.add_repo_subtitle')}</p>
+          <h2 class="m-0 text-c-lg font-semibold text-[var(--hv-shell-text-strong)]">{editingRepoId ? $t('restic.edit_repo_title') : $t('restic.add_repo_title')}</h2>
+          <p class="m-0 mt-0.5 text-xs text-[var(--hv-shell-text)]">{editingRepoId ? $t('restic.edit_repo_subtitle') : $t('restic.add_repo_subtitle')}</p>
         </div>
 <div class="grid grid-cols-2 @max-[560px]:grid-cols-1 gap-3">
           <div class="flex flex-col gap-1.5">
@@ -1145,9 +1251,9 @@
             <span class={hint}>{$t('restic.repo_url_hint')}</span>
           </div>
           <div class="flex flex-col gap-1.5">
-            <label for="repo-password" class={fieldLabel}>{$t('restic.repo_password_label')} <span class="text-[var(--hv-error)]">*</span></label>
-            <input id="repo-password" class={inp} type="password" bind:value={newRepo.password} placeholder={$t('restic.repo_password_placeholder')} required />
-            <span class={hint}>{$t('restic.repo_password_hint')}</span>
+            <label for="repo-password" class={fieldLabel}>{$t('restic.repo_password_label')} {#if !editingRepoId}<span class="text-[var(--hv-error)]">*</span>{/if}</label>
+            <input id="repo-password" class={inp} type="password" bind:value={newRepo.password} placeholder={editingRepoId ? $t('restic.repo_password_keep') : $t('restic.repo_password_placeholder')} required={!editingRepoId} />
+            <span class={hint}>{editingRepoId ? $t('restic.repo_password_keep') : $t('restic.repo_password_hint')}</span>
           </div>
           <div class="flex flex-col gap-1.5">
             <label for="repo-tags" class={fieldLabel}>{$t('restic.tags_label')}</label>
@@ -1156,7 +1262,7 @@
           </div>
         </div>
         <div class="flex flex-col gap-1.5 mt-3">
-          <span class={fieldLabel} id="restic-source-paths-label">{$t('restic.source_paths_label')} <span class="text-[var(--hv-error)]">*</span></span>
+          <span class={fieldLabel} id="restic-source-paths-label">{$t('restic.source_paths_label')} {#if !newRepo.snapshot_create_before_backup}<span class="text-[var(--hv-error)]">*</span>{/if}</span>
           <div class="flex flex-wrap gap-2" role="group" aria-labelledby="restic-source-paths-label">
             {#if sourcePathList.length === 0}
               <span class="text-xs text-[var(--hv-shell-text-2)]">{$t('restic.no_paths')}</span>
@@ -1211,8 +1317,8 @@
           <div class="mt-3"><Toggle bind:checked={newRepo.snapshot_create_before_backup} label={$t('restic.snapshot_before_backup')} /></div>
         {/if}
         <div class="flex gap-2.5 mt-4">
-          <Button variant="ghost" onclick={() => activeView = 'repos'}>{$t('common.cancel')}</Button>
-          <Button variant="primary" data-testid="restic-btn-primary" onclick={createRepo}>{$t('restic.initialize_repo')}</Button>
+          <Button variant="ghost" onclick={() => { activeView = 'repos'; selectedRepo = null; resetNewRepoForm(); }}>{$t('common.cancel')}</Button>
+          <Button variant="primary" data-testid="restic-btn-primary" onclick={createRepo}>{editingRepoId ? $t('settings.save_changes') : $t('restic.initialize_repo')}</Button>
         </div>
       </SectionCard>
 

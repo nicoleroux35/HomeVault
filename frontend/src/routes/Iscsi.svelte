@@ -975,9 +975,13 @@
     {#if !loading}
       <span data-testid="iscsi-footer" class="flex items-center gap-2 flex-wrap">
         <span>
-          {settings.enabled && !liveState.pending
-            ? $t('iscsi.footer_on', { count: String(liveState.exported_targets) })
-            : $t('iscsi.footer_off')}
+          {#if settings.enabled}
+            {liveState.pending
+              ? $t('iscsi.footer_pending')
+              : $t('iscsi.footer_on', { count: String(liveState.exported_targets) })}
+          {:else}
+            {$t('iscsi.footer_off')}
+          {/if}
         </span>
         <span class="text-[var(--hv-shell-text-3)]">&middot;</span>
         <span>{$t('iscsi.footer_counts', { disks: String(backstores.length), targets: String(targets.length) })}</span>

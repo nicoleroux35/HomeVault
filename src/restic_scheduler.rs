@@ -90,7 +90,24 @@ fn normalize_crontab_dow(expr: &str) -> String {
     }
     fn map_component(part: &str) -> String {
         if let Some((a, b)) = part.split_once('-') {
-            format!("{}-{}", map_num(a), map_num(b))
+            let mapped_a = map_num(a);
+            let mapped_b = map_num(b);
+            // Crontab ranges may wrap through Sunday (`5-7`, `6-7`). The
+            // cron crate uses Monday=2..Sunday=1 and rejects a reversed range,
+            // so expand only the wrapping case into an explicit list.
+            if let (Ok(start), Ok(end)) = (mapped_a.parse::<u32>(), mapped_b.parse::<u32>()) {
+                if start > end {
+                    if let (Ok(first), Ok(last)) = (a.parse::<u32>(), b.parse::<u32>()) {
+                        if first <= last && last <= 7 {
+                            return (first..=last)
+                                .map(|day| map_num(&day.to_string()))
+                                .collect::<Vec<_>>()
+                                .join(",");
+                        }
+                    }
+                }
+            }
+            format!("{mapped_a}-{mapped_b}")
         } else if let Some((a, step)) = part.split_once('/') {
             let base = if a == "*" { a.to_string() } else { map_num(a) };
             format!("{}/{}", base, step)
@@ -368,10 +385,44 @@ pub(crate) fn plan_keep_last_for_size(
     }
 }
 
+/// Ordered forget operations for one retention policy.
+///
+/// Restic combines multiple keep rules in one `forget` as a union. HomeVault's
+/// count and age limits are caps, so age is applied first and count second.
+/// Pruning is deferred to the final data-moving step to avoid repacking the
+/// repository twice.
+pub(crate) fn retention_steps(
+    max_count: Option<u64>,
+    max_age_days: Option<u32>,
+    has_size_cap: bool,
+) -> Vec<(Option<u64>, Option<String>, bool)> {
+    let mut steps = Vec::new();
+    if let Some(days) = max_age_days {
+        steps.push((
+            None,
+            Some(format!("{days}d")),
+            max_count.is_none() && !has_size_cap,
+        ));
+    }
+    if let Some(count) = max_count {
+        steps.push((Some(count), None, !has_size_cap));
+    }
+    steps
+}
+
 /// Applies the repo's retention policy (or the default `apply_to_all` policy
 /// if the repo has none assigned): the count/age rules first, then the size
 /// cap.
-async fn apply_retention(state: &Arc<AppState>, repo_config: &ResticRepo) {
+///
+/// Public because **a manual backup must honour the same policy**. It used to
+/// be reachable only from the scheduler, so a repository with "keep 3
+/// snapshots" grew past its cap for as long as the admin kept pressing *Run
+/// backup* by hand, and the two paths silently disagreed about what the policy
+/// meant (live defect, 2026-11-29: 4 manual backups on a `max_count = 3`
+/// policy left 4 snapshots). `handle_restic_backup_create` now calls this after
+/// a successful manual run, exactly as `run_one_schedule` does after a
+/// scheduled one.
+pub(crate) async fn apply_retention(state: &Arc<AppState>, repo_config: &ResticRepo) {
     let policy_repo = RetentionPolicyRepository::new(state.db.pool());
 
     let policy = match &repo_config.retention_policy_id {
@@ -383,22 +434,17 @@ async fn apply_retention(state: &Arc<AppState>, repo_config: &ResticRepo) {
         return;
     };
 
-    let keep_within = policy.max_age_days.map(|d| format!("{}d", d));
-
-    if policy.max_count.is_some() || keep_within.is_some() {
+    let steps = retention_steps(
+        policy.max_count.map(|n| n as u64),
+        policy.max_age_days.map(|d| d as u32),
+        policy.max_size_gb.is_some(),
+    );
+    for (keep_last, keep_within, prune) in steps {
         let cfg = repo_config.clone();
-        let keep_last = policy.max_count.map(|n| n as u64);
+        let within = keep_within.clone();
         let result = ResticService::run_restic_op("restic forget", None, move || {
             ResticService::forget_snapshots(
-                &cfg,
-                keep_last,
-                None,
-                None,
-                None,
-                None,
-                None,
-                keep_within,
-                true,
+                &cfg, keep_last, None, None, None, None, None, within, prune,
             )
         })
         .await;
@@ -408,6 +454,7 @@ async fn apply_retention(state: &Arc<AppState>, repo_config: &ResticRepo) {
                 repo_config.name,
                 e
             );
+            return;
         }
     }
 
@@ -507,7 +554,9 @@ mod tests {
     //!
     //! Run: `cargo test restic_scheduler::tests`
 
-    use super::{compute_next_run, normalize_crontab_dow, plan_keep_last_for_size};
+    use super::{
+        compute_next_run, normalize_crontab_dow, plan_keep_last_for_size, retention_steps,
+    };
     use chrono::{DateTime, Datelike, TimeZone, Utc, Weekday};
 
     fn at(s: &str) -> DateTime<Utc> {
@@ -582,6 +631,32 @@ mod tests {
     }
 
     #[test]
+    fn test_retention_caps_are_applied_in_order_and_pruned_once() {
+        assert_eq!(
+            retention_steps(Some(30), Some(90), false),
+            vec![
+                (None, Some("90d".to_string()), false),
+                (Some(30), None, true)
+            ]
+        );
+        assert_eq!(
+            retention_steps(None, Some(90), false),
+            vec![(None, Some("90d".to_string()), true)]
+        );
+        assert_eq!(
+            retention_steps(Some(30), None, false),
+            vec![(Some(30), None, true)]
+        );
+        assert_eq!(
+            retention_steps(Some(30), Some(90), true),
+            vec![
+                (None, Some("90d".to_string()), false),
+                (Some(30), None, false)
+            ]
+        );
+    }
+
+    #[test]
     fn test_normalize_crontab_dow() {
         assert_eq!(normalize_crontab_dow("0 3 * * *"), "0 3 * * *");
         assert_eq!(normalize_crontab_dow("0 3 * * 0"), "0 3 * * 1"); // Sun
@@ -589,6 +664,8 @@ mod tests {
         assert_eq!(normalize_crontab_dow("0 3 * * 6"), "0 3 * * 7"); // Sat
         assert_eq!(normalize_crontab_dow("0 3 * * 7"), "0 3 * * 1"); // Sun (alias)
         assert_eq!(normalize_crontab_dow("0 3 * * 1-5"), "0 3 * * 2-6");
+        assert_eq!(normalize_crontab_dow("0 3 * * 5-7"), "0 3 * * 6,7,1");
+        assert_eq!(normalize_crontab_dow("0 3 * * 6-7"), "0 3 * * 7,1");
         assert_eq!(normalize_crontab_dow("0 3 * * 1,3,5"), "0 3 * * 2,4,6");
         assert_eq!(normalize_crontab_dow("0 3 * * MON"), "0 3 * * MON"); // names untouched
         assert_eq!(normalize_crontab_dow("*/15 * * * *"), "*/15 * * * *");

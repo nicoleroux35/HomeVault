@@ -226,6 +226,24 @@ async fn scenario(username: &str, role_id: i64) -> (Arc<AppState>, Router, Strin
     (state, router, token)
 }
 
+/// [`scenario`] that keeps the harness alive.
+///
+/// For a test that writes on-disk state and then reads it back through the
+/// advisor: `DATA_DIRECTORY` is process-global, so without the `ENV_LOCK`
+/// guard another test's `setup()` can repoint it between the write and the
+/// read — the archive then lands in someone else's temp dir and the advisor
+/// legitimately reports "no archive" (the 2026-11-21 full-suite run failed
+/// exactly that way). Holding the harness keeps both the guard and the temp
+/// directory for the whole body.
+async fn scenario_held(username: &str, role_id: i64) -> (Arc<AppState>, Router, String, Harness) {
+    let h = setup().await;
+    create_user(&h.state, username, role_id).await;
+    let token = session_for(&h.state, username, true).await;
+    let router = build_router(h.state.clone());
+    let state = h.state.clone();
+    (state, router, token, h)
+}
+
 /// Like [`scenario`], but for a non-admin account (role 1).
 async fn member_scenario(username: &str) -> (Arc<AppState>, Router, String) {
     let h = setup().await;
@@ -499,7 +517,7 @@ fn test_security_advisor_clears_a_finding_once_its_signal_is_fixed() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let (_state, mut router, token) = scenario("owner", 2).await;
+        let (_state, mut router, token, _held) = scenario_held("owner", 2).await;
 
         // Before: no configuration archive on disk.
         let report = get_advisor(&mut router, &token).await;

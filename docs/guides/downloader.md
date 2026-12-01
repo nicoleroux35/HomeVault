@@ -98,7 +98,12 @@ cannot redirect a download outside it.
   path from a request, never another folder. Accepted archives: `.zip`, `.tar`,
   `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`, `.tar.xz`/`.txz` (exactly what the
   installer's `tar`/`unzip` group covers; `.rar`/`.7z` are not extracted). The
-  archive itself is kept. Each finished download is recorded once
+  archive itself is kept. `tar` runs as `-xf <archive> -C <folder>` with **no
+  extra flag**: GNU tar 1.35 (the installer's version) rejects
+  `--no-absolute-names` with exit 64, and its default already strips a leading
+  `/` and refuses `..` members. Never add `-P` (it would allow both). `.zip`
+  runs as `unzip -o -q <archive> -d <folder>`, which also normalises `../`
+  members inside the destination. Each finished download is recorded once
   (`data/downloader_extracted.json`, bounded to 200 ids), so a poll never
   unpacks twice and a broken archive does not retry every 20 seconds. The
   button on a completed download runs the same pass on demand.
@@ -135,6 +140,13 @@ cannot redirect a download outside it.
 - Failures are surfaced: `add`, `pause`, `unpause`, `remove` and `start`
   render the server's reason in a dismissible alert
   (`data-testid="downloader-error"`); no action fails silently.
+- **A removed download disappears.** `aria2.remove`/`forceRemove` only stop an
+  active task; aria2 then keeps its *result* in the stopped list with status
+  `removed`. The remove handler purges that entry with
+  `aria2.removeDownloadResult` (best-effort after a successful stop) and
+  `GET /downloader/tasks` drops any remaining `removed` row, so the UI never
+  shows a ghost card that cannot be cleared. Guard:
+  `tests/e2e/downloader/downloader.spec.ts` `13.1`/`13.2` scope cards by gid.
 - A task card is a container, not a button: its selectable part is a real
   `<button data-testid="downloader-card-select">`, and the action buttons are
   siblings — no interactive control ever nests another.

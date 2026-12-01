@@ -188,11 +188,11 @@
     if (res.success && res.data) {
       status = res.data;
       errorMessage = null;
-    } else if (res.error) {
+    } else if (res.message || res.error) {
       // The only error `/syncthing/status` reports is a configuration fault
       // (the API key in `config.xml` cannot be sent), so it is shown instead of
       // being swallowed into the "not available" panel.
-      errorMessage = res.error;
+      errorMessage = res.message || res.error || $t('syncthing.action_failed');
     }
   }
 
@@ -248,7 +248,7 @@
       versioning = res.data.versioning;
       versions = res.data.versions ?? [];
     } else {
-      versionsError = res.error || $t('syncthing.versions_load_failed');
+      versionsError = res.message || res.error || $t('syncthing.versions_load_failed');
     }
   }
 
@@ -271,7 +271,7 @@
       versionsNotice = $t('syncthing.versions_saved');
       await loadVersions();
     } else {
-      versionsError = res.error || $t('syncthing.versions_save_failed');
+      versionsError = res.message || res.error || $t('syncthing.versions_save_failed');
     }
   }
 
@@ -289,7 +289,7 @@
       versionsNotice = $t('syncthing.version_restored', { file: version.file });
       await loadVersions();
     } else {
-      versionsError = res.error || $t('syncthing.version_restore_failed');
+      versionsError = res.message || res.error || $t('syncthing.version_restore_failed');
     }
   }
 
@@ -312,7 +312,7 @@
     if (res.success) {
       await loadDevices();
     } else {
-      errorMessage = res.error || $t('syncthing.action_failed');
+      errorMessage = res.message || res.error || $t('syncthing.action_failed');
     }
     acting = false;
   }
@@ -325,7 +325,7 @@
     if (res.success) {
       await loadFolders();
     } else {
-      errorMessage = res.error || $t('syncthing.action_failed');
+      errorMessage = res.message || res.error || $t('syncthing.action_failed');
     }
     acting = false;
   }
@@ -338,7 +338,7 @@
     if (res.success) {
       await loadStatus();
     } else {
-      errorMessage = res.error || $t('syncthing.action_failed');
+      errorMessage = res.message || res.error || $t('syncthing.action_failed');
     }
     acting = false;
   }
@@ -383,7 +383,7 @@
     if (!res.success) {
       // Stay open with the values intact: this is a validation error the user
       // can fix, not a dead end.
-      formError = res.error || $t('syncthing.action_failed');
+      formError = res.message || res.error || $t('syncthing.action_failed');
       return;
     }
     showFolderModal = false;
@@ -408,7 +408,7 @@
     const res = await api.createSyncthingDevice(paired);
     acting = false;
     if (!res.success) {
-      formError = res.error || $t('syncthing.action_failed');
+      formError = res.message || res.error || $t('syncthing.action_failed');
       return;
     }
     showDeviceModal = false;
@@ -445,7 +445,7 @@
     if (!res.success) {
       // A removal is destructive, so a refusal is reported on the page (it has
       // no dialog left to stay in) rather than swallowed.
-      errorMessage = res.error || $t('syncthing.action_failed');
+      errorMessage = res.message || res.error || $t('syncthing.action_failed');
       return;
     }
     if (target.kind === 'folder') selectedFolder = null;
@@ -589,12 +589,12 @@
     {#if activeTab === 'overview'}
       <div class="flex flex-col gap-4">
         <div data-testid="syncthing-card" class="px-5 py-4 rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)]">
-          <div class="flex items-center gap-2 mb-2"><span class="grid place-items-center w-9 h-9 rounded-lg bg-[var(--hv-primary-light)] text-[var(--hv-primary)]"><IconServer size={18} /></span><span class="text-sm font-semibold text-[var(--hv-shell-text-strong)]">{$t('syncthing.device_id_title')}</span></div>
+          <div class="flex items-center gap-2 mb-2"><span class="grid place-items-center w-9 h-9 rounded-lg bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]"><IconServer size={18} /></span><span class="text-sm font-semibold text-[var(--hv-shell-text-strong)]">{$t('syncthing.device_id_title')}</span></div>
           <code class="block text-sm font-[family-name:var(--hv-font-mono)] text-[var(--hv-shell-text-strong)] break-all">{status.my_id || $t('syncthing.unknown')}</code>
         </div>
 
         <div data-testid="syncthing-card" class="px-5 py-4 rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)]">
-          <div class="flex items-center gap-2 mb-2"><span class="grid place-items-center w-9 h-9 rounded-lg bg-[var(--hv-primary-light)] text-[var(--hv-primary)]"><IconFolder size={18} /></span><span class="text-sm font-semibold text-[var(--hv-shell-text-strong)]">{$t('syncthing.sync_status_title')}</span></div>
+          <div class="flex items-center gap-2 mb-2"><span class="grid place-items-center w-9 h-9 rounded-lg bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]"><IconFolder size={18} /></span><span class="text-sm font-semibold text-[var(--hv-shell-text-strong)]">{$t('syncthing.sync_status_title')}</span></div>
           <div>
             <div class="flex items-center justify-between text-xs text-[var(--hv-shell-text-2)]">
               <span>{translate('syncthing.sync_files_progress', { synced: String(totalSynced), total: String(totalFiles) })}</span>
@@ -605,14 +605,14 @@
         </div>
 
         <div data-testid="syncthing-card" class="px-5 py-4 rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)]">
-          <div class="flex items-center gap-2 mb-2"><span class="grid place-items-center w-9 h-9 rounded-lg bg-[var(--hv-primary-light)] text-[var(--hv-primary)]"><IconFolder size={18} /></span><span class="flex-1 text-sm font-semibold text-[var(--hv-shell-text-strong)]">{$t('syncthing.stat_folders')}</span><span class={badge}>{translate('syncthing.folders_synced_badge', { synced: String(syncedFolders), total: String(folders.length) })}</span></div>
+          <div class="flex items-center gap-2 mb-2"><span class="grid place-items-center w-9 h-9 rounded-lg bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]"><IconFolder size={18} /></span><span class="flex-1 text-sm font-semibold text-[var(--hv-shell-text-strong)]">{$t('syncthing.stat_folders')}</span><span class={badge}>{translate('syncthing.folders_synced_badge', { synced: String(syncedFolders), total: String(folders.length) })}</span></div>
           <div class="flex flex-col gap-2">
             {#each folders as folder}
               <div data-testid="syncthing-folder-row" class="flex items-center gap-3 px-3 py-2.5 rounded-xl bg-[var(--hv-shell-border-soft)] border border-[var(--hv-shell-border)]">
                 <div class="flex-1 min-w-0">
                   <div class="text-sm font-semibold text-[var(--hv-shell-text-strong)] truncate">{folder.label || folder.id}</div>
                   <div class="flex items-center gap-2 mt-0.5">
-                    {#if folder.receive_only}<span class={cn(badge, 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]')}>{$t('syncthing.receive_only_badge')}</span>{/if}
+                    {#if folder.receive_only}<span class={cn(badge, 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]')}>{$t('syncthing.receive_only_badge')}</span>{/if}
                     <span class="text-xs text-[var(--hv-shell-text-2)]">{translate('syncthing.folder_files_count', { count: String(folder.global_files) })}</span>
                   </div>
                 </div>
@@ -679,7 +679,7 @@
                   onclick={() => { selectedFolder = folder; selectedDevice = null; }}
                   class={cn('flex items-center gap-2.5 w-full min-h-[52px] px-2.5 rounded-lg border-none bg-transparent text-left cursor-pointer transition-colors hover:bg-[var(--hv-subtle-hover)]', selectedFolder?.id === folder.id && 'bg-[var(--hv-primary-selected-bg)]')}
                 >
-                  <span class="grid place-items-center w-9 h-9 rounded-lg flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary)]"><IconFolder size={17} /></span>
+                  <span class="grid place-items-center w-9 h-9 rounded-lg flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]"><IconFolder size={17} /></span>
                   <span class="flex-1 min-w-0 flex flex-col">
                     <span class="text-c-base font-semibold text-[var(--hv-shell-text-strong)] truncate">{folder.label || folder.id}</span>
                     <span class="text-c-xs text-[var(--hv-shell-text-2)] truncate">{folder.path}</span>
@@ -727,12 +727,12 @@
         <div data-testid="syncthing-detail-pane" class="flex-1 min-w-0 min-h-0 overflow-y-auto px-5">
           <div class="rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)] overflow-hidden">
             <div class="flex items-center gap-3 px-4 pt-4">
-              <span class="grid place-items-center w-11 h-11 rounded-lg flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary)]"><IconFolder size={22} /></span>
+              <span class="grid place-items-center w-11 h-11 rounded-lg flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]"><IconFolder size={22} /></span>
               <div class="flex-1 min-w-0">
                 <div class="text-c-md font-bold text-[var(--hv-shell-text-strong)] truncate">{selectedFolder.label || selectedFolder.id}</div>
                 <code class="text-c-xs text-[var(--hv-shell-text-2)] font-[family-name:var(--hv-font-mono)] break-all block">{selectedFolder.path}</code>
               </div>
-              {#if selectedFolder.receive_only}<span class={cn(badge, 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]')}>{$t('syncthing.receive_only_badge')}</span>{/if}
+              {#if selectedFolder.receive_only}<span class={cn(badge, 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]')}>{$t('syncthing.receive_only_badge')}</span>{/if}
             </div>
             <div class="px-4 py-3">
               <div class="flex items-center justify-between text-xs text-[var(--hv-shell-text-2)]"><span>{$t('syncthing.sync_progress_label')}</span><span class="font-bold text-[var(--hv-shell-text-strong)]">{syncPercent(selectedFolder)}%</span></div>

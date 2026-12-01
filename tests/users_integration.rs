@@ -1416,18 +1416,35 @@ async fn test_user_delete_admin_when_another_admin_remains_succeeds() {
     );
 }
 
+/// A username no Linux account can collide with.
+///
+/// `DELETE /users/{u}` now runs `userdel` before dropping the row (a refused
+/// removal must leave both sides consistent, see `docs/guides/users.md`), so a
+/// **fixed** fixture name such as `regular1` makes these two tests depend on
+/// the dev host: an old run (or another suite) may have left a real
+/// `/home/homevault/regular1` behind, and the delete is then — correctly —
+/// refused because the Linux account is still there. A unique name keeps the
+/// test about the handler, not about the machine.
+fn unique_fixture_user(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}{}_{}", std::process::id(), n)
+}
+
 #[tokio::test]
 async fn test_user_delete_success() {
     let (state, _tmp, _g) = setup_state().await;
     create_test_user(&state, "admin1", "Passw0rd!123", 2).await;
-    create_test_user(&state, "regular1", "Passw0rd!123", 1).await;
+    let victim = unique_fixture_user("del");
+    create_test_user(&state, &victim, "Passw0rd!123", 1).await;
     let mut r = users_router(state);
     let token = login(&mut r, "admin1", "Passw0rd!123").await;
 
     let (status, body) = send(
         &mut r,
         Method::DELETE,
-        "/api/users/regular1",
+        &format!("/api/users/{victim}"),
         Some(&token),
         None,
     )
@@ -1438,7 +1455,7 @@ async fn test_user_delete_success() {
     let (_, get_body) = send(
         &mut r,
         Method::GET,
-        "/api/users/regular1",
+        &format!("/api/users/{victim}"),
         Some(&token),
         None,
     )
@@ -1519,31 +1536,27 @@ async fn count_test_permissions(state: &AppState, grantee_type: &str, grantee_na
 async fn test_user_delete_revokes_its_direct_share_permissions_only() {
     let (state, _tmp, _g) = setup_state().await;
     create_test_user(&state, "admin1", "Passw0rd!123", 2).await;
-    create_test_user(&state, "regular1", "Passw0rd!123", 1).await;
     create_test_user(&state, "regular2", "Passw0rd!123", 1).await;
+    // A unique name: the delete path runs `userdel` first, so a fixed fixture
+    // name collides with any leftover Linux account of the same name on a dev
+    // host (see `unique_fixture_user`).
+    let victim = unique_fixture_user("rev");
+    create_test_user(&state, &victim, "Passw0rd!123", 1).await;
 
     // Two direct grants for the deleted user — one on a well-known protocol
     // name, one on a type that does not parse — plus a same-named *group*
     // grant and another user's grant, neither of which may be touched.
-    grant_test_permission(&state, "hv-test-gone", "smb", "user", "regular1", "rw").await;
-    grant_test_permission(
-        &state,
-        "hv-test-gone",
-        "bogusproto",
-        "user",
-        "regular1",
-        "r",
-    )
-    .await;
+    grant_test_permission(&state, "hv-test-gone", "smb", "user", &victim, "rw").await;
+    grant_test_permission(&state, "hv-test-gone", "bogusproto", "user", &victim, "r").await;
     grant_test_permission(&state, "hv-test-keep", "smb", "user", "regular2", "r").await;
-    grant_test_permission(&state, "hv-test-group", "smb", "group", "regular1", "rw").await;
+    grant_test_permission(&state, "hv-test-group", "smb", "group", &victim, "rw").await;
 
     let mut r = users_router(state.clone());
     let token = login(&mut r, "admin1", "Passw0rd!123").await;
     let (status, body) = send(
         &mut r,
         Method::DELETE,
-        "/api/users/regular1",
+        &format!("/api/users/{victim}"),
         Some(&token),
         None,
     )
@@ -1552,7 +1565,7 @@ async fn test_user_delete_revokes_its_direct_share_permissions_only() {
     assert_eq!(body["success"], json!(true));
 
     assert_eq!(
-        count_test_permissions(&state, "user", "regular1").await,
+        count_test_permissions(&state, "user", &victim).await,
         0,
         "every grant held directly by the deleted user must be gone"
     );
@@ -1562,7 +1575,7 @@ async fn test_user_delete_revokes_its_direct_share_permissions_only() {
         "another user's grant must be untouched"
     );
     assert_eq!(
-        count_test_permissions(&state, "group", "regular1").await,
+        count_test_permissions(&state, "group", &victim).await,
         1,
         "a same-named group grant belongs to the group, not to the account"
     );

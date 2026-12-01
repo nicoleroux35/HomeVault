@@ -115,6 +115,24 @@ and answered "Job cancelled" while the tool kept writing to the disk.
   (nothing left to put in an advanced block); ddrescue/PhotoRec/mdadm keep
   theirs. A running clone or carve shows a **Cancel** button that calls
   `api.cancelJob(jobId)`.
+- **Every action answers, including the two that used to say nothing**
+  (2026-11-22). `POST /testdisk/rebuild` and `POST/mdadm/repair` came back with
+  `{message, log}` / `{message}` and the screen threw it away, so a completed
+  operation was indistinguishable from a click that did nothing. The deep scan
+  now renders its own message plus TestDisk's transcript
+  (`data-testid="rescue-deep-scan-result"`, scrollable `<pre>`), and an mdadm
+  repair raises a success notification carrying the array's sentence, then
+  re-reads the diagnostic so the grid is not left showing a stale state.
+- The TestDisk deep-scan button is labelled **"Deep Scan for Lost
+  Partitions"**, not "Rebuild Partition Table": the scripted mode runs
+  `analyze,search` and never appends `write` (TestDisk 7.1 blocks on the Y/N
+  prompt), so nothing is written back. The old label promised a write the
+  product deliberately refuses to perform.
+- **Discovery failures are named, not guessed.** A failed `GET /tools` or
+  `GET /devices` used to leave the badges on "Not Found" and the device list on
+  "No block devices detected" — two claims the probe never made. The cards show
+  `rescue.status_unknown` and the page carries the server's reason
+  (`data-testid="rescue-discovery-error"`).
 - `frontend/src/lib/services/api.ts`: `getRescueTools`, `getRescueDevices`,
   `ddrescueClone`, `ddrescueStatus`, `testdiskAnalyze`, `testdiskRebuild`,
   `photorecRecover`, `mdadmDiagnose`, `mdadmRepair`, `cancelJob`.

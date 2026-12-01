@@ -30,6 +30,7 @@
   import { PageLayout, ConfirmDialog, tileBtn, dangerHover, StatCard, EmptyState } from '$lib/components/app';
   import { createConfirmState } from '$lib/utils/confirmDialog.svelte';
   import { notifyError, notifySuccess } from '$lib/utils/notify';
+  import { localizeServerMessage } from '$lib/utils/serverMessages';
   import { cn } from '$lib/utils.js';
   import { IconShare, IconPlus, IconSettings, IconPlayerPlay, IconSquare, IconRefresh, IconShield, IconTrash, IconUser, IconUsers, IconGauge } from '$lib/icons/lucide';
 
@@ -215,6 +216,7 @@
   let quotaNotice = $state<{ kind: 'ok' | 'error'; text: string } | null>(null);
   let loading = $state(true);
   let showCreateModal = $state(false);
+  let createError = $state('');
   let serviceStatus = $state<SvcStatus[]>([]);
   let configLoading = $state(false);
   const dlg = createConfirmState();
@@ -898,8 +900,10 @@
 
   async function handleCreateShare() {
     if (!newShare.name || !newShare.path || newShare.protocols.length === 0) {
+      createError = translate('shares.create_required');
       return;
     }
+    createError = '';
     const response = await api.createShareDefinition({
       name: newShare.name,
       path: newShare.path,
@@ -1028,8 +1032,14 @@
     }
   }
 
+  function openCreate() {
+    createError = '';
+    showCreateModal = true;
+  }
+
   function closeCreate() {
     showCreateModal = false;
+    createError = '';
     newShare = { name: '', path: '', protocols: ['smb'], comment: '' };
   }
 
@@ -1063,7 +1073,7 @@
        inside it (the header bar is icon + title + window controls only). -->
   {#snippet toolbarRight()}
     {#if activeTab === 'list'}
-      <Button variant="primary" onclick={() => (showCreateModal = true)} data-testid="shares-new">
+      <Button variant="primary" onclick={openCreate} data-testid="shares-new">
         <IconPlus size={18} strokeWidth={1.8} /> {$t('shares.new_share')}
       </Button>
     {/if}
@@ -1081,7 +1091,7 @@
         onkeydown={(e) => onTabKeydown(e, i)}
         class={cn(
           'inline-flex items-center gap-2 h-11 px-4 flex-none border-none rounded-lg bg-[var(--hv-shell-fill)] text-[var(--hv-shell-text-2)] text-sm font-medium cursor-pointer transition-colors hover:bg-[var(--hv-shell-border-soft)] hover:text-[var(--hv-shell-text-strong)] focus-visible:outline-2 focus-visible:outline-[var(--hv-primary)]',
-          activeTab === tb.id && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)] font-semibold',
+          activeTab === tb.id && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)] font-semibold',
         )}
       >
         {tb.id === 'list' ? $t(tb.label) : tb.label}
@@ -1105,7 +1115,7 @@
         <EmptyState data-testid="shares-empty" title={$t('shares.empty_title')} description={$t('shares.empty_desc')}>
           {#snippet iconSnippet()}<IconShare size={32} strokeWidth={1.8} />{/snippet}
           {#snippet action()}
-            <Button variant="primary" size="lg" onclick={() => (showCreateModal = true)}>
+            <Button variant="primary" size="lg" onclick={openCreate}>
               <IconPlus size={19} strokeWidth={2.2} /> {$t('shares.new_share')}
             </Button>
           {/snippet}
@@ -1130,7 +1140,7 @@
                    button so the card stays readable. -->
               {#if quotaOf(share)?.supported === false}
                 <p class="m-0 mt-2.5 text-c-sm text-[var(--hv-shell-text-2)]" data-testid="shares-quota-unsupported">
-                  {$t('shares.quota_unsupported', { fs: quotaOf(share)?.filesystem ?? '' })} — {quotaOf(share)?.reason ?? ''}
+                  {$t('shares.quota_unsupported', { fs: quotaOf(share)?.filesystem ?? '' })} — {localizeServerMessage(quotaOf(share)?.reason ?? '')}
                 </p>
               {:else if quotaOf(share) && (quotaOf(share)!.quota_bytes > 0)}
                 <div class="mt-2.5" data-testid="shares-quota">
@@ -1401,7 +1411,6 @@
             <label class={field}><span class={fieldLabel}>{$t('shares.nfs_security')}</span><select class={inp} bind:value={nfsConfig.security_flavor}><option value="sys">{$t('shares.nfs_sec_sys')}</option><option value="krb5">krb5</option><option value="krb5i">krb5i</option><option value="krb5p">krb5p</option></select></label>
             <p class="m-0 text-c-small text-[var(--hv-shell-text-3)]">{$t('shares.nfs_kerberos_hint')}</p>
             <label class={field}><span class={fieldLabel}>{$t('shares.root_squash')}</span><select class={inp} bind:value={nfsConfig.root_squash}><option value="root_squash">{$t('shares.root_squash')}</option><option value="no_root_squash">{$t('shares.no_root_squash')}</option><option value="all_squash">{$t('shares.all_squash')}</option></select></label>
-            <label class={field}><span class={fieldLabel}>{$t('shares.nfs_security')}</span><select class={inp} bind:value={nfsConfig.security_flavor}><option value="sys">AUTH_SYS</option><option value="krb5">Kerberos (krb5)</option><option value="krb5i">Kerberos integrity (krb5i)</option><option value="krb5p">Kerberos privacy (krb5p)</option></select></label>
           {/if}
           <Button variant="primary" size="lg" onclick={saveNfsConfig}>{$t('common.save')}</Button>
         </div>
@@ -1465,7 +1474,7 @@
           {@render toggleField($t('shares.auth_required'), webdavConfig.require_auth, (v) => (webdavConfig.require_auth = v))}
           {@render toggleField($t('shares.ssl_tls'), webdavConfig.require_ssl, (v) => (webdavConfig.require_ssl = v))}
           {#if webdavMode === 'advanced'}
-            <label class={field}><span class={fieldLabel}>Port</span><input class={inp} type="number" bind:value={webdavConfig.port} /></label>
+            <label class={field}><span class={fieldLabel}>{$t('shares.webdav_port')}</span><input class={inp} type="number" bind:value={webdavConfig.port} /></label>
             {@render toggleField($t('shares.locking'), webdavConfig.locking, (v) => (webdavConfig.locking = v))}
           {/if}
           <Button variant="primary" size="lg" onclick={saveWebdavConfig}>{$t('common.save')}</Button>
@@ -1718,7 +1727,7 @@
   {/snippet}
   {#snippet children()}
     <div class="flex flex-col gap-4">
-      <label data-testid="shares-field" class={field}><span class={fieldLabel}>{$t('shares.name_label')} <span data-testid="shares-req" class="text-[var(--hv-error)]">*</span></span><input data-testid="shares-name-input" class={inp} bind:value={newShare.name} placeholder="mon-partage" /></label>
+      <label data-testid="shares-field" class={field}><span class={fieldLabel}>{$t('shares.name_label')} <span data-testid="shares-req" class="text-[var(--hv-error)]">*</span></span><input data-testid="shares-name-input" class={inp} bind:value={newShare.name} placeholder={$t('shares.name_placeholder')} /></label>
       <div data-testid="shares-field" class={field}><span class={fieldLabel}>{$t('shares.path')} <span data-testid="shares-req" class="text-[var(--hv-error)]">*</span></span><PathField id="hv-shares-path" bind:value={newShare.path} mode="folder" placeholder="/mnt/donnees" /></div>
       <div data-testid="shares-field" class={field}>
         <span class={fieldLabel}>{$t('shares.protocol')}</span>
@@ -1741,6 +1750,12 @@
         </div>
       </div>
       <label data-testid="shares-field" class={field}><span class={fieldLabel}>{$t('shares.comment_label')}</span><input class={inp} bind:value={newShare.comment} placeholder={$t('shares.optional')} /></label>
+      {#if createError}
+        <!-- `theme/Alert` accepts only its own props (no `role`, no passthrough
+             `data-testid`); its shadcn root already carries `role="alert"`, so
+             the test id lives on a wrapper — the shape Journal/Storage use. -->
+        <div data-testid="shares-create-error"><Alert variant="error">{createError}</Alert></div>
+      {/if}
     </div>
   {/snippet}
   {#snippet footer()}
@@ -1810,7 +1825,7 @@
               />
               <span class="text-c-base text-[var(--hv-shell-text-strong)]">{user}</span>
               {#if !(rsync?.users_with_secret ?? []).includes(user)}
-                <span class="text-c-label text-[var(--hv-warning,#96601A)]">{$t('shares.rsync_no_password_yet')}</span>
+                <span class="text-c-label text-[var(--hv-warning)]">{$t('shares.rsync_no_password_yet')}</span>
               {/if}
             </label>
           {/each}

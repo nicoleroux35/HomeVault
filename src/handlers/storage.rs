@@ -458,7 +458,17 @@ pub async fn handle_disk_smart_test_start(
                 "estimated_remaining_minutes": remaining,
             }))
         }
-        Err(e) => ResponseHelper::json_error(e.to_string()),
+        Err(e) => {
+            if !crate::dependencies::binary_available("smartctl", "/usr/sbin/smartctl") {
+                return ResponseHelper::json_unavailable(
+                    "smartctl is not installed on this server".to_string(),
+                );
+            }
+            ResponseHelper::json_error(format!(
+                "The SMART test could not start: {}",
+                crate::utils::process::describe_failure(&e.to_string())
+            ))
+        }
     }
 }
 

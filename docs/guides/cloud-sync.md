@@ -166,6 +166,16 @@ registry; a tracked child whose mount disappeared is reported
   `next_run_at`) — ROADMAP 16.4 closed the debt this bullet used to describe.
   The screen must render what the API returns, never the outcome of its own
   click.
+- The Sync tab shows the job's **name**, its **cadence** (a plain-language
+  "Every 10 min / 1 h / 1 d" or the cron expression) and, when it is
+  destructive, a "Deletes extras" badge. It used to print the numeric row id,
+  and there was no way to express a cadence at all — a scheduled job could only
+  be created through the API.
+- The New Sync form carries a **Job name**, a **Schedule** selector
+  (on demand / interval / cron) with the matching field, and the
+  **Delete extra files** box whose hint states the consequence in both
+  directions. The box is what selects `rclone sync` versus `rclone copy` and is
+  persisted with the job.
 - `frontend/src/lib/services/api.ts`: `getRcloneStatus`, `getCloudRemotes`,
   `getCloudProviders`, `getCloudMounts`, `addCloudRemote`, `deleteCloudRemote`,
   `mountCloudRemote`, `unmountCloudRemote`, `syncCloud`, `copyCloud`,
@@ -225,10 +235,13 @@ registry; a tracked child whose mount disappeared is reported
   "Run now" button and the scheduler go through `run_saved_job`, which calls
   `record_run`; a screen that renders `last_status` must read it from the API,
   not remember its own response (ROADMAP 16.4).
-- **A scheduled job never gains `--delete`.** `request_for` builds the request
-  from the stored definition with `delete: false`, `dry_run: false`,
-  `update: true` — a scheduled run must be no more destructive than a
-  hand-started one.
+- **A saved job never deletes more than it was created to.** `request_for`
+  builds the request from the stored definition with `delete: job.delete_extras`
+  (the admin's persisted choice, default `false`), `dry_run: false`,
+  `update: true`. Until the 2026-11-29 pass it hardcoded `delete: false` while
+  the transfer always ran `rclone sync` — which deletes — so a scheduled run
+  destroyed destination-only files the admin had never agreed to lose (see
+  "Transfer direction" below).
 - **One run per job at a time.** `JobRunGuard` is process-wide; without it the
   tick and a manual click would run two `rclone` processes over the same pair of
   directories.
@@ -380,6 +393,37 @@ possible and none is claimed.
 `transfer_history` row with operation `copy`, method `rclone-check`,
 `verified = true` only when the post-sync check passed on a non-dry run, and
 the failure message when it did not. A dry run is never marked verified.
+
+## Transfer direction and "delete extra files" (2026-11-29)
+
+Verified on production conditions against a real OneDrive remote and a real
+FUSE mount. Three defects made the transfer do the opposite of what the screen
+promised:
+
+1. **`--delete` does not exist.** `rclone sync` has no such flag (it answers
+   `unknown flag: --delete`, exit 1), so ticking "Delete extra files" made every
+   run fail.
+2. **Unticked still deleted.** With the box clear the argv was plain
+   `rclone sync`, which makes the destination identical by design — it wiped
+   destination-only files the admin had explicitly chosen to keep. A saved job
+   was worse: `request_for` hardcoded `delete: false` while the transfer always
+   ran `sync`, so a **scheduled** run destroyed files and then recorded `ok`.
+3. **A dry run always reported failure.** `rclone_check_args` returned an empty
+   argv for a dry run and the caller still launched it: a bare `rclone` exits 2,
+   so every preview surfaced as an error.
+
+The fix is one decision, not three: `rclone_transfer_command(delete)` picks
+`sync` when the admin asked for the destination to be mirrored and `copy`
+when not, and no transfer argv ever carries `--delete`. The choice is stored
+on the job (`sync_jobs.delete_extras`, migration 096, default `0`) so a
+scheduled run replays the admin's intent instead of inventing one. The
+post-transfer `rclone check --one-way --checksum` still runs whenever bytes
+actually moved, and is skipped (not launched empty) for a dry run.
+
+Tests: `handlers::rclone::tests::deleting_extra_files_selects_sync_and_leaving_it_clear_copies`,
+`no_transfer_argv_contains_the_nonexistent_delete_flag`,
+`a_saved_job_replays_its_own_delete_choice`;
+`cloudsync.spec.ts` section 15 (opt-in, real rclone).
 
 ## Related
 

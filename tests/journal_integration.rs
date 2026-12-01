@@ -686,6 +686,63 @@ async fn test_clear_is_a_clean_success_when_there_is_nothing_to_clear() {
     assert_eq!(body["success"], json!(true));
 }
 
+/// The invariant the Clear dialog's copy has to describe: clearing truncates
+/// the live files **in place**, so new activity is visible immediately.
+///
+/// Until 2026-11-28 all four locale files told the operator the opposite —
+/// "New activity won't appear here again until the log rotates tomorrow or the
+/// server restarts" (and the French version said "Ceci supprimé", not
+/// "supprime"). The behaviour was already right; the sentence was wrong, which
+/// is worse than a cosmetic bug: it hides a working feature behind a warning
+/// that a cautious admin would believe.
+#[tokio::test]
+async fn test_a_logged_event_appears_immediately_after_a_clear() {
+    let h = setup().await;
+    create_test_user(&h.state, "admin1", "Password123!", 2).await;
+    h.write_log(
+        "homevault.log",
+        "2026-07-17T10:00:00Z  INFO homevault::web: something before the clear\n",
+    );
+    let mut r = journal_router(h.state.clone());
+    let admin = login(&mut r, "admin1", "Password123!").await;
+
+    let (status, body) = send(
+        &mut r,
+        Method::DELETE,
+        "/api/journal/clear",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The file is still there (truncated, not unlinked) — that is what keeps
+    // the appender's inode alive.
+    assert!(h.log_files().contains(&"homevault.log".to_string()));
+
+    // A line written after the clear is read back on the very next query.
+    h.write_log(
+        "homevault.log",
+        "2026-07-17T10:05:00Z  INFO homevault::event: Admin 'x' created a share\n",
+    );
+    let (status, body) = send(
+        &mut r,
+        Method::GET,
+        "/api/journal/entries?source=app",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entries = body["data"].as_array().unwrap();
+    assert_eq!(
+        entries.len(),
+        1,
+        "the post-clear line must be visible without a restart: {body}"
+    );
+    assert_eq!(entries[0]["message"], "Admin 'x' created a share");
+}
+
 // ---------------------------------------------------------------------------
 // 5. Cleanup settings — the auto-retention preference
 // ---------------------------------------------------------------------------
@@ -836,6 +893,79 @@ async fn journal_export_csv_and_json_for_the_audit_source() {
         &mut router,
         Method::GET,
         "/api/journal/export?source=nope&format=csv",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// The bug this pins (live, 2026-11-28): `JournalExportQuery` flattens
+/// `JournalQuery`, and `serde_urlencoded` buffers a flattened map as strings.
+/// A bare `Option<u8>`/`Option<usize>` therefore could not be read from the
+/// query string, so the **numeric** filters were answered with the framework's
+/// generic `400 The request is not valid.` — while the very same filters worked
+/// on `/journal/entries`.
+///
+/// That is not a corner case: `Journal.svelte`'s Export CSV button sends
+/// `priority` whenever the System (journald) source is selected, so **exporting
+/// the system journal always failed**. Both documented numeric parameters must
+/// reach the read.
+#[tokio::test]
+async fn journal_export_accepts_the_numeric_filters_it_documents() {
+    let h = setup().await;
+    create_test_user(&h.state, "admin1", "Password123!", 2).await;
+    h.write_log(
+        "homevault.log",
+        "2026-11-28T10:00:00.000000Z  INFO homevault::web: boot",
+    );
+
+    let mut router = journal_router(h.state.clone());
+    let admin = login(&mut router, "admin1", "Password123!").await;
+
+    // `priority` + `limit` on the app source: both are documented parameters of
+    // the export, and both used to be a 400.
+    let (status, headers, body) = send_raw(
+        &mut router,
+        Method::GET,
+        "/api/journal/export?source=app&format=csv&priority=6&limit=50",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the documented numeric filters must not be refused: {body}"
+    );
+    assert!(headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .starts_with("text/csv"));
+    assert!(body.contains("boot"), "{body}");
+
+    // The audit source pages through the same flattened struct, so `offset`
+    // and `limit` must survive the query string too.
+    let (status, body) = send(
+        &mut router,
+        Method::GET,
+        "/api/journal/export?source=audit&format=json&limit=10&offset=0",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the audit export must accept limit/offset: {body}"
+    );
+
+    // A value that genuinely is not a number stays a clean 400 — the fix must
+    // not turn a typo into a silently ignored filter.
+    let (status, _) = send(
+        &mut router,
+        Method::GET,
+        "/api/journal/export?source=app&format=csv&priority=high",
         Some(&admin),
         None,
     )

@@ -1168,9 +1168,11 @@ test.describe('17 — Close endpoint', () => {
     const res = await page.request.post(`${BASE}/api/terminal/ticket`, {
       headers: { 'x-session-token': '' },
     });
-    // An empty string is a present session header with no matching CSRF token,
-    // so the CSRF middleware rejects it (403) ahead of the handler's own 401.
-    expect(res.status()).toBe(403);
+    // Since 2026-11-19 the session gate (`middleware::api_auth`) runs before
+    // CSRF and the extractors and answers `401` for an absent/empty session
+    // header, so the documented status is 401 — the old 403 expectation dated
+    // from the CSRF-first ordering (CLAUDE.md → Compliance, item 3).
+    expect(res.status()).toBe(401);
   });
 
   test('17.5 — invalid tab id is rejected', async ({ page }) => {

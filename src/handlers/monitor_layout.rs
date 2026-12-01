@@ -166,7 +166,7 @@ pub async fn handle_get_monitor_layout(
     .await
     {
         Ok(layout_json) => ResponseHelper::json_success(MonitorLayoutResponse { layout_json }),
-        Err(e) => ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     }
 }
 
@@ -197,7 +197,7 @@ pub async fn handle_set_monitor_layout(
 
     match result {
         Ok(_) => ResponseHelper::json_success(serde_json::json!({})),
-        Err(e) => ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     }
 }
 

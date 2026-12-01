@@ -136,7 +136,7 @@ test.beforeAll(async ({ playwright }) => {
 });
 
 test('1.1 — an instance that receives nothing explains what the role is for', async ({ page }) => {
-  await page.route('**/api/backup-target**', (route) =>
+  await page.route('**/api/backup-target', (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(targetState()) }),
   );
   await openDestinations(page, adminTokens);
@@ -147,7 +147,7 @@ test('1.1 — an instance that receives nothing explains what the role is for', 
 });
 
 test('1.2 — a tenant shows its repository address, its usage and its quota verdict', async ({ page }) => {
-  await page.route('**/api/backup-target**', (route) =>
+  await page.route('**/api/backup-target', (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(targetState({ tenants: [tenant()] })) }),
   );
   await openDestinations(page, adminTokens);
@@ -159,7 +159,7 @@ test('1.2 — a tenant shows its repository address, its usage and its quota ver
 });
 
 test('1.3 — a tenant over its quota is called out, not silently broken', async ({ page }) => {
-  await page.route('**/api/backup-target**', (route) =>
+  await page.route('**/api/backup-target', (route) =>
     route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -205,6 +205,10 @@ test('2.1 — creating a tenant reveals the secrets exactly once, and never in t
 
   await expect(page.locator('[data-testid="destinations-token"]')).toHaveValue('tok_E2EONLY_0123456789abcdef');
   await expect(page.locator('[data-testid="destinations-password"]')).toHaveValue('pw_E2EONLY_0123456789abcdef');
+  const commands = page.locator('[data-testid="destinations-setup-commands"]');
+  await expect(commands).toContainText('export RESTIC_REST_USERNAME=laptop-julie');
+  await expect(commands).toContainText('export RESTIC_REST_PASSWORD=tok_E2EONLY_0123456789abcdef');
+  await expect(commands).toContainText('export RESTIC_PASSWORD=pw_E2EONLY_0123456789abcdef');
   expect(posts).toBe(1);
 
   // A secret must never end up in a URL or in localStorage.
@@ -230,7 +234,57 @@ test('2.2 — a refused creation shows the server reason inside the modal', asyn
   await page.getByRole('button', { name: /add a computer/i }).click();
   await page.locator('[data-testid="destinations-name"]').fill('laptop-julie');
   await page.getByRole('button', { name: /^(Create|Créer|Erstellen|Crear)$/ }).click();
-  await expect(page.getByRole('alert')).toContainText('already exists');
+  await expect(page.getByRole('dialog', { name: 'Add a computer' }).getByRole('alert')).toContainText('already exists');
+});
+
+test('2.2a — an invalid computer name is refused in the dialog without a request', async ({ page }) => {
+  // The name becomes a directory and a rest-server user: the dialog applies
+  // the server's rule itself, so a French reader gets the reason in French and
+  // no doomed POST leaves the browser.
+  let posts = 0;
+  await page.route('**/api/backup-target/tenants', (route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    posts += 1;
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, data: {} }) });
+  });
+  await page.route('**/api/backup-target', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(targetState()) }),
+  );
+  await openDestinations(page, adminTokens);
+  await page.getByRole('button', { name: /add a computer/i }).click();
+  const dialog = page.getByRole('dialog', { name: 'Add a computer' });
+  await page.locator('[data-testid="destinations-name"]').fill('../evil');
+  await page.getByRole('button', { name: /^(Create|Créer|Erstellen|Crear)$/ }).click();
+
+  await expect(dialog.getByRole('alert')).toBeVisible();
+  await expect(dialog.getByRole('alert')).toContainText(/letters|lettres|letras|Buchstaben/i);
+  // The server's raw English sentence is not what the reader sees.
+  await expect(dialog.getByRole('alert')).not.toContainText(/tenant name/i);
+  await expect(dialog).toBeVisible();
+  expect(posts).toBe(0);
+});
+
+test('2.2b — an out-of-range port is refused next to the field without a request', async ({ page }) => {
+  // The API takes a `u16`, so 70000 is refused while the JSON body is parsed
+  // and the reader gets the generic "wrong type" sentence from far away from
+  // the field. The card applies the range itself and keeps the dialog open.
+  let puts = 0;
+  await page.route('**/api/backup-target/config', (route) => {
+    if (route.request().method() !== 'PUT') return route.fallback();
+    puts += 1;
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(targetState()) });
+  });
+  await page.route('**/api/backup-target', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(targetState()) }),
+  );
+  await openDestinations(page, adminTokens);
+  const settings = page.locator('[data-testid="destinations-settings"]');
+  await page.locator('[data-testid="destinations-port"]').fill('70000');
+  await settings.getByRole('button', { name: /^(Save|Enregistrer|Speichern|Guardar)$/ }).click();
+
+  await expect(settings.getByRole('alert')).toBeVisible();
+  await expect(settings.getByRole('alert')).toContainText(/65535/);
+  expect(puts).toBe(0);
 });
 
 test('2.3 — rotating a token asks first and never fires when cancelled', async ({ page }) => {
@@ -239,7 +293,7 @@ test('2.3 — rotating a token asks first and never fires when cancelled', async
     rotates += 1;
     return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, data: {} }) });
   });
-  await page.route('**/api/backup-target**', (route) =>
+  await page.route('**/api/backup-target', (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(targetState({ tenants: [tenant()] })) }),
   );
   await openDestinations(page, adminTokens);
@@ -251,8 +305,195 @@ test('2.3 — rotating a token asks first and never fires when cancelled', async
   expect(rotates).toBe(0);
 });
 
+test('2.4 — an unchanged quota keeps its exact bytes and verification can be toggled', async ({ page }) => {
+  const payloads: any[] = [];
+  await page.route('**/api/backup-target/tenants/3', async (route) => {
+    if (route.request().method() !== 'PUT') return route.fallback();
+    payloads.push(route.request().postDataJSON());
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(targetState({ tenants: [tenant({ quota_bytes: 1_610_612_736, verify_enabled: false })] })),
+    });
+  });
+  await page.route('**/api/backup-target', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(targetState({ tenants: [tenant({ quota_bytes: 1_610_612_736, verify_enabled: false })] })),
+    }),
+  );
+  await openDestinations(page, adminTokens);
+  const row = page.locator('[data-testid="destinations-tenant"]').first();
+  await expect(row.locator('[data-testid="destinations-quota"]')).toHaveValue('1.5');
+  await row.getByRole('button', { name: /^(Save|Enregistrer|Speichern|Guardar)$/ }).click();
+  await expect.poll(() => payloads.length).toBe(1);
+  expect(payloads[0].quota_bytes).toBe(1_610_612_736);
+
+  await row.getByRole('switch').click();
+  await row.getByRole('button', { name: /^(Save|Enregistrer|Speichern|Guardar)$/ }).click();
+  await expect.poll(() => payloads.length).toBe(2);
+  expect(payloads[1].verify_enabled).toBe(true);
+});
+
+test('2.5 — delete can be cancelled or explicitly purge received data', async ({ page }) => {
+  let deletes = 0;
+  let deletePayload: any = null;
+  await page.route('**/api/backup-target/tenants/3', async (route) => {
+    if (route.request().method() !== 'DELETE') return route.fallback();
+    deletes += 1;
+    deletePayload = route.request().postDataJSON();
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(targetState()),
+    });
+  });
+  await page.route('**/api/backup-target', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(targetState({ tenants: [tenant()] })),
+    }),
+  );
+  await openDestinations(page, adminTokens);
+  await page.locator('[data-testid="destinations-delete"]').first().click();
+  let dialog = page.locator('[data-slot="dialog-content"]');
+  await dialog.getByRole('button', { name: /^(Cancel|Annuler|Abbrechen|Cancelar)$/ }).click();
+  expect(deletes).toBe(0);
+
+  await page.locator('[data-testid="destinations-delete"]').first().click();
+  dialog = page.locator('[data-slot="dialog-content"]');
+  await dialog.getByRole('checkbox').check();
+  await dialog.getByRole('button', { name: /^(Delete|Supprimer|Löschen|Eliminar)$/ }).click();
+  await expect.poll(() => deletes).toBe(1);
+  expect(deletePayload).toEqual({ delete_data: true });
+});
+
+test('2.6 — rotation shows only the new HTTP token and keeps backups readable', async ({ page }) => {
+  await page.route('**/api/backup-target/tenants/3/rotate', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        success: true,
+        data: {
+          token: 'new-token',
+          repository_url: 'rest:http://homevault.local:8001/laptop-julie/',
+          warning: 'The repository encryption password is unchanged, so existing snapshots remain readable.',
+        },
+      }),
+    }),
+  );
+  await page.route('**/api/backup-target', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(targetState({ tenants: [tenant()] })),
+    }),
+  );
+  await openDestinations(page, adminTokens);
+  await page.locator('[data-testid="destinations-rotate"]').first().click();
+  const dialog = page.locator('[data-slot="dialog-content"]');
+  await dialog.getByRole('button', { name: /^(Confirm|Confirmer|Bestätigen|Confirmar)$/ }).click();
+  await expect(page.locator('[data-testid="destinations-token"]')).toHaveValue('new-token');
+  await expect(page.locator('[data-testid="destinations-password"]')).toHaveCount(0);
+  const commands = page.locator('[data-testid="destinations-setup-commands"]');
+  await expect(commands).toContainText('export RESTIC_REST_PASSWORD=new-token');
+  await expect(commands).not.toContainText('export RESTIC_PASSWORD=');
+  await expect(page.getByText(/existing backups remain readable/i)).toBeVisible();
+});
+
+test('2.7 — a refused delete keeps the dialog open with the reason', async ({ page }) => {
+  await page.route('**/api/backup-target/tenants/3', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: false, message: 'repository is busy' }),
+    }),
+  );
+  await page.route('**/api/backup-target', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(targetState({ tenants: [tenant()] })),
+    }),
+  );
+  await openDestinations(page, adminTokens);
+  await page.locator('[data-testid="destinations-delete"]').first().click();
+  const dialog = page.locator('[data-slot="dialog-content"]');
+  await dialog.getByRole('button', { name: /^(Delete|Supprimer|Löschen|Eliminar)$/ }).click();
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole('alert')).toContainText('repository is busy');
+});
+
+/**
+ * The defect this pins (live, 2026-11-29): the delete dialog keeps a tenant's
+ * received backups by default, and that is right — nothing is destroyed by
+ * accident. But the tenant row was the only handle the API had on the kept
+ * directory: once deleted, the folder stayed for ever, creating the same name
+ * answered "purge it before reusing the name", and **nothing** in the product
+ * could purge it, so the only route left was a shell on the host. The state
+ * now carries a `retained` list and the screen offers the purge.
+ */
+test('2.8 — backups kept from a removed computer can be reclaimed from the screen', async ({ page }) => {
+  const retained = [{ name: 'laptop-julie', repo_path: '/var/lib/homevault/backup-target/laptop-julie', used_bytes: 3145728 }];
+  let purged = '';
+  await page.route('**/api/backup-target', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(targetState({ retained })),
+    }),
+  );
+  await page.route('**/api/backup-target/retained/*/purge', (route) => {
+    purged = decodeURIComponent(route.request().url());
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(targetState({ retained: [] })),
+    });
+  });
+  await openDestinations(page, adminTokens);
+
+  const card = page.locator('[data-testid="destinations-retained"]');
+  await expect(card).toBeVisible();
+  // It names the folder and measures what it holds, so the admin knows what
+  // the 3 GB is before pressing anything.
+  await expect(card).toContainText('laptop-julie');
+  await expect(card).toContainText('3.0 MB');
+
+  await card.locator('[data-testid="destinations-purge-retained"]').click();
+  // The purge is permanent, so it asks first and names the space it frees.
+  const dialog = page.locator('[data-slot="dialog-content"]').filter({ hasText: /laptop-julie/ });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('3.0 MB');
+  // Cancelling never fires the request.
+  await dialog.getByRole('button', { name: /^(Cancel|Annuler|Abbrechen|Cancelar)$/ }).click();
+  await expect(dialog).toBeHidden();
+  expect(purged).toBe('');
+
+  await card.locator('[data-testid="destinations-purge-retained"]').click();
+  await page.getByTestId('destinations-purge-retained-confirm').click();
+  await expect.poll(() => purged).toContain('/retained/laptop-julie/purge');
+  // The list comes back empty, and the card disappears with it.
+  await expect(page.locator('[data-testid="destinations-retained"]')).toHaveCount(0);
+});
+
+test('2.9 — a live tenant is never offered the retained-data purge', async ({ page }) => {
+  await page.route('**/api/backup-target', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(targetState({ tenants: [tenant()], retained: [] })),
+    }),
+  );
+  await openDestinations(page, adminTokens);
+  await expect(page.locator('[data-testid="destinations-retained"]')).toHaveCount(0);
+});
+
 test('3.1 — the screen warns when the programs it needs are missing', async ({ page }) => {
-  await page.route('**/api/backup-target**', (route) =>
+  await page.route('**/api/backup-target', (route) =>
     route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -265,7 +506,7 @@ test('3.1 — the screen warns when the programs it needs are missing', async ({
 });
 
 test('3.2 — a failed load says so instead of showing an empty screen', async ({ page }) => {
-  await page.route('**/api/backup-target**', (route) =>
+  await page.route('**/api/backup-target', (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: false, message: 'database is locked' }) }),
   );
   await openDestinations(page, adminTokens);
@@ -273,7 +514,7 @@ test('3.2 — a failed load says so instead of showing an empty screen', async (
 });
 
 test('4.1 — the screen is readable at 360px with no duplicate ids', async ({ page }) => {
-  await page.route('**/api/backup-target**', (route) =>
+  await page.route('**/api/backup-target', (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(targetState({ tenants: [tenant()] })) }),
   );
   await page.setViewportSize({ width: 360, height: 720 });

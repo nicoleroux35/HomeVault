@@ -480,7 +480,9 @@ async fn test_model_set_for_admin_updates_the_active_model_then_restore() {
 #[tokio::test]
 async fn test_recommend_requires_a_session() {
     // This used to be the only chat endpoint with no auth — it exposed the
-    // host's RAM + GPU to any caller. Fixed to match its siblings.
+    // host's RAM + GPU to any caller. Fixed to match its siblings, then
+    // hardened to the documented `401` status: a body-level refusal that still
+    // carried a `data` object made "did the call succeed?" ambiguous.
     let (state, _tmp, _g) = setup_state().await;
     let mut router = chat_router(state);
 
@@ -492,16 +494,13 @@ async fn test_recommend_requires_a_session() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["success"], false);
     // no host details leaked to an unauthenticated caller
-    assert_eq!(body["data"]["system"]["total_ram_gb"].as_u64(), Some(0));
-    assert!(body["data"]["recommendations"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(body.get("data").is_none_or(serde_json::Value::is_null));
+    assert!(body.get("recommendations").is_none());
 
-    let (_, body) = send(
+    let (status, body) = send(
         &mut router,
         Method::GET,
         "/api/chat/models/recommend",
@@ -509,6 +508,7 @@ async fn test_recommend_requires_a_session() {
         None,
     )
     .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["success"], false);
 }
 

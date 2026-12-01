@@ -109,15 +109,37 @@ async function openSmbTab(page: Page, tokens: Tokens) {
   await page.waitForSelector('[data-testid="shares-time-machine"]', { timeout: 10_000 });
 }
 
-/** The share list, the SMB config and the Time Machine map, all mocked. */
-async function mockShares(page: Page, tm: Record<string, { enabled: boolean; quota_gb: number }>, onPut?: (body: any) => void) {
+/**
+ * The share list, the SMB config and the Time Machine map, all mocked.
+ *
+ * The map is **stateful**: a successful `PUT` updates what the next
+ * `GET /api/shares/smb/time-machine` answers. That is what the real server
+ * does, and Shares revalidates on focus (`onAppVisible → refreshCurrent →
+ * loadSmbTimeMachine`), so a mock that always answered the original map would
+ * roll the screen back to "off" a second after a successful toggle — the
+ * failure looked like a product bug in 2.1 and was a mock that could not be
+ * re-read. `onPut` still receives every PUT body for the request assertions.
+ */
+async function mockShares(
+  page: Page,
+  tm: Record<string, { enabled: boolean; quota_gb: number }>,
+  onPut?: (body: any) => void,
+) {
+  const live: Record<string, { enabled: boolean; quota_gb: number }> = { ...tm };
   await page.route('**/api/shares/smb/time-machine', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, data: tm }) }),
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: true, data: live }),
+    }),
   );
   await page.route('**/api/shares/*/smb/time-machine', (route) => {
     if (route.request().method() !== 'PUT') return route.fallback();
     const body = JSON.parse(route.request().postData() || '{}');
     onPut?.(body);
+    const url = new URL(route.request().url());
+    const name = decodeURIComponent(url.pathname.split('/')[3] ?? '');
+    live[name] = { enabled: !!body.enabled, quota_gb: Number(body.quota_gb) || 0 };
     return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, data: {} }) });
   });
   await page.route('**/api/shares/smb/config', (route) =>

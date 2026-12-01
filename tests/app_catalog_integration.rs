@@ -213,6 +213,54 @@ async fn test_catalog_list_returns_builtin_apps() {
 }
 
 #[tokio::test]
+async fn test_catalog_list_localizes_the_description_from_the_request() {
+    // The card's description is language data. The handler used the process
+    // locale ("en"), so a French interface showed the English text even though
+    // every manifest ships `description_fr/_de/_es`.
+    let (state, _tmp, _g) = setup_state().await;
+    mk_user(&state, "u", "pw012345", 2).await;
+    let mut r = router(state);
+    let token = login(&mut r, "u", "pw012345").await;
+
+    let (status, body) = send(
+        &mut r,
+        Method::GET,
+        "/api/docker/catalog?lang=fr",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let apps = body["data"].as_array().expect("array");
+    let jellyfin = apps
+        .iter()
+        .find(|a| a["app_id"] == "jellyfin")
+        .expect("jellyfin present");
+    let fr = jellyfin["description"].as_str().expect("description");
+    assert!(
+        fr.contains('é') || fr.contains('è') || fr.contains('ê') || fr.contains(" d'"),
+        "expected a French description, got {fr:?}"
+    );
+
+    // An unknown locale falls back to English instead of failing.
+    let (status, body) = send(
+        &mut r,
+        Method::GET,
+        "/api/docker/catalog?lang=xx",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let apps = body["data"].as_array().expect("array");
+    let jellyfin = apps
+        .iter()
+        .find(|a| a["app_id"] == "jellyfin")
+        .expect("jellyfin present");
+    assert_ne!(jellyfin["description"].as_str().unwrap(), fr);
+}
+
+#[tokio::test]
 async fn test_catalog_list_filters_member_by_granted_apps() {
     use homevault::storage::resource_share_repo::{
         ResourceKind, ResourcePermission, ResourceShareRepository,

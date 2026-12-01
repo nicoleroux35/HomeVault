@@ -21,10 +21,11 @@
   import { api } from '$lib/services/api';
   import { t, translate } from '$lib/stores/i18n';
   import { notificationsStore } from '$lib/stores/notifications';
-  import { Button, Spinner, Badge, Modal } from '$lib/components/theme';
+  import { Button, Spinner, Badge, Modal, Alert } from '$lib/components/theme';
   import { PageLayout, ConfirmDialog, StatCard, EmptyState } from '$lib/components/app';
   import { createConfirmState } from '$lib/utils/confirmDialog.svelte';
   import { cn } from '$lib/utils.js';
+  import { onAppVisible } from '$lib/utils/autoRevalidate';
   import WindowHeader from '$lib/components/desktop/WindowHeader.svelte';
   import { IconShield, IconPlus, IconPower, IconDeviceMobile, IconTrash, IconUpload, IconDownload, IconLoader, IconCheck, IconCopy } from '$lib/icons/lucide';
 
@@ -149,10 +150,11 @@
   // generated/detected automatically server-side.
   let wgPeerName = '';
 
-  // The one-time reveal after creating a peer: its raw client config text
-  // (for "Download .conf") and the same text rendered as a QR code data URL
-  // (for scanning with the WireGuard app) — never fetchable again after
-  // this modal closes, since the server never stores the private key.
+  // The reveal shown after creating a peer: its raw client config text (for
+  // "Download .conf") and the same text rendered as a QR code data URL (for
+  // scanning with the WireGuard app). The keys are also persisted (migration
+  // 026), so the same config can be re-displayed later from the peer card —
+  // "Afficher le QR code" reads it back from GET /wireguard/peers/{id}/config.
   let newPeerName = '';
   let newPeerConfig = '';
   let newPeerQrDataUrl = '';
@@ -175,6 +177,8 @@
   // Loading states
   let creatingWg = false;
   let creatingOvpn = false;
+  /** Why the last OpenVPN import failed — shown inside the dialog. */
+  let ovpnError = '';
   let revokingPeerId: string | null = null;
 
   // ---------------------------------------------------------------------------
@@ -196,6 +200,15 @@
     await loadAll();
   });
 
+  // No manual refresh: revalidate on window focus + a slow poll. The peers,
+  // the client tunnels and the server card all show *live* tunnel state
+  // (handshake age, interface up/down), which changes out of band — a device
+  // connecting or dropping had no way to appear without leaving and
+  // reopening the window, and the "last handshake" column stayed frozen.
+  onMount(() =>
+    onAppVisible(() => { void reloadData(); }, { pollMs: 30_000 }),
+  );
+
   // ---------------------------------------------------------------------------
   // Data Loading
   // ---------------------------------------------------------------------------
@@ -207,6 +220,13 @@
 
   async function loadAll() {
     loading = true;
+    await reloadData();
+    loading = false;
+  }
+
+  /// Refresh every list without touching `loading` — the initial load shows a
+  /// spinner, a revalidation must not replace the screen with it.
+  async function reloadData() {
     await loadCapabilities();
     await Promise.all([
       loadConnections(),
@@ -215,19 +235,24 @@
       capabilities?.wireguard ? loadWireGuardPeers() : Promise.resolve(),
       capabilities?.wireguard ? loadWireGuardClients() : Promise.resolve(),
     ]);
-    loading = false;
   }
 
   async function loadCapabilities() {
     const response = await api.getVpnCapabilities();
     if (response.success && response.data) {
+      // The default tab is chosen once, on the first load. Capabilities do not
+      // change at runtime, and re-running this on a revalidation used to snap
+      // the user back to WireGuard every poll — someone reading the OpenVPN tab
+      // was thrown out of it.
+      const firstLoad = capabilities === null;
       capabilities = response.data.capabilities;
 
-      // Set default tab based on capabilities
-      if (capabilities?.wireguard) {
-        activeTab = 'wireguard';
-      } else if (capabilities?.openvpn) {
-        activeTab = 'openvpn';
+      if (firstLoad) {
+        if (capabilities?.wireguard) {
+          activeTab = 'wireguard';
+        } else if (capabilities?.openvpn) {
+          activeTab = 'openvpn';
+        }
       }
     }
   }
@@ -536,12 +561,15 @@
     });
 
     if (response.success) {
+      ovpnError = '';
       showOpenVPNModal = false;
       resetOpenVPNForm();
       await loadConnections();
       notifyVpn(translate('vpn.ovpn_created', { name: ovpnName }));
     } else {
-      notifyVpn(response.error || translate('vpn.ovpn_create_failed'), 'error');
+      // Keep the dialog open and say why: a notification behind it only
+      // told the person that *something* failed.
+      ovpnError = response.message || response.error || translate('vpn.ovpn_create_failed');
     }
 
     creatingOvpn = false;
@@ -682,7 +710,7 @@
       </Button>
     {/if}
     {#if activeTab === 'openvpn' && capabilities?.openvpn}
-      <Button variant="primary" data-testid="vpn-btn" onclick={() => { showOpenVPNModal = true; }}>
+      <Button variant="primary" data-testid="vpn-btn" onclick={() => { ovpnError = ''; showOpenVPNModal = true; }}>
         <IconPlus size={16} />
         <span>{$t('vpn.new_openvpn')}</span>
       </Button>
@@ -769,7 +797,7 @@
             <div data-testid="vpn-card" class="rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)] overflow-hidden">
               <div class="flex items-center justify-between gap-3 px-4 pt-4">
                 <div class="flex items-center gap-3 min-w-0">
-                  <span class="grid place-items-center w-8 h-8 rounded-[9px] flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary)]"><IconDeviceMobile size={20} /></span>
+                  <span class="grid place-items-center w-8 h-8 rounded-badge flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]"><IconDeviceMobile size={20} /></span>
                   <div class="min-w-0">
                     <div data-testid="vpn-card-name" class="text-sm font-bold text-[var(--hv-shell-text-strong)] truncate">{peer.name}</div>
                     <div class="text-xs text-[var(--hv-shell-text-2)]">WireGuard</div>
@@ -805,7 +833,7 @@
             <div data-testid="vpn-client-card" class="rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)] overflow-hidden">
               <div class="flex items-center justify-between gap-3 px-4 pt-4">
                 <div class="flex items-center gap-3 min-w-0">
-                  <span class="grid place-items-center w-8 h-8 rounded-[9px] flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary)]"><IconShield size={20} /></span>
+                  <span class="grid place-items-center w-8 h-8 rounded-badge flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]"><IconShield size={20} /></span>
                   <div class="min-w-0">
                     <div data-testid="vpn-client-name" class="text-sm font-bold text-[var(--hv-shell-text-strong)] truncate">{client.name}</div>
                     <div class="text-xs text-[var(--hv-shell-text-2)]">WireGuard · {client.interface}</div>
@@ -845,7 +873,7 @@
       {#if openvpnConnections.length === 0}
         <EmptyState data-testid="vpn-empty-title" title={$t('vpn.no_ovpn_title')} description={$t('vpn.no_ovpn_desc')}>
           {#snippet iconSnippet()}<IconShield size={32} strokeWidth={1.8} />{/snippet}
-          {#snippet action()}<Button variant="primary" data-testid="vpn-btn" onclick={() => { showOpenVPNModal = true; }}><IconPlus size={16} /> <span>{$t('vpn.new_connection')}</span></Button>{/snippet}
+          {#snippet action()}<Button variant="primary" data-testid="vpn-btn" onclick={() => { ovpnError = ''; showOpenVPNModal = true; }}><IconPlus size={16} /> <span>{$t('vpn.new_connection')}</span></Button>{/snippet}
         </EmptyState>
       {:else}
         <div class="grid gap-4 [grid-template-columns:repeat(auto-fill,minmax(280px,1fr))]">
@@ -853,7 +881,7 @@
             <div data-testid="vpn-card" class="rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)] overflow-hidden">
               <div class="flex items-center justify-between gap-3 px-4 pt-4">
                 <div class="flex items-center gap-3 min-w-0">
-                  <span class="grid place-items-center w-8 h-8 rounded-[9px] flex-none bg-[var(--hv-warning-bg)] text-[var(--hv-warning)]"><IconShield size={20} /></span>
+                  <span class="grid place-items-center w-8 h-8 rounded-badge flex-none bg-[var(--hv-warning-bg)] text-[var(--hv-warning)]"><IconShield size={20} /></span>
                   <div class="min-w-0">
                     <div data-testid="vpn-card-name" class="text-sm font-bold text-[var(--hv-shell-text-strong)] truncate">{conn.name}</div>
                     <div class="text-xs text-[var(--hv-shell-text-2)]">OpenVPN</div>
@@ -901,7 +929,7 @@
   {#snippet footer()}
     <div class="flex gap-2.5 justify-end">
       <Button variant="ghost" onclick={() => { showWireGuardModal = false; wgPeerName = ''; }} disabled={creatingWg}>{$t('vpn.cancel')}</Button>
-      <Button variant="primary" onclick={createWireGuardPeer} disabled={creatingWg || !wgPeerName.trim()}>{creatingWg ? $t('vpn.creating_device') : $t('vpn.create_device')}</Button>
+      <Button variant="primary" onclick={createWireGuardPeer} disabled={creatingWg || !wgPeerName.trim()} data-testid="vpn-create-device-btn">{creatingWg ? $t('vpn.creating_device') : $t('vpn.create_device')}</Button>
     </div>
   {/snippet}
 </Modal>
@@ -932,6 +960,11 @@
       <div class="flex flex-col gap-1.5"><label for="ovpn-pass" class="text-c-label font-semibold text-[var(--hv-shell-text-strong)]">{$t('vpn.password_label')}</label><input id="ovpn-pass" class="w-full h-11 px-3 border border-[var(--hv-shell-border-strong)] rounded-lg bg-[var(--hv-shell-border-soft)] text-sm outline-none focus:border-[var(--hv-primary)]" type="password" bind:value={ovpnPassword} placeholder="password" /></div>
     </div>
   </div>
+  {#if ovpnError}
+    <div class="mt-3" role="alert" data-testid="vpn-create-error">
+      <Alert variant="error">{ovpnError}</Alert>
+    </div>
+  {/if}
   {#snippet footer()}
     <div class="flex gap-2.5 justify-end">
       <Button variant="ghost" onclick={() => showOpenVPNModal = false} disabled={creatingOvpn}>{$t('vpn.cancel')}</Button>

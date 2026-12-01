@@ -136,7 +136,58 @@ async function openGuidedRedundancy(page: Page) {
   ).toBeVisible({ timeout: 15_000 });
 }
 
+/** Opens Storage on the "Virtual disks" tab, where the toolbar entry lives. */
+async function gotoVirtualDisksTab(page: Page) {
+  await gotoDesktop(page);
+  await page.locator('.hv-dock-item[aria-label="Applications"]').click();
+  const tile = page.locator('.lp-card[data-app-id="storage"]');
+  await tile.waitFor({ state: 'visible', timeout: 10_000 });
+  await tile.click();
+  await page.getByRole('tab', { name: /virtual disks/i }).click();
+}
+
 test.describe('Guided redundancy dialog', () => {
+  test('the suggestions stay reachable once an array already exists', async ({
+    page,
+    request,
+  }) => {
+    await seedSession(page, await apiLogin(request));
+    await mockStorage(page, [layout()]);
+    // One existing array means the empty state is gone; the dialog must still
+    // have an entry point, otherwise adding a disk gives the user no way to
+    // see what the new layout could be.
+    await page.route('**/api/storage/virtual-disks', (route: Route) =>
+      route.fulfill({
+        json: {
+          success: true,
+          data: [
+            {
+              name: 'pool-raid1',
+              pool_type: 'Mdadm',
+              device_count: 2,
+              size_bytes: 2_000_000_000_000,
+              used_bytes: 100_000_000_000,
+              mount_point: '/mnt/pool-raid1',
+              health: 'healthy',
+            },
+          ],
+        },
+      })
+    );
+
+    await gotoVirtualDisksTab(page);
+    await expect(page.locator('[data-testid="storage-vd-card"]').first()).toBeVisible({
+      timeout: 20_000,
+    });
+
+    const entry = page.locator('[data-testid="storage-guided-redundancy"]');
+    await expect(entry).toBeVisible();
+    await entry.click();
+    await expect(
+      page.getByRole('dialog', { name: /RAID layout suggestions/i })
+    ).toBeVisible({ timeout: 15_000 });
+  });
+
   test('the empty state explains why nothing is suggested', async ({ page, request }) => {
     await seedSession(page, await apiLogin(request));
     await mockStorage(page, []);
@@ -161,9 +212,15 @@ test.describe('Guided redundancy dialog', () => {
     await expect(card).toContainText('66.7%');
     await expect(card).toContainText('TB');
 
-    // Creating an array from a recommendation is not implemented; the dialog
-    // says so before the user clicks anything.
-    await expect(page.locator('[data-testid="gr-apply-unavailable"]')).toBeVisible();
+    // Apply is real since 2026-11-29 (`POST …/apply/{id}` creates the array
+    // through the same `handle_raid_create` path Storage uses), so the dialog
+    // no longer needs a "not implemented" sentence. What it must still do is
+    // warn before the destructive step and keep Apply disabled until a layout
+    // is actually selected.
+    await expect(page.locator('[data-testid="gr-apply-unavailable"]')).toHaveCount(0);
+    await expect(page.locator('[data-testid="gr-apply"]')).toBeDisabled();
+    await page.locator('[data-testid="gr-select-raid5"]').check();
+    await expect(page.locator('[data-testid="gr-apply"]')).toBeEnabled();
   });
 
   test('a card is selectable with the keyboard alone', async ({ page, request }) => {
@@ -196,28 +253,67 @@ test.describe('Guided redundancy dialog', () => {
     await expect(page.getByText(/One disk may fail without losing data/i)).toBeVisible();
   });
 
-  test('the apply action never claims to have created anything', async ({ page, request }) => {
+  test('the apply action warns before it erases, and closes only once the server confirms', async ({
+    page,
+    request,
+  }) => {
     await seedSession(page, await apiLogin(request));
     await mockStorage(page, [layout()]);
     await openGuidedRedundancy(page);
 
-    // There is no POST to `apply` at all: the dialog states the limitation and
-    // closes. A click that silently did nothing would be worse than a sentence.
+    // The real endpoint is destructive (it creates an array through
+    // `handle_raid_create`, which wipes the listed disks), so the dialog must
+    // (1) prove the warning on the first click and (2) send nothing yet.
     let applied = 0;
     await page.route('**/api/storage/guided-redundancy/apply/**', (route: Route) => {
       applied += 1;
-      return route.fulfill({
-        status: 501,
-        json: { success: false, message: 'not implemented' },
-      });
+      return route.fulfill({ status: 200, json: { success: true, data: {} } });
     });
 
     await page.locator('[data-testid="gr-select-raid5"]').check();
     await page.locator('[data-testid="gr-apply"]').click();
+
+    // First click only asks for confirmation: the destructive warning appears
+    // and no request has left the browser.
+    await expect(page.locator('[data-testid="gr-apply-warning"]')).toBeVisible();
+    expect(applied).toBe(0);
+    await expect(
+      page.getByRole('dialog', { name: /RAID layout suggestions/i })
+    ).toBeVisible();
+
+    // The second click is the one that applies; the dialog closes on success.
+    await page.locator('[data-testid="gr-apply"]').click();
     await expect(
       page.getByRole('dialog', { name: /RAID layout suggestions/i })
     ).toBeHidden({ timeout: 10_000 });
-    expect(applied).toBe(0);
+    expect(applied).toBe(1);
+  });
+
+  test('a refused apply keeps the dialog open and names the reason', async ({ page, request }) => {
+    await seedSession(page, await apiLogin(request));
+    await mockStorage(page, [layout()]);
+    await openGuidedRedundancy(page);
+
+    await page.route('**/api/storage/guided-redundancy/apply/**', (route: Route) =>
+      route.fulfill({
+        status: 400,
+        json: { success: false, message: 'Device /dev/sdb is not available' },
+      }),
+    );
+
+    await page.locator('[data-testid="gr-select-raid5"]').check();
+    await page.locator('[data-testid="gr-apply"]').click(); // ask to confirm
+    await page.locator('[data-testid="gr-apply"]').click(); // apply
+
+    // A refusal must never look like a success: the dialog stays, the reason
+    // is shown inside it, and the button is usable again.
+    await expect(
+      page.getByRole('dialog', { name: /RAID layout suggestions/i })
+    ).toBeVisible();
+    await expect(page.locator('[data-testid="gr-apply-error"]')).toContainText(
+      /not available/i,
+    );
+    await expect(page.locator('[data-testid="gr-apply"]')).toBeEnabled();
   });
 
   test('the dialog traps focus while it is open', async ({ page, request }) => {

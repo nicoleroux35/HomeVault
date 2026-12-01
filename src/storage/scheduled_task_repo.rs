@@ -148,40 +148,64 @@ impl ScheduledTaskRepository {
         enabled: bool,
         timezone: Option<&str>,
         next_run_at: Option<&str>,
+        reset_summary: bool,
     ) -> Result<(), sqlx::Error> {
         let now = Utc::now().to_rfc3339();
-        // Editing type/payload resets the run summary — the old values no
-        // longer describe the task that will run next.
+        // Only a change of **what the task runs** (type/payload) resets the run
+        // summary: a rename, a new cron or a new timezone leaves the last run's
+        // status and timestamp describing the same work. The old code cleared
+        // `last_status` on every edit and kept `last_run_at`, so a rename
+        // showed "Never run" next to the timestamp of its last run
+        // (2026-11-21).
+        // Two literal statements (never a format!-ed one): sqlx's SQL-safety
+        // check must stay able to audit every query.
+        let q = if reset_summary {
+            sqlx::query(
+                "UPDATE scheduled_tasks SET name = ?, task_type = ?, cron = ?, payload = ?, \
+                 enabled = ?, timezone = ?, next_run_at = ?, last_status = NULL, \
+                 last_error = NULL, updated_at = ? WHERE id = ?",
+            )
+        } else {
+            sqlx::query(
+                "UPDATE scheduled_tasks SET name = ?, task_type = ?, cron = ?, payload = ?, \
+                 enabled = ?, timezone = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
+            )
+        };
+        q.bind(name)
+            .bind(task_type)
+            .bind(cron)
+            .bind(payload)
+            .bind(enabled)
+            .bind(timezone)
+            .bind(next_run_at)
+            .bind(&now)
+            .bind(id)
+            .execute(self.pool.as_ref())
+            .await?;
+        Ok(())
+    }
+
+    /// Flips `enabled` — the enable/disable switch must not reset the last-run
+    /// summary the way a full `update` does (a paused task keeps showing what
+    /// its last run produced). `next_run_at` follows the switch: a paused task
+    /// has none, so the table cannot show a "next run" for something that will
+    /// not run (2026-11-21).
+    pub async fn set_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        next_run_at: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        let now = Utc::now().to_rfc3339();
         sqlx::query(
-            "UPDATE scheduled_tasks SET name = ?, task_type = ?, cron = ?, payload = ?, \
-             enabled = ?, timezone = ?, next_run_at = ?, last_status = NULL, last_error = NULL, \
-             updated_at = ? WHERE id = ?",
+            "UPDATE scheduled_tasks SET enabled = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
         )
-        .bind(name)
-        .bind(task_type)
-        .bind(cron)
-        .bind(payload)
         .bind(enabled)
-        .bind(timezone)
         .bind(next_run_at)
         .bind(&now)
         .bind(id)
         .execute(self.pool.as_ref())
         .await?;
-        Ok(())
-    }
-
-    /// Flips `enabled` and nothing else — the enable/disable switch must not
-    /// reset the last-run summary the way a full `update` does (a paused task
-    /// keeps showing what its last run produced).
-    pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), sqlx::Error> {
-        let now = Utc::now().to_rfc3339();
-        sqlx::query("UPDATE scheduled_tasks SET enabled = ?, updated_at = ? WHERE id = ?")
-            .bind(enabled)
-            .bind(&now)
-            .bind(id)
-            .execute(self.pool.as_ref())
-            .await?;
         Ok(())
     }
 
@@ -405,7 +429,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_resets_run_summary() {
+    async fn update_with_a_payload_change_resets_the_run_summary() {
         let repo = repo().await;
         let task = repo
             .create("t", "command", "* * * * *", "{}", true, None, None)
@@ -418,15 +442,17 @@ mod tests {
         let after = repo.get(&task.id).await.unwrap().unwrap();
         assert_eq!(after.last_status.as_deref(), Some("failed"));
 
+        // `reset_summary = true`: the handler saw a different type/payload.
         repo.update(
             &task.id,
             "t2",
             "command",
             "* * * * *",
-            "{}",
+            r#"{"args":[]}"#,
             false,
             None,
             None,
+            true,
         )
         .await
         .unwrap();
@@ -434,6 +460,42 @@ mod tests {
         assert_eq!(edited.name, "t2");
         assert!(!edited.enabled);
         assert!(edited.last_status.is_none(), "edit must reset last_status");
+    }
+
+    #[tokio::test]
+    async fn update_without_a_behaviour_change_keeps_the_run_summary() {
+        let repo = repo().await;
+        let task = repo
+            .create("t", "command", "* * * * *", "{}", true, None, None)
+            .await
+            .unwrap();
+        repo.mark_started(&task.id).await.unwrap();
+        repo.mark_finished(&task.id, "missing-run-row", false, Some("boom"), None)
+            .await
+            .unwrap();
+
+        // A rename (`reset_summary = false`) leaves the last run alone.
+        repo.update(
+            &task.id,
+            "renamed",
+            "command",
+            "0 3 * * *",
+            "{}",
+            true,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let edited = repo.get(&task.id).await.unwrap().unwrap();
+        assert_eq!(edited.name, "renamed");
+        assert_eq!(edited.cron, "0 3 * * *");
+        assert_eq!(
+            edited.last_status.as_deref(),
+            Some("failed"),
+            "a rename must not erase the last run"
+        );
     }
 
     #[tokio::test]
@@ -506,6 +568,7 @@ mod tests {
             true,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -527,14 +590,21 @@ mod tests {
             .await
             .unwrap();
 
-        repo.set_enabled(&task.id, false).await.unwrap();
+        repo.set_enabled(&task.id, false, None).await.unwrap();
         let paused = repo.get(&task.id).await.unwrap().unwrap();
         assert!(!paused.enabled);
         assert_eq!(paused.last_status.as_deref(), Some("success"));
         assert!(paused.last_run_at.is_some(), "the last run stays visible");
+        assert!(
+            paused.next_run_at.is_none(),
+            "a paused task has no next run"
+        );
 
-        repo.set_enabled(&task.id, true).await.unwrap();
-        assert!(repo.get(&task.id).await.unwrap().unwrap().enabled);
+        let next = "2030-01-01T00:00:00+00:00";
+        repo.set_enabled(&task.id, true, Some(next)).await.unwrap();
+        let resumed = repo.get(&task.id).await.unwrap().unwrap();
+        assert!(resumed.enabled);
+        assert_eq!(resumed.next_run_at.as_deref(), Some(next));
     }
 
     /// 12.3: an unrunnable task is paused with the reason kept on the row and

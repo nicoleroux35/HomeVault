@@ -815,15 +815,23 @@ impl ProcParser {
     fn parse_gpu_line(line: &str) -> GpuInfo {
         let mut gpu = GpuInfo::default();
 
-        // Extract device name
-        if let Some(colon_pos) = line.find(':') {
-            let after_colon = &line[colon_pos + 1..];
-            if let Some(paren_pos) = after_colon.find('(') {
-                gpu.model = after_colon[..paren_pos].trim().to_string();
-            } else {
-                gpu.model = after_colon.trim().to_string();
+        // `lspci -nn -D` prints
+        //   `0000:00:02.0 VGA compatible controller [0300]: Intel Corporation CoffeeLake-S GT2 [UHD Graphics 630] [8086:3e92]`
+        // The PCI address and the class name are full of colons, so the model
+        // starts after the LAST `": "` — the one that closes the class name.
+        // Taking the first colon (the old behaviour) left the address, the
+        // class and the `[vendor:device]` id in the title the Dashboard
+        // printed, i.e. a machine string instead of a GPU name.
+        let after_class = line.rsplit_once(": ").map(|(_, rest)| rest).unwrap_or(line);
+        let mut model = after_class.trim();
+        if let Some(idx) = model.rfind(" [") {
+            // The trailing PCI id, e.g. ` [8086:3e92]`.
+            let tail = &model[idx..];
+            if tail.ends_with(']') && tail.contains(':') {
+                model = model[..idx].trim();
             }
         }
+        gpu.model = model.to_string();
 
         // Determine GPU type
         let model_lower = gpu.model.to_lowercase();
@@ -850,37 +858,59 @@ impl ProcParser {
 
     /// Get sensor information using lm-sensors
     pub fn get_sensor_info() -> SensorInfo {
+        match probe(&mut std::process::Command::new("sensors")) {
+            Ok(output) => Self::parse_sensors(&String::from_utf8_lossy(&output.stdout)),
+            Err(_) => SensorInfo::default(),
+        }
+    }
+
+    /// Parse the text `sensors` prints into `SensorInfo`.
+    ///
+    /// `sensors` prints one `Adapter:` header per chip, then one
+    /// `<sensor name>:  +NN.N°C` line per sensor. The dashboard renders the
+    /// first tuple field as the tile label, so it has to be the **sensor**
+    /// name ("Core 0", "Package id 0", "temp1") — storing the adapter made
+    /// seven tiles all read "ISA adapter" with no way to tell them apart.
+    pub fn parse_sensors(stdout: &str) -> SensorInfo {
         let mut info = SensorInfo::default();
+        let mut current_adapter = String::new();
 
-        if let Ok(output) = probe(&mut std::process::Command::new("sensors")) {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let mut current_adapter = String::new();
-
-            for line in stdout.lines() {
-                if line.starts_with("Adapter:") {
-                    current_adapter = line.replace("Adapter:", "").trim().to_string();
-                } else if line.contains("Core") || line.contains("Package") {
-                    if line.contains("°C") {
-                        if let Some(temp) = Self::parse_temp_line(line) {
-                            info.cpu_temperatures.push((current_adapter.clone(), temp));
-                        }
+        for line in stdout.lines() {
+            if let Some(adapter) = line.trim().strip_prefix("Adapter:") {
+                current_adapter = adapter.trim().to_string();
+            } else if line.contains("Core") || line.contains("Package") {
+                if line.contains("°C") {
+                    if let Some(temp) = Self::parse_temp_line(line) {
+                        info.cpu_temperatures
+                            .push((Self::sensor_label(line, &current_adapter), temp));
                     }
-                } else if line.contains("MB") || line.contains("Motherboard") {
-                    if line.contains("°C") {
-                        if let Some(temp) = Self::parse_temp_line(line) {
-                            info.motherboard_temperatures
-                                .push((current_adapter.clone(), temp));
-                        }
+                }
+            } else if line.contains("MB") || line.contains("Motherboard") {
+                if line.contains("°C") {
+                    if let Some(temp) = Self::parse_temp_line(line) {
+                        info.motherboard_temperatures
+                            .push((Self::sensor_label(line, &current_adapter), temp));
                     }
-                } else if line.contains("fan") || line.contains("Fan") {
-                    if let Some(rpm) = Self::parse_fan_line(line) {
-                        info.fan_speeds.push((current_adapter.clone(), rpm));
-                    }
+                }
+            } else if line.contains("fan") || line.contains("Fan") {
+                if let Some(rpm) = Self::parse_fan_line(line) {
+                    info.fan_speeds
+                        .push((Self::sensor_label(line, &current_adapter), rpm));
                 }
             }
         }
 
         info
+    }
+
+    /// The sensor's own name (`Core 0`, `Package id 0`, `temp1`, …) from a
+    /// `sensors` reading line, falling back to the adapter when the line has
+    /// no name of its own.
+    fn sensor_label(line: &str, adapter: &str) -> String {
+        match line.split(':').next().map(str::trim) {
+            Some(name) if !name.is_empty() && name.len() <= 32 => name.to_string(),
+            _ => adapter.to_string(),
+        }
     }
 
     fn parse_temp_line(line: &str) -> Option<f64> {
@@ -897,16 +927,18 @@ impl ProcParser {
     }
 
     fn parse_fan_line(line: &str) -> Option<u32> {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        for part in parts.iter() {
-            if part.ends_with("RPM") || part.ends_with("rpm") {
-                let rpm_str = part.replace("RPM", "").replace("rpm", "");
-                if let Ok(rpm) = rpm_str.parse::<u32>() {
-                    return Some(rpm);
-                }
-            }
-        }
-        None
+        // `sensors` prints `fan1:  1200 RPM` — the number is its own token, so
+        // the old "a token ending in RPM after stripping RPM" rule only ever
+        // matched a `1200RPM` shape nobody prints and always returned None.
+        let value = line.split_once(':').map(|(_, rest)| rest).unwrap_or(line);
+        value.split_whitespace().find_map(|part| {
+            part.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u32>()
+                .ok()
+                .filter(|rpm| *rpm > 0)
+        })
     }
 
     /// Get UPS information using NUT (upsc)
@@ -1302,5 +1334,96 @@ mod tests {
         for percent in [first, second].into_iter().flatten() {
             assert!((0.0..=100.0).contains(&percent), "{percent}");
         }
+    }
+
+    // --- lspci GPU line parsing ---
+
+    #[test]
+    fn gpu_line_reports_the_device_name_not_the_pci_address() {
+        // Real `lspci -nn -D` output: the address, the class name and the
+        // `[vendor:device]` id are all full of colons/brackets, so a naive
+        // first-colon split leaked "00:02.0 VGA compatible controller …" into
+        // the Dashboard card.
+        let gpu = ProcParser::parse_gpu_line(
+            "0000:00:02.0 VGA compatible controller [0300]: Intel Corporation CoffeeLake-S GT2 [UHD Graphics 630] [8086:3e92]",
+        );
+        assert_eq!(
+            gpu.model,
+            "Intel Corporation CoffeeLake-S GT2 [UHD Graphics 630]"
+        );
+        assert_eq!(gpu.gpu_type, "Integrated (Intel)");
+    }
+
+    #[test]
+    fn gpu_line_keeps_an_nvidia_dedicated_card_classification() {
+        let gpu = ProcParser::parse_gpu_line(
+            "0000:01:00.0 3D controller [0302]: NVIDIA Corporation GA104M [GeForce RTX 3080 Mobile] [10de:249c]",
+        );
+        assert_eq!(
+            gpu.model,
+            "NVIDIA Corporation GA104M [GeForce RTX 3080 Mobile]"
+        );
+        assert_eq!(gpu.gpu_type, "Dedicated (NVIDIA)");
+    }
+
+    #[test]
+    fn gpu_line_without_a_class_suffix_is_kept_as_is() {
+        let gpu = ProcParser::parse_gpu_line("Intel Corporation Device 3e92");
+        assert_eq!(gpu.model, "Intel Corporation Device 3e92");
+        assert_eq!(gpu.gpu_type, "Integrated (Intel)");
+    }
+
+    // --- `sensors` output parsing ---
+
+    #[test]
+    fn sensor_tiles_carry_the_sensor_name_not_the_adapter() {
+        // Real `sensors` output. Every CPU tile used to be labelled with the
+        // adapter ("ISA adapter"), so the dashboard showed seven identical
+        // labels and the user could not tell the cores apart.
+        let out = "\
+coretemp-isa-0000
+Adapter: ISA adapter
+Package id 0:  +83.0°C  (high = +82.0°C, crit = +100.0°C)
+Core 0:        +75.0°C  (high = +82.0°C, crit = +100.0°C)
+Core 1:        +70.0°C  (high = +82.0°C, crit = +100.0°C)
+";
+        let info = ProcParser::parse_sensors(out);
+        let labels: Vec<&str> = info
+            .cpu_temperatures
+            .iter()
+            .map(|(l, _)| l.as_str())
+            .collect();
+        assert_eq!(labels, vec!["Package id 0", "Core 0", "Core 1"]);
+        assert_eq!(info.cpu_temperatures[0].1, 83.0);
+        assert_eq!(info.cpu_temperatures[2].1, 70.0);
+    }
+
+    #[test]
+    fn sensor_parser_keeps_motherboard_and_fan_readings_apart() {
+        let out = "\
+nct6798-isa-0290
+Adapter: ISA adapter
+fan1:        1200 RPM
+MB Temperature:  +38.0°C
+";
+        let info = ProcParser::parse_sensors(out);
+        assert_eq!(info.fan_speeds, vec![("fan1".to_string(), 1200)]);
+        assert_eq!(
+            info.motherboard_temperatures,
+            vec![("MB Temperature".to_string(), 38.0)]
+        );
+        assert!(info.cpu_temperatures.is_empty());
+    }
+
+    #[test]
+    fn sensor_parser_falls_back_to_the_adapter_without_a_name() {
+        // `temp1` is not a CPU/MB/fan line for this parser, so a virtual-device
+        // block contributes nothing.
+        let info = ProcParser::parse_sensors("Adapter: Virtual device\ntemp1:        +41.0°C\n");
+        assert!(info.cpu_temperatures.is_empty());
+        // A named reading keeps its own name over the adapter's.
+        let named = ProcParser::parse_sensors("Adapter: ISA adapter\nCore 0:  +61.0°C\n");
+        assert_eq!(named.cpu_temperatures[0].0, "Core 0");
+        assert_eq!(named.cpu_temperatures[0].1, 61.0);
     }
 }

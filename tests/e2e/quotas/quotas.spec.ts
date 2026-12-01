@@ -269,9 +269,11 @@ test.describe('1 — Page load', () => {
   test('1.3 — the counter line renders and parses (subjects · limited)', async ({ page }) => {
     await openQuotas(page, adminTokens);
     const text = (await win(page).locator('[data-testid="quotas-count"]').innerText()).trim();
-    // Shape: "<n> user(s) · Transfer quotas (<m>)" — the subject count (all
-    // visible rows) then the limited count — e.g. "1 user(s) · Transfer quotas (1)".
-    const m = text.match(/^(\d+)\D+·\D+\((\d+)\)$/);
+    // Shape: "<n> subject(s) · <m> with a limit" — the subject count (all
+    // visible rows, users **and** groups) then the limited count. The old line
+    // reused `users.list_count`, so it said "1 user(s)" while the table also
+    // held groups.
+    const m = text.match(/^(\d+)\D+·\D+(\d+)\D/);
     expect(m, `counter "${text}" does not parse subject · limited counts`).not.toBeNull();
     const subjects = Number(m![1]);
     const limited = Number(m![2]);

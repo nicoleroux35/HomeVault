@@ -28,7 +28,7 @@
 
 use crate::handlers::AppState;
 use crate::shares::{ShareType, SharesService};
-use crate::storage::{NotificationRepository, RansomwareRepository};
+use crate::storage::RansomwareRepository;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -106,7 +106,6 @@ pub async fn record_event(
     .await
     .map_err(|e| e.to_string())?;
 
-    let notif_repo = NotificationRepository::new(state.db.pool());
     let title = match event_type {
         "honeypot_touched" => "Ransomware guard: honeypot file touched",
         "mass_modify" => "Ransomware guard: mass file modification detected",
@@ -117,15 +116,20 @@ pub async fn record_event(
     let message = detail
         .map(|d| d.to_string())
         .unwrap_or_else(|| "Suspicious file activity detected.".to_string());
-    let _ = notif_repo
-        .create(
-            title,
-            &message,
-            "critical",
-            "ransomware",
-            "ransomware_watcher",
-        )
-        .await;
+    // Route through the notification engine: the direct insert used to bypass
+    // the event toggle, the severity threshold and every external channel
+    // (email, SMS, webhook, push), so a critical ransomware alert never left
+    // the machine.
+    crate::notification_engine::notify_with_pool(
+        state.db.pool(),
+        "health.ransomware",
+        title,
+        &message,
+        "critical",
+        "ransomware",
+        "ransomware_watcher",
+    )
+    .await;
 
     Ok(())
 }

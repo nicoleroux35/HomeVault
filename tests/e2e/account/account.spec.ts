@@ -313,6 +313,27 @@ test.describe('1 — Page load', () => {
     await expect(acc(page).locator('[data-testid="account-state"]')).toHaveCount(0);
     await expect(acc(page).locator('[data-testid="account-body"]')).toBeVisible();
   });
+
+  test('1.5 — no manual Refresh button; regaining attention revalidates the sessions', async ({
+    page,
+  }) => {
+    await gotoAccount(page, readOnly);
+    // CLAUDE.md (2026-09-08): data revalidates itself — a "Refresh" button on
+    // a data list is the pattern this screen must not carry.
+    await expect(acc(page).getByRole('button', { name: /^(Refresh|Rafraîchir)$/ })).toHaveCount(0);
+
+    let calls = 0;
+    page.on('request', (r) => {
+      if (r.url().includes('/api/security/sessions')) calls++;
+    });
+    // Clear onAppVisible's coalescing cooldown, then hand the window back.
+    await page.waitForTimeout(1_600);
+    await page.evaluate(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('focus'));
+    });
+    await expect.poll(() => calls, { timeout: 10_000 }).toBeGreaterThan(0);
+  });
 });
 
 // ===========================================================================
@@ -485,6 +506,31 @@ test.describe('4 — Profile update', () => {
     // Even if it re-enabled already, the test proves the button works.
     expect(typeof wasDisabled).toBe('boolean');
   });
+
+  test('4.6 — an invalid e-mail is refused inline and nothing is saved', async ({ page }) => {
+    await gotoAccount(page, who);
+    // The Save button is not a form submit, so the browser's `type="email"`
+    // check never runs: the server has to refuse the address itself.
+    await acc(page).locator('#a-email').fill('pas-un-email');
+    await acc(page).getByRole('button', { name: 'Save profile' }).click();
+
+    await expect(acc(page).locator('[data-testid="account-err"]')).toBeVisible({ timeout: 8_000 });
+    await expect(acc(page).locator('[data-testid="account-err"]')).toContainText(/e-?mail/i);
+
+    const res = await ctx.get('/api/auth/me', { headers: { 'x-session-token': who.token } });
+    const body = await res.json();
+    expect(body?.data?.email, 'the refused address must not be stored').not.toBe('pas-un-email');
+
+    // The form is still usable: a corrected address saves.
+    await acc(page).locator('#a-email').fill('fixed@example.com');
+    await acc(page).getByRole('button', { name: 'Save profile' }).click();
+    await expect
+      .poll(async () => {
+        const r = await ctx.get('/api/auth/me', { headers: { 'x-session-token': who.token } });
+        return (await r.json())?.data?.email;
+      }, { timeout: 8_000 })
+      .toBe('fixed@example.com');
+  });
 });
 
 // ===========================================================================
@@ -492,9 +538,10 @@ test.describe('4 — Profile update', () => {
 // ===========================================================================
 
 test.describe('5 — Password form', () => {
-  // A non-admin account: the backend only verifies the *current* password for
-  // a non-admin self-service change (admins are exempt — see
-  // handle_user_update_password), so the wrong-password path is only real here.
+  // A non-admin account: the wrong-current-password path is checked here so the
+  // refusal is a real backend decision (a self change proves the current
+  // password for every role, administrators included — see
+  // `handle_user_update_password`).
   let ctx: APIRequestContext;
   let who: Tokens;
 
@@ -712,6 +759,12 @@ test.describe('7 — 2FA enrolment', () => {
     await acc(page).getByRole('button', { name: 'Verify and enable' }).click();
 
     await expect(acc(page).locator('[data-testid="account-err"]')).toBeVisible({ timeout: 8_000 });
+    // A refused code is not an expired session: the window and the signed-in
+    // shell must stay put (a 401 here logged the person out of the whole
+    // appliance and the inline error never rendered).
+    await expect(acc(page)).toBeVisible();
+    expect(page.url()).toContain('/desktop');
+    await expect(acc(page).locator('[data-testid="account-err"]')).toContainText(/code/i);
     const st = await ctx.post('/api/auth/2fa/setup', {
       headers: { 'x-session-token': who.token, 'x-csrf-token': who.csrf },
       data: { action: 'status' },
@@ -830,6 +883,10 @@ test.describe('8 — 2FA management (enabled)', () => {
     await acc(page).locator('#a-2fa-disable-pw').fill('nope-wrong');
     await acc(page).getByRole('button', { name: 'Disable', exact: true }).click();
     await expect(acc(page).locator('[data-testid="account-err"]')).toBeVisible({ timeout: 8_000 });
+    await expect(acc(page).locator('[data-testid="account-err"]')).toContainText(/password/i);
+    // Step-up refusal, not a session expiry: staying signed in is the point.
+    expect(page.url()).toContain('/desktop');
+    await expect(acc(page).locator('#a-2fa-disable-pw')).toBeVisible();
   });
 
   test('8.5 — clicking Cancel on the disable form returns to the toggle view without disabling', async ({
@@ -1516,5 +1573,38 @@ test.describe('18 — Passkeys', () => {
     await expect(acc(page).locator('[data-testid="passkeys-unsupported"]')).toBeVisible({
       timeout: 10_000,
     });
+  });
+
+  test('18.9 — a ceremony failure is a localised sentence, never the raw DOMException', async ({
+    page,
+  }) => {
+    await mockPasskeys(page, PASSKEYS_EMPTY);
+    // Reject the ceremony the way a wrong-address registration does: the
+    // browser's own message is English and names WebAuthn internals, so the
+    // card must translate the code instead of printing it.
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'credentials', {
+        configurable: true,
+        value: {
+          create: () =>
+            Promise.reject(
+              Object.assign(
+                new Error(
+                  'The relying party ID is not a registrable domain suffix of, nor equal to the current domain.',
+                ),
+                { name: 'SecurityError' },
+              ),
+            ),
+          get: () => Promise.reject(new Error('unused')),
+        },
+      });
+    });
+    await gotoAccount(page, readOnly);
+    await acc(page).locator('[data-testid="passkeys-add"]').click();
+
+    const err = acc(page).locator('[data-testid="passkeys-err"]');
+    await expect(err).toBeVisible({ timeout: 10_000 });
+    await expect(err).not.toContainText(/registrable domain|relying party/i);
+    await expect(err).toContainText(/address/i);
   });
 });

@@ -178,6 +178,12 @@ test('2.1 — Create a task through the modal', async ({ page }) => {
   await expect(row).toBeVisible({ timeout: 10_000 });
   await expect(row).toContainText('0 3 * * 1');
 
+  // `DataTable` prints `column.label` as-is: the screen must hand it
+  // translated labels, never the `tasks.col_*` keys (they shipped raw).
+  const labels = (await win(page).locator('[data-testid="tasks-list"] thead th').allInnerTexts()).join(' ');
+  expect(labels).not.toMatch(/tasks\.col_/);
+  expect(labels.trim().length).toBeGreaterThan(0);
+
   // Remember its id (from the row's action buttons) for afterAll cleanup.
   const toggle = row.locator('[data-testid^="tasks-toggle-"]').first();
   const testId = await toggle.getAttribute('data-testid');

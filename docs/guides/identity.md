@@ -185,6 +185,15 @@ admin's lock.
 - `stores/passkey.ts` — the browser half: options → `navigator.credentials`,
   credential → base64url payload. Every conversion lives there, because one
   encoding slip makes a signature fail with no clue.
+- **A ceremony failure is a code, never the browser's message
+  (2026-11-21).** `ceremonyError()` maps the `DOMException.name` to
+  `cancelled` / `origin-mismatch` / `unsupported` / `already-registered` /
+  `ceremony-failed`; `PasskeysCard.svelte` turns that into `account.passkeys_*`
+  in the interface language. Printing `e.message` put an English WebAuthn
+  internals sentence ("The relying party ID is not a registrable domain suffix
+  of, nor equal to the current domain…") in the middle of a French card — the
+  exact wrong-address case the origin line above exists to explain. Guards:
+  `stores/passkey.test.ts`, E2E `account.spec.ts` 18.9.
 - `components/account/PasskeysCard.svelte` — the list, the rename and revoke
   actions, the "add a passkey" form and the origin the passkeys are bound to.
 - `routes/Login.svelte` — the "Sign in with a passkey" button, shown only when

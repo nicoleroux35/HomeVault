@@ -479,7 +479,7 @@
   }
 
   .proxy-alert-error {
-    border-color: var(--hv-danger, #b42318);
+    border-color: var(--hv-danger);
   }
 
   .proxy-status {
@@ -494,7 +494,7 @@
   }
 
   .proxy-status-error {
-    color: var(--hv-danger, #b42318);
+    color: var(--hv-danger);
   }
 
   .proxy-status-reason {
@@ -507,12 +507,12 @@
     width: 8px;
     height: 8px;
     border-radius: 50%;
-    background: var(--hv-success, #067647);
+    background: var(--hv-success);
     flex: none;
   }
 
   .proxy-dot-off {
-    background: var(--hv-danger, #b42318);
+    background: var(--hv-danger);
   }
 
   .proxy-list {
@@ -569,12 +569,12 @@
   }
 
   .proxy-badge-on {
-    color: var(--hv-success, #067647);
+    color: var(--hv-success);
     border-color: currentColor;
   }
 
   .proxy-badge-off {
-    color: var(--hv-danger, #b42318);
+    color: var(--hv-danger);
     border-color: currentColor;
   }
 

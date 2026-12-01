@@ -159,6 +159,29 @@ unless they happened to be in msmtp's own config file.
   URL field + enable toggle; "Send test email" now reflects the real result.
 - `src/i18n/{en,fr,de,es}.toml` — `[notifications]` section.
 
+### Background-engine text is rendered in the reader's language (2026-11-22)
+
+The engine writes its titles and bodies in English (`src/notification_engine.rs`,
+`src/health.rs`) and the panel used to print them verbatim in a French, German or
+Spanish list — "Health: disk_space" → "Memory usage high: 76%".
+`frontend/src/lib/utils/serverMessages.ts::localizeNotificationText` runs on
+both the title and the body:
+
+- **`Health: <check id>`** and **`<check id>: resolved`** name the check from
+  `$lib/utils/healthChecks.ts::healthCheckLabel` — the same map the Health app
+  uses, so the two cannot drift.
+- Every health body shape (memory/disk/RAID/SMART/network/services/temperature,
+  28 shapes) has a rule and a `health.msg_*` key. A sentence whose wording
+  changes on the server stops matching and is shown verbatim rather than
+  disappearing, and the vitest table in `serverMessages.test.ts` pins each of
+  them to its sentence.
+- Empty reports that also name a check (`health.notify_title`,
+  `health.notify_resolved`) and the check-specific formulas use the ids and
+  values the engine already sends. Titles and bodies written by other engines
+  (backup, tasks, replication, DB snapshot) were already mapped.
+- The panel's own chrome is `$t('notifications.*')`; only the server's prose
+  goes through this catalogue.
+
 ## What's New (release highlights)
 
 A second, distinct surface: after an update the SPA shows the running

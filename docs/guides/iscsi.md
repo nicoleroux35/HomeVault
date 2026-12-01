@@ -108,16 +108,18 @@ One `targetcli` argv vector per object, run directly — never through a shell �
 and only after the feature is on:
 
 ```
-sudo targetcli /backstores/fileio create <name> <path> <size_bytes> [ro=1]
+sudo targetcli /backstores/fileio create <name> <path> <size_bytes>
+sudo targetcli /backstores/block create <name> dev=<path> [readonly=<true|false>]
 sudo targetcli /backstores/<kind>/<name> set attribute emulate_write_cache=<0|1>
 sudo targetcli /backstores/<kind>/<name> set attribute emulate_fua_write=<0|1>
 sudo targetcli /backstores/<kind>/<name> set attribute emulate_tpu=<0|1>
 sudo targetcli /iscsi create <iqn>
 sudo targetcli /iscsi/<iqn>/tpg1/portals create <address> <port>
 sudo targetcli /iscsi/<iqn>/tpg1/luns create /backstores/<kind>/<name> <lun>
-sudo targetcli /iscsi/<iqn>/tpg1/acls create <initiator_iqn>
+sudo targetcli /iscsi/<iqn>/tpg1/acls create <initiator_iqn> add_mapped_luns=false
 sudo targetcli /iscsi/<iqn>/tpg1/acls/<initiator_iqn> set auth userid=<userid>
 sudo targetcli /iscsi/<iqn>/tpg1/acls/<initiator_iqn> set auth password=<secret>
+sudo targetcli /iscsi/<iqn>/tpg1/acls/<initiator_iqn> create <lun> <lun> write_protect=<0|1>
 sudo targetcli /iscsi/<iqn>/tpg1 set attribute authentication=1
 sudo targetcli /iscsi/<iqn>/tpg1 enable
 ```
@@ -128,6 +130,13 @@ sudo targetcli /iscsi/<iqn>/tpg1 enable
   The attributes are applied after the backstore exists and before any target
   is rebuilt; a failure stops the apply and is reported like a failed create.
   These columns survive an apply/restart (migration `090`).
+- **Read-only is enforced where LIO supports it.** `targetcli-fb`'s fileio
+  `create` has no `readonly` parameter, so HomeVault creates the object without
+  one and maps every LUN explicitly with `write_protect=1` for a read-only
+  backstore. Block backstores (including zvols) also receive `readonly=true` at
+  creation. A zvol always uses the block backstore because `/dev/zvol/...` is a
+  block device, while its persisted kind remains `zvol` for snapshot/clone
+  management.
 - **Apply rebuilds from the metadata, and only names what HomeVault owns.**
   Modules are loaded first, then every target and disk the database lists is
   forgotten (`targetcli /iscsi delete <iqn>`, `/backstores/<kind> delete
@@ -140,6 +149,13 @@ sudo targetcli /iscsi/<iqn>/tpg1 enable
   export" actually take effect, and what makes a second apply safe. The app
   never runs `targetcli clearconfig`, which would also delete a target an
   admin configured by hand.
+- **targetcli's automatic portal/enable are disabled for the rebuild.**
+  `targetcli-fb` defaults to `auto_add_default_portal=true` and
+  `auto_enable_tpgt=true`: left alone, `/iscsi create` publishes
+  `0.0.0.0:3260` before HomeVault adds the configured portal (which then fails
+  as already in use) and exposes a half-built TPG. Apply temporarily sets both
+  preferences to `false`, serializes concurrent apply passes, and restores the
+  operator's previous values even on failure.
 - Turning the feature **off** unexports every listed target and removes the
   backstore objects HomeVault created; metadata and backing files stay on disk,
   so turning it back on is one click plus one apply.
@@ -156,6 +172,38 @@ sudo targetcli /iscsi/<iqn>/tpg1 enable
 banner turns that into a sentence, and **Apply now** is a toolbar button on every
 visit. Nothing applies behind the admin's back: no scheduler, no watcher.
 
+## Deleting a target removes its children itself (2026-11-28)
+
+`iscsi_targets` has `ON DELETE CASCADE` on `iscsi_portals`, `iscsi_luns` and
+`iscsi_acls`, but a cascade only fires when the connection has
+`PRAGMA foreign_keys = ON`. `Database::configure_sqlite` applies that pragma
+**once, to one pooled connection** (a documented limitation: PRAGMA is
+per-connection), so a `DELETE` that lands on another connection leaves the
+children behind. `delete_target` therefore deletes `iscsi_portals`,
+`iscsi_luns` and `iscsi_acls` explicitly inside the same transaction before
+the parent row, the pattern `scheduled_task_repo::delete` and
+`notification_repo::delete` already use for the same reason.
+
+What it prevented, live: an orphaned `iscsi_luns` row kept
+`backstore_lun_count` non-zero after its target was gone, so forgetting that
+backstore was refused forever with "still used by *a target*" while no target
+existed to name. The backing file could no longer be deleted from the app.
+Guard: `iscsi_repo::tests::delete_target_purges_its_children_without_relying_on_the_cascade`
+(an in-memory pool with `foreign_keys = OFF`, so it fails on the old code).
+
+## Tests on a workstation with the LIO stack installed
+
+`tests/iscsi_integration.rs` asserts the absent-stack answer
+(`no_targetcli`, empty command list) and branches on `targetcli_available`
+when the stack is present. Three cases — forgetting a target, forgetting a
+backstore, deleting a backing file — must complete a real
+`sudo targetcli … delete`. Those are unreachable on a non-root shell that
+cannot `sudo` while `targetcli` is installed (the appliance runs as `User=root`
+and the root CI runner covers them), so they skip there through
+`skip_teardown()` with a printed reason: a green run is never mistaken for
+"the teardown was exercised". Run the suite as root
+(`sudo target/debug/deps/iscsi_integration-…`) to execute all 13.
+
 ## Failure behaviour
 
 - `targetcli` missing or a module absent → apply returns `applied: false`,
@@ -168,6 +216,10 @@ visit. Nothing applies behind the admin's back: no scheduler, no watcher.
 - Deleting a disk with `delete_file=true` requires `confirm=<name>`; the name is
   compared after trimming, the path is re-checked against the allowed roots, and
   a block device is never unlinked.
+- Deleting metadata is idempotent: a disk or target that was saved but never
+  applied has no configfs object, and targetcli's "No storage object named" /
+  "No such path" answer is treated as success. Permission and other host
+  failures remain fatal.
 
 ## Security notes
 
@@ -188,16 +240,24 @@ visit. Nothing applies behind the admin's back: no scheduler, no watcher.
 
 ## Hardware acceptance
 
-Everything above is proven against the *metadata* and the *commands*, and the
-unit/integration suites deliberately never touch the host. One gap remains until
-someone runs the acceptance suite on a machine with a real LIO stack: that an
-initiator actually logs in and reads back what it wrote.
-
-`tests/iscsi_hardware_integration.rs` closes it. It is **opt-in** and skipped by
+The unit/integration suites prove the metadata and command contracts without
+touching the host. `tests/iscsi_hardware_integration.rs` closes the remaining
+gap with a real LIO target and initiator. It is **opt-in** and skipped by
 default, because CI has no LIO stack and a skipped test must not read as a pass.
 
+The acceptance suite was run on a disposable Linux host on **2026-11-25** with
+`targetcli-fb`, `open-iscsi`, configfs and the LIO modules: **4/4 passed**. It
+proved a byte-for-byte read/write round trip, CHAP refusal without/wrong
+credentials and acceptance with the sealed secret, read-only write refusal, and
+idempotent re-apply with data preserved.
+
 ```bash
-sudo HV_ISCSI_HW=1 cargo test --test iscsi_hardware_integration -- --nocapture
+# Build as the normal user so target/ never becomes root-owned.
+cargo test --test iscsi_hardware_integration --no-run
+# Run only the compiled test executable as root (it writes configfs and drives
+# iscsiadm). Cargo itself must never run under sudo.
+sudo env HV_ISCSI_HW=1 target/debug/deps/iscsi_hardware_integration-<hash> \
+  --nocapture --test-threads=1
 ```
 
 Prerequisites, all on a disposable host:
@@ -218,6 +278,7 @@ per-process IQN (so a leftover export never collides with the next run), then:
 | `hardware_login_read_write` | a real initiator logs in, writes 4 MiB of a random pattern, reads it back and `cmp` finds them identical — and the bytes really reached the backstore file |
 | `hardware_chap_is_enforced` | the same target refuses the login with no credentials and with a wrong secret, and accepts the secret the admin typed (sealed at rest, opened at apply) |
 | `hardware_survives_reapply` | a second `POST /apply` — what a reboot runs — rebuilds the export idempotently and the data written before it is still there |
+| `hardware_readonly_fileio_rejects_writes` | a read-only fileio LUN appears as `(ro)` and refuses a real initiator write |
 
 `HV_ISCSI_HW_KEEP=1` leaves the export and the session in place after a failure
 so it can be inspected with `targetcli ls` and `iscsiadm -m session -P 3`.

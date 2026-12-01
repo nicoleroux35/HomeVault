@@ -46,6 +46,37 @@ const STORAGE_KEY_PREFIX = 'hv-widget-layout:';
 /** The maximum number of featured (pinned) widgets. */
 export const MAX_FEATURED = 3;
 
+/** Stacking offset of a widget inside the desktop's monitor band. */
+export interface StackOffsetInput {
+  featured: string[];
+  order: string[];
+}
+
+/**
+ * Where `id` sits in the desktop's monitor stack, as an offset added to
+ * `--hv-z-monitor`.
+ *
+ * Until 2026-11-21 the editor's featured list and order had **no consumer**:
+ * the desktop rendered every panel at one z-index, so pinning or reordering a
+ * widget changed nothing outside the editor (the "widget column" the copy
+ * mentioned was removed with the small-widget catalog on 2026-07-18). The
+ * desktop now derives each panel's z-index from the layout: featured widgets
+ * sit in the highest band (so a pinned card stays on top of the one it is
+ * dragged over), and within a band the earlier entry in the saved order wins.
+ *
+ * The offsets stay small on purpose: `--hv-z-monitor` is 40 and the dragging
+ * panel must still rise above every idle one (`--hv-z-monitor-drag` = 100).
+ */
+export function stackOffset(layout: StackOffsetInput, id: string): number {
+  const featuredAt = layout.featured.indexOf(id);
+  if (featuredAt >= 0) return 20 - Math.min(featuredAt, MAX_FEATURED - 1);
+  const orderAt = layout.order.indexOf(id);
+  // Unknown ids (a widget added by a later release, not yet sanitized) sit at
+  // the bottom of the stack rather than disappearing.
+  if (orderAt < 0) return 0;
+  return Math.max(1, 10 - Math.min(orderAt, 9));
+}
+
 export interface WidgetLayout {
   featured: string[];
   order: string[];

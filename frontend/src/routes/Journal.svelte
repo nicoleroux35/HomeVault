@@ -23,6 +23,7 @@
   import { Modal, Button, Alert } from '$lib/components/theme';
   import { PageLayout } from '$lib/components/app';
   import { cn } from '$lib/utils.js';
+  import { notifyError, notifySuccess } from '$lib/utils/notify';
   import { IconNotes, IconSearch, IconFilter, IconTrash, IconAlertTriangle, IconSettings, IconDownload } from '$lib/icons/lucide';
 
   interface JournalSource {
@@ -362,9 +363,16 @@
       entry.pid || '',
       entry.message,
     ].filter(Boolean).join(' ');
+    // Copying is a double-click / Enter action with no other visible effect,
+    // so it must confirm itself (simplicity rule 5: never a silent click). A
+    // refusal — the clipboard is unavailable on an insecure origin, or the
+    // permission was denied — is reported too, instead of the old empty catch
+    // that made a failed copy look like a working one.
     try {
       await navigator.clipboard.writeText(line);
+      notifySuccess('journal.copied');
     } catch {
+      notifyError(null, 'journal.copy_failed');
     }
   }
 </script>
@@ -512,7 +520,17 @@
       </Button>
     </div>
   {:else if entries.length === 0}
-    <div data-testid="journal-empty" class="py-8 text-center text-muted-foreground">{$t('journal.empty')}</div>
+    <!-- Two different "nothing here" states. A plain empty list really means
+         nothing matched, but a *truncated* search only examined a bounded
+         window (ROADMAP 20.2): saying "no log entries match" would claim
+         more than the read can know, so the honest sentence names the window. -->
+    {#if searchTruncated}
+      <div data-testid="journal-empty" class="flex flex-col items-start gap-3 py-8">
+        <Alert variant="warning">{$t('journal.empty_truncated')}</Alert>
+      </div>
+    {:else}
+      <div data-testid="journal-empty" class="py-8 text-center text-muted-foreground">{$t('journal.empty')}</div>
+    {/if}
   {:else}
     {#if searchTruncated}
       <div class="pb-2" data-testid="journal-search-truncated">

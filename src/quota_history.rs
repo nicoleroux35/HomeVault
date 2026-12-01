@@ -25,7 +25,6 @@
 
 use crate::handlers::AppState;
 use crate::storage::transfer_quota_repo::{TransferQuota, TransferQuotaRepository};
-use crate::storage::NotificationRepository;
 use chrono::Utc;
 use serde::Serialize;
 use sqlx::{Row, SqlitePool};
@@ -194,7 +193,6 @@ async fn notify(
     current: f64,
     limit: i64,
 ) {
-    let repo = NotificationRepository::new(Arc::new(pool.clone()));
     let message = format!(
         "{} '{}' {} usage is at {:.0}% of its limit ({})",
         quota.subject_type,
@@ -203,18 +201,19 @@ async fn notify(
         current,
         crate::share_quota::human_size(limit as u64)
     );
-    if let Err(e) = repo
-        .create(
-            "Transfer quota nearly full",
-            &message,
-            "warning",
-            "system",
-            "quota",
-        )
-        .await
-    {
-        tracing::warn!("Quota alert could not be stored: {e}");
-    }
+    // Through the notification engine: the direct insert bypassed the event
+    // toggle and every external channel (this warning is only useful if it
+    // actually reaches the admin).
+    crate::notification_engine::notify_with_pool(
+        Arc::new(pool.clone()),
+        "users.quotas",
+        "Transfer quota nearly full",
+        &message,
+        "warning",
+        "system",
+        "quota",
+    )
+    .await;
 }
 
 /// Deletes samples older than the retention window.

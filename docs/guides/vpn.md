@@ -231,6 +231,30 @@ config that looks valid cannot work from outside. The generated config keeps
 the `YOUR-SERVER-IP` placeholder as a last resort, but the warning is on
 screen before a peer is created.
 
+## OpenVPN process probes (2026-11-26)
+
+Every probe that asks "is a daemon running for this profile?" goes through
+`openvpn_pids_for_config`, which invokes `pgrep -f -- "--config <path>"`. The
+`--` separator is **load-bearing**: the pattern itself starts with `--`, so
+without it `pgrep` parses it as an option list, answers `unrecognized option
+'--config'` and exits 2. That non-zero status used to be read as "no such
+process", which disabled two behaviours at once, both observed live on
+OpenVPN 2.6.19:
+
+- a second start of an already-running profile was not recognised as
+  idempotent (and the `409` "stop it before replacing its configuration" guard
+  on re-upload never fired);
+- the failed-start rollback (`stop_openvpn_connection` from
+  `start_openvpn_connection`) killed nothing, so a profile pointing at an
+  unreachable endpoint answered "failed to start" while its daemon kept
+  retrying in the background — violating invariant 5 below.
+
+The helper also keeps only numeric pids, and `list_openvpn_connections` now
+reports only daemons whose profile lives at `/etc/openvpn/<name>.ovpn` (the
+one directory HomeVault writes). A daemon started from anywhere else — a
+distro `client/` subdirectory, an administrator's own file — is not listed:
+its name is not a connection this app could stop or delete.
+
 ## Invariants
 
 1. every mutation is admin-only and event-logged (`log_event`/`log_event_warn`);
@@ -240,7 +264,9 @@ screen before a peer is created.
    on stop/delete), `.auth` files are 0600;
 4. no uploaded profile can execute a command — the engine re-validates
    whatever a stale upload might contain;
-5. a failed start never leaves a half-connected daemon behind;
+5. a failed start never leaves a half-connected daemon behind — the rollback
+   depends on the `pgrep -f --` shape above; a probe that silently answers
+   "nothing running" breaks it;
 6. every host command carries a deadline (see above); `run_command`,
    `run_timed_with_stdin` and — for the daemonizing OpenVPN parent —
    `run_timed_detached` are the only allowed shapes. A bare `Command::output()`
@@ -251,13 +277,15 @@ screen before a peer is created.
 
 ## Tests
 
-- `src/vpn.rs` unit (47): peer-IP allocation, config extraction, client
+- `src/vpn.rs` unit (52): peer-IP allocation, config extraction (including the
+  `/etc/openvpn` ownership filter), client
   config builder, saved-config listing, **profile-content deny list matrix**
   (per-directive, comments/values must not match, case-insensitivity,
   `script-security` levels), **log parsers** (`Initialization Sequence
   Completed` marker, fatal/transport error extraction, timestamp stripping
   in the summary), **subprocess deadlines** (source guard, kill path,
-  exit-status-as-data, missing tool, deadline ordering), and **12 on the
+  exit-status-as-data, missing tool, deadline ordering), **the `pgrep` pattern
+  guard** (`--` separator pinned at the source, numeric pids only), and **12 on the
   imported WireGuard client** (allowlist fields, multi-peer route merge,
   `PreUp`/`PostUp`/`PreDown`/`PostDown` refusal, unknown directive,
   key/CIDR/DNS/endpoint validation, missing sections, render/round-trip,
@@ -270,9 +298,19 @@ screen before a peer is created.
   (401/403, empty name, invalid config, `PostUp` refusal, empty list, 404
   matrix, id traversal) — they fail validation before any file is written so
   they stay host-independent;
-- `tests/e2e/vpn/vpn.spec.ts` (44, Playwright) — §15 covers the client tab,
-  import modal fields, button gating, `.conf` upload, and the two 400 paths;
-- the genuine WireGuard/OpenVPN tunnel behaviour cannot be exercised in the
-  Rust suites (root interfaces, real daemons) — see `TESTING.md`, live pass.
+- `tests/e2e/vpn/vpn.spec.ts` (47, Playwright) — §15 covers the client tab,
+  import modal fields, button gating, `.conf` upload, and the two 400 paths.
+  Every WireGuard device/connection a test creates is revoked at the end, so a
+  run leaves the peer list exactly as it found it. `47 passed / 0 skipped` on a
+  privileged scratch instance (root deployment, `wireguard-tools` + `openvpn`
+  installed) on 2026-11-26;
+- the genuine tunnel pass was executed on 2026-11-26 against that privileged
+  instance: a real WireGuard handshake and ping from a client peer, an imported
+  client tunnel (`wg-quick up hvc-*`) reaching its provider with a live
+  handshake and ping, an OpenVPN profile converging to `tun0` through the
+  verified start, the rollback on an unreachable endpoint now leaving **no**
+  daemon behind, and the `409` on re-uploading a running profile. A tunnel that
+  took over the host's default route was disconnected by the operator, which
+  the card reported correctly;
 
 Full detail: [API.md](../API.md) § VPN.

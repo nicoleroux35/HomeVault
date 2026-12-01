@@ -151,6 +151,9 @@ regex = "1.13"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 proptest = "1.5"
+# The exact deserializer axum's `Query` extractor uses, so a query-struct test
+# reproduces the real wire shape (already in the lock file via axum/reqwest).
+serde_urlencoded = "0.7"
 
 [patch.crates-io]
 # sqlx 0.9.0's published sqlx-sqlite pins `libsqlite3-sys <0.38.0`, which

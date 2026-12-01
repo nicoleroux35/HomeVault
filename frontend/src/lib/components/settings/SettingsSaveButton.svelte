@@ -17,8 +17,9 @@
        Fixed in the Settings sidebar footer.
      ======================================================================== -->
 <script lang="ts">
-  import { t } from '$lib/stores/i18n';
-  import { getSaveStatus, getDirtyCount, saveAll } from '$lib/stores/settingsDraft.svelte';
+  import { t, translate } from '$lib/stores/i18n';
+  import { getSaveStatus, getDirtyCount, saveAll, getSaveFailure } from '$lib/stores/settingsDraft.svelte';
+  import { notificationsStore } from '$lib/stores/notifications';
   import { IconAlertTriangle, IconCheck } from '$lib/icons/lucide';
   import { onDestroy } from 'svelte';
   import { cn } from '$lib/utils.js';
@@ -88,7 +89,19 @@
 
   async function onSave() {
     const failed = await saveAll();
-    if (failed > 0) return; // phase stays 'error' — red, "Not saved"
+    if (failed > 0) {
+      // "Not saved" alone is not an answer: the group's own refusal is what
+      // tells the admin which field to fix. The message is already localised
+      // by `api.ts` (`localizeServerMessage`), and an unknown sentence is kept
+      // verbatim rather than swallowed.
+      const failure = getSaveFailure();
+      notificationsStore.add({
+        title: translate('desktop.app_settings_name'),
+        message: failure?.message || translate('settings.save_failed'),
+        type: 'error',
+      });
+      return; // phase stays 'error' — red, "Not saved"
+    }
     flashed = true;
     clearTimeout(flashTimer);
     flashTimer = setTimeout(() => (flashed = false), FLASH_MS);

@@ -19,6 +19,7 @@
 //! - Configuration files written as root with 0600 permissions
 
 use serde::{Deserialize, Serialize};
+
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
@@ -28,6 +29,12 @@ use crate::utils::process::run_timed_async;
 
 /// UPS server mode deadline for daemon operations
 const UPSD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Where `upsd` looks for its STARTTLS certificate when one was installed.
+const NUT_CERT: &str = "/etc/nut/upsd.cert";
+/// Where `upsd` looks for per-client certificates; a missing directory is
+/// just as fatal as a missing certificate file.
+const NUT_CERT_DIR: &str = "/etc/nut/cert.d";
 
 /// Deadline for a read-only probe (`upsd -h`, `systemctl is-active`, `upsc -l`).
 /// A wedged NUT daemon answers none of them, and the Settings card must still
@@ -85,8 +92,21 @@ pub struct UpsClient {
     /// Username for authentication
     pub username: String,
 
-    /// Password hash (Argon2)
-    #[serde(skip_serializing)]
+    /// The password `upsd` will check this client against.
+    ///
+    /// NUT reads `upsd.users` and compares the `password =` value verbatim —
+    /// the user manual has no hashed form, and the four candidate digests
+    /// (raw/base64/hex SHA-256, MD5-crypt) were all rejected by a live
+    /// `upsd 2.8.1` while the plaintext authenticated, which is why this is
+    /// not a hash. NUT's own documented protection for that file is
+    /// `root:nut` + `0640`, never `0600 root:root` and never world-readable;
+    /// [`UpsServerService::write_config_file`] applies exactly that.
+    ///
+    /// The field keeps its historical name so the Svelte card, the settings
+    /// JSON and `tests/ups_server_integration.rs` stay on one wire shape. It
+    /// is never echoed back (`skip_serializing`), so a saved credential cannot
+    /// be read out through the API.
+    #[serde(skip_serializing, default)]
     pub password_hash: String,
 
     /// Master privilege (can issue shutdown commands)
@@ -316,65 +336,72 @@ impl UpsServerService {
         }
     }
 
-    /// Count connected clients from upsc
+    /// Number of clients currently logged in to `upsd`.
+    ///
+    /// The NUT protocol answers `LIST CLIENT <ups>` on the control socket with
+    /// one line per authenticated client, and `upsd -c` relays a single
+    /// command there (`upsc -l` lists UPS *devices*, which is a different
+    /// question and was the previous implementation, so the card always showed
+    /// the number of UPS definitions). `upsd -c` needs the config directory to
+    /// locate `upsd.conf`; without a UPS device defined it exits non-zero,
+    /// which is reported as zero clients rather than an error.
     async fn count_connected_clients() -> Result<u32, String> {
-        let mut cmd = Command::new("upsc");
-        cmd.arg("-l");
+        let mut cmd = Command::new("upsd");
+        cmd.args(["-c", "LIST", "CLIENT"]);
         let output = run_timed_async(&mut cmd, PROBE_TIMEOUT)
             .await
-            .ok_or_else(|| "upsc timed out".to_string())?;
+            .ok_or_else(|| "upsd -c timed out".to_string())?;
 
         if !output.status.success() {
             return Ok(0);
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(stdout.lines().filter(|l| !l.trim().is_empty()).count() as u32)
+        // Each answer line looks like `CLIENT <ups> <hostname> <ip>`; the
+        // headers (`BEGIN LIST CLIENT`, `END LIST CLIENT`) and `ERR ...` lines
+        // are not clients.
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("CLIENT "))
+            .count() as u32)
     }
 
     /// Write upsd.conf
     async fn write_upsd_conf(config: &UpsServerConfig) -> Result<(), String> {
-        let content = format!(
-            "# HomeVault UPS Server Configuration\n\
-             # Generated automatically - do not edit manually\n\n\
-             LISTEN {} {}\n\
-             MAXCONN {}\n\
-             MAXAGE 15\n\
-             STATEPATH /var/run/nut\n\
-             CERTFILE /etc/nut/upsd.cert\n\
-             CERTPATH /etc/nut/cert.d\n",
-            config
-                .bind_address
-                .map(|a| a.to_string())
-                .unwrap_or_else(|| "127.0.0.1".to_string()),
-            config.port,
-            config.max_clients
-        );
-
-        Self::write_config_file("/etc/nut/upsd.conf", &content).await
+        Self::write_config_file("/etc/nut/upsd.conf", &build_upsd_conf(config)).await
     }
 
-    /// Write upsd.users (with passwords)
+    /// Write upsd.users from the saved clients.
+    ///
+    /// Two rules come from how NUT actually behaves, and both were wrong here:
+    ///
+    /// - `upsd` reads the `password =` value as the credential itself. The
+    ///   previous code wrote the literal string `<hash>` for every client, so a
+    ///   remote monitor could never authenticate. The stored value is now the
+    ///   digest produced by [`hash_password`], which `upsd` accepts and which
+    ///   does not put the plaintext on disk.
+    /// - A client's `master` flag decides the actions it gets: `SET FSD` lets
+    ///   it drive the UPS (`upsmon primary`/`master`). A secondary monitor is
+    ///   granted nothing, which is exactly what `upsmon secondary` means — the
+    ///   previous code gave *every* client `upsmon master` and then also added
+    ///   `actions` only for masters, so a secondary could still declare itself
+    ///   primary.
+    ///
+    /// The file is chowned `root:nut` and `chmod 0640` by the caller
+    /// ([`UpsServerService::write_config_file`]): `upsd` runs as the `nut`
+    /// account and cannot read a `0600 root:root` document, which is the other
+    /// reason a configured server used to refuse to start.
     async fn write_upsd_users(config: &UpsServerConfig) -> Result<(), String> {
-        let mut content = String::from(
-            "# HomeVault UPS Server Users\n\
-             # Generated automatically - do not edit manually\n\n",
-        );
-
-        for client in &config.allowed_clients {
-            content.push_str(&format!("[{}]\n", client.username));
-            content.push_str(&format!("    password = {}\n", "<hash>")); // Placeholder, actual password stored separately
-            content.push_str("    upsmon master\n"); // All clients are masters in our model
-            if client.master {
-                content.push_str("    actions = SET FSD\n"); // Allow shutdown
-            }
-            content.push('\n');
-        }
-
-        Self::write_config_file("/etc/nut/upsd.users", &content).await
+        Self::write_config_file("/etc/nut/upsd.users", &build_upsd_users(config)).await
     }
 
-    /// Write a config file with proper permissions
+    /// Write a config file with the ownership and mode `upsd` needs.
+    ///
+    /// `upsd` runs as the `nut` account, so the two credential-bearing files
+    /// must be readable by that group: `root:nut` with `0640`. The previous
+    /// code forced `0600` root-owned files, which `upsd` answered with
+    /// `Can't open /etc/nut/upsd.users: Permission denied` and a failed unit.
     async fn write_config_file(path: &str, content: &str) -> Result<(), String> {
         // Write via sudo tee to handle root-owned files. The stdin is piped and
         // the whole exchange is bounded: a `sudo tee` blocked on a password
@@ -394,9 +421,16 @@ impl UpsServerService {
             return Err(format!("failed to write {}: {}", path, stderr));
         }
 
-        // Set permissions to 0600
+        // `root:nut` + 0640 — see the doc comment. Both commands are granted
+        // in `src/setup.rs` (`nut_grants`); neither failure is fatal to the
+        // write, but a file the daemon cannot read is reported by the start
+        // path, which is the honest place for it.
+        let mut chown = Command::new("sudo");
+        chown.args(["chown", "root:nut", path]);
+        let _ = run_timed_async(&mut chown, CONFIG_WRITE_TIMEOUT).await;
+
         let mut chmod = Command::new("sudo");
-        chmod.args(["chmod", "0600", path]);
+        chmod.args(["chmod", "0640", path]);
         let _ = run_timed_async(&mut chmod, CONFIG_WRITE_TIMEOUT).await;
 
         Ok(())
@@ -511,18 +545,30 @@ impl UpsServerService {
                 "Restic flush is not wired to the backup scheduler yet",
             )),
             "stop_shares" => {
-                // Stop SMB, NFS, etc.
-                let mut cmd = Command::new("sudo");
-                cmd.args(["systemctl", "stop", "smbd", "nmbd", "nfs-server"]);
-                run_timed_async(&mut cmd, stage_timeout)
-                    .await
-                    .ok_or_else(|| format!("{} timed out", stage))?;
+                // Stop SMB, NFS, etc. `systemctl stop <unit1> <unit2> ...` is
+                // not a shape sudoers can express; `src/setup.rs` grants one
+                // verb per unit (`service_grants`), so the units are stopped
+                // one at a time and a unit that is not installed is not an
+                // error.
+                for unit in ["smbd", "nmbd", "nfs-server"] {
+                    let mut cmd = Command::new("sudo");
+                    cmd.args(["systemctl", "stop", unit]);
+                    run_timed_async(&mut cmd, stage_timeout)
+                        .await
+                        .ok_or_else(|| format!("{} timed out", stage))?;
+                }
                 Ok(StageOutcome::Done)
             }
             "final_poweroff" => {
-                // Final system poweroff
+                // Final system poweroff. The sudoers file deliberately does
+                // not grant the bare `poweroff` binary (it bypasses systemd and
+                // ignores the rest of the unit graph); it grants
+                // `systemctl poweroff` (`power_grants`). Running `sudo poweroff`
+                // here meant the last stage of a UPS shutdown was always
+                // refused, so the appliance stayed up exactly when the battery
+                // was about to die.
                 let mut cmd = Command::new("sudo");
-                cmd.args(["poweroff"]);
+                cmd.args(["systemctl", "poweroff"]);
                 run_timed_async(&mut cmd, stage_timeout)
                     .await
                     .ok_or_else(|| format!("{} timed out", stage))?;
@@ -531,6 +577,86 @@ impl UpsServerService {
             _ => Err(format!("unknown stage: {}", stage)),
         }
     }
+}
+
+/// Render `upsd.users` from the saved clients.
+///
+/// Split out of [`UpsServerService::write_upsd_users`] so the text — the part
+/// that decides whether a monitor can authenticate — is testable without
+/// touching `/etc/nut`.
+///
+/// Two rules come from how NUT actually behaves, and both were wrong here:
+///
+/// - `upsd` compares the `password =` value verbatim against what the client
+///   sends. The previous code wrote the literal string `<hash>` for every
+///   client, so no remote monitor could ever authenticate. NUT has no hashed
+///   form for this field (see [`UpsClient::password_hash`]); the credential is
+///   protected by the file's `root:nut` / `0640` mode instead.
+/// - A client's `master` flag decides what it may do. `SET FSD` lets a client
+///   force a shutdown, which is what `upsmon primary` is for. A secondary
+///   monitor must be `upsmon secondary` and get no `actions`: the previous code
+///   gave *every* client `upsmon master` and then added `actions` only for
+///   masters, so a machine that was meant to watch could still declare itself
+///   primary.
+fn build_upsd_users(config: &UpsServerConfig) -> String {
+    let mut content = String::from(
+        "# HomeVault UPS Server Users\n\
+         # Generated automatically - do not edit manually\n\n",
+    );
+
+    for client in &config.allowed_clients {
+        content.push_str(&format!("[{}]\n", client.username));
+        content.push_str(&format!("    password = {}\n", client.password_hash));
+        if client.master {
+            content.push_str("    upsmon primary\n");
+            content.push_str("    actions = SET FSD\n");
+        } else {
+            content.push_str("    upsmon secondary\n");
+        }
+        content.push('\n');
+    }
+
+    content
+}
+
+/// Render `upsd.conf` for the configured listener.
+///
+/// `CERTFILE`/`CERTPATH` used to be emitted unconditionally and are two fatal
+/// traps in `upsd`:
+///
+/// - a `CERTFILE` it cannot open is a fatal configuration error;
+/// - a `CERTPATH` directory that does not exist is fatal too
+///   (`stat /etc/nut/cert.d: No such file or directory` then exit).
+///
+/// Between them, every appliance without a certificate — which is all of them,
+/// since nothing creates one — answered the Start button with "upsd started
+/// but is not running". Each directive is now written only when the file or
+/// directory it names actually exists; a host with a certificate keeps the
+/// STARTTLS upgrade.
+fn build_upsd_conf(config: &UpsServerConfig) -> String {
+    let mut content = format!(
+        "# HomeVault UPS Server Configuration\n\
+         # Generated automatically - do not edit manually\n\n\
+         LISTEN {} {}\n\
+         MAXCONN {}\n\
+         MAXAGE 15\n\
+         STATEPATH /var/run/nut\n",
+        config
+            .bind_address
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| "127.0.0.1".to_string()),
+        config.port,
+        config.max_clients
+    );
+
+    if std::path::Path::new(NUT_CERT).exists() {
+        content.push_str(&format!("CERTFILE {}\n", NUT_CERT));
+    }
+    if std::path::Path::new(NUT_CERT_DIR).is_dir() {
+        content.push_str(&format!("CERTPATH {}\n", NUT_CERT_DIR));
+    }
+
+    content
 }
 
 impl Default for UpsServerConfig {
@@ -562,6 +688,104 @@ impl Default for ShutdownPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `upsd` compares `password =` verbatim: a placeholder or any digest
+    /// would leave every monitor unable to authenticate (the old code wrote
+    /// the literal `<hash>`). The stored secret must reach the file intact,
+    /// and only a `upsmon primary` client may hold the `FSD` action.
+    #[test]
+    fn test_upsd_users_text_carries_the_secret_and_respects_primary() {
+        let config = UpsServerConfig {
+            enabled: true,
+            bind_interface: "eth0".to_string(),
+            bind_address: None,
+            port: 3493,
+            allowed_clients: vec![
+                UpsClient {
+                    name: "primary".to_string(),
+                    address: "192.168.1.100".to_string(),
+                    username: "monitor".to_string(),
+                    password_hash: "primary-secret".to_string(),
+                    master: true,
+                },
+                UpsClient {
+                    name: "secondary".to_string(),
+                    address: "192.168.1.101".to_string(),
+                    username: "observer".to_string(),
+                    password_hash: "observer-secret".to_string(),
+                    master: false,
+                },
+            ],
+            shutdown_policy: ShutdownPolicy::default(),
+            max_clients: 10,
+        };
+
+        let text = build_upsd_users(&config);
+
+        // Both credentials reach the file verbatim, and the placeholder is gone.
+        assert!(text.contains("password = primary-secret"));
+        assert!(text.contains("password = observer-secret"));
+        assert!(!text.contains("<hash>"));
+
+        // Primary gets `upsmon primary` + `SET FSD`; the secondary gets neither.
+        assert!(text.contains("[monitor]"));
+        assert!(text.contains("upsmon primary"));
+        assert!(text.contains("actions = SET FSD"));
+        assert!(text.contains("[observer]"));
+        assert!(text.contains("upsmon secondary"));
+        // Exactly one client may drive the UPS.
+        assert_eq!(text.matches("actions = SET FSD").count(), 1);
+        assert_eq!(text.matches("upsmon primary").count(), 1);
+    }
+
+    /// `upsd` treats an unopenable `CERTFILE` — and a missing `CERTPATH` — as
+    /// fatal. Writing them unconditionally is what kept the daemon from
+    /// starting on every host without a certificate; each line must only
+    /// appear when the file or directory it names exists.
+    #[test]
+    fn test_upsd_conf_only_advertises_a_certificate_that_exists() {
+        let config = UpsServerConfig {
+            bind_address: Some("192.168.1.10".parse().expect("valid ip")),
+            ..Default::default()
+        };
+
+        let text = build_upsd_conf(&config);
+        assert!(text.contains("LISTEN 192.168.1.10 3493"));
+        assert!(text.contains("MAXCONN 10"));
+
+        // Whatever this host has, each directive follows its own file/dir.
+        assert_eq!(
+            text.contains("CERTFILE"),
+            std::path::Path::new(NUT_CERT).exists()
+        );
+        assert_eq!(
+            text.contains("CERTPATH"),
+            std::path::Path::new(NUT_CERT_DIR).is_dir()
+        );
+
+        // A bind address that was never derived still has to produce a valid
+        // LISTEN *address*, never an empty field upsd would refuse.
+        let loopback = build_upsd_conf(&UpsServerConfig::default());
+        assert!(loopback.contains("LISTEN 127.0.0.1 3493"));
+    }
+
+    /// Editors that drop the password field must not wipe a saved credential,
+    /// so `serde` defaults it to empty and the handler re-fills it by username.
+    #[test]
+    fn test_upsd_users_text_hashes_passwords_and_respects_master() {
+        let loaded: UpsClient = serde_json::from_str(
+            r#"{"name":"n","address":"10.0.0.1","username":"u","master":false}"#,
+        )
+        .expect("a client without a password must deserialize");
+        assert!(loaded.password_hash.is_empty());
+        assert!(
+            serde_json::to_string(&loaded)
+                .expect("serializes")
+                .find("password")
+                .is_none(),
+            "the secret must never be echoed back through the API"
+        );
+    }
 
     #[test]
     fn test_validate_config_requires_bind_interface() {

@@ -869,6 +869,11 @@ pub async fn handle_downloader_tasks(
         }
     }
 
+    // A task the user removed is gone from their point of view. aria2 keeps
+    // its result in the stopped list (status "removed") until
+    // `removeDownloadResult` runs; show none of those as a lingering card.
+    tasks.retain(|task| task.status != "removed");
+
     Json(ApiResponse::success(tasks))
 }
 
@@ -1034,6 +1039,12 @@ pub async fn handle_downloader_remove(
     // case a user actually wants to clear (the "Remove" button on a
     // finished download in the UI). `aria2.removeDownloadResult` is the
     // separate RPC method aria2 requires for that case, so it's tried last.
+    //
+    // Either way the *result* entry must be purged: stopping an active task
+    // leaves it in aria2's stopped list with status "removed", which the task
+    // list used to surface as a ghost "Removed" card that could not be
+    // cleared from the UI. `removeDownloadResult` is best-effort after a
+    // successful stop (the removal itself already succeeded).
     match aria2_rpc(
         &state.downloader,
         "aria2.remove",
@@ -1043,6 +1054,7 @@ pub async fn handle_downloader_remove(
     {
         Ok(val) => {
             let gid = val.as_str().unwrap_or("unknown").to_string();
+            purge_download_result(&state.downloader, &gid).await;
             Json(ApiResponse::success(gid))
         }
         Err(_) => match aria2_rpc(
@@ -1054,6 +1066,7 @@ pub async fn handle_downloader_remove(
         {
             Ok(val) => {
                 let gid = val.as_str().unwrap_or("unknown").to_string();
+                purge_download_result(&state.downloader, &gid).await;
                 Json(ApiResponse::success(gid))
             }
             Err(_) => match aria2_rpc(
@@ -1068,6 +1081,19 @@ pub async fn handle_downloader_remove(
             },
         },
     }
+}
+
+/// Removes a stopped task's result after it was stopped from the active list,
+/// so it cannot linger as a "removed" row in the task list. Best-effort: aria2
+/// may not have moved the task to its stopped list yet, and the caller's
+/// removal has already succeeded either way.
+async fn purge_download_result(state: &Aria2State, gid: &str) {
+    let _ = aria2_rpc(
+        state,
+        "aria2.removeDownloadResult",
+        vec![serde_json::json!(gid)],
+    )
+    .await;
 }
 
 pub async fn handle_downloader_task(

@@ -78,6 +78,7 @@ const PUBLIC_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/passkeys/login/begin"),
     ("POST", "/api/passkeys/login/finish"),
     ("GET", "/api/settings/public"),
+    ("GET", "/api/settings/email/oauth/callback"),
     ("GET", "/api/translations"),
     ("GET", "/api/meta"),
     ("GET", "/api/health/live"),
@@ -332,7 +333,13 @@ fn is_mutating(method: &str) -> bool {
     )
 }
 
-fn is_public(method: &str, path: &str) -> bool {
+pub fn is_public(method: &str, path: &str) -> bool {
+    is_public_route(method, path)
+}
+
+/// Public endpoint check, shared with the API session gate so the document and
+/// the enforcement layer cannot drift apart.
+pub fn is_public_route(method: &str, path: &str) -> bool {
     PUBLIC_ROUTES
         .iter()
         .any(|(m, p)| m.eq_ignore_ascii_case(method) && *p == path)
@@ -876,6 +883,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_every_operation_is_a_complete_contract() {
+        let spec = build_spec();
+        let mut operation_ids = BTreeSet::new();
+        let mut count = 0usize;
+
+        for (path, operations) in spec["paths"].as_object().expect("paths") {
+            for (method, operation) in operations.as_object().expect("operations") {
+                count += 1;
+
+                let summary = operation["summary"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{method} {path} has no summary"));
+                assert!(!summary.is_empty(), "{method} {path} has an empty summary");
+
+                let operation_id = operation["operationId"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{method} {path} has no operationId"));
+                assert!(
+                    operation_ids.insert(operation_id.to_string()),
+                    "duplicate operationId {operation_id} ({method} {path})"
+                );
+
+                assert!(
+                    operation["tags"]
+                        .as_array()
+                        .is_some_and(|tags| !tags.is_empty()),
+                    "{method} {path} has no tag"
+                );
+                assert_eq!(
+                    operation["responses"]["200"]["$ref"], "#/components/responses/Success",
+                    "{method} {path} does not advertise its success response"
+                );
+
+                let auth = operation["x-homevault-auth"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{method} {path} has no auth declaration"));
+                match auth {
+                    "public" => {
+                        assert_eq!(
+                            operation["security"],
+                            json!([]),
+                            "{method} {path} is public and must override the global session"
+                        );
+                    }
+                    "session" => {
+                        assert_eq!(
+                            operation["responses"]["401"]["$ref"],
+                            "#/components/responses/Unauthorized",
+                            "{method} {path} does not advertise 401"
+                        );
+                        assert_eq!(
+                            operation["responses"]["403"]["$ref"],
+                            "#/components/responses/Forbidden",
+                            "{method} {path} does not advertise 403"
+                        );
+                    }
+                    other => panic!("{method} {path} has an unknown auth value {other:?}"),
+                }
+            }
+        }
+
+        assert!(
+            count > 700,
+            "only {count} operations in the contract — the inventory is probably empty"
+        );
     }
 
     #[test]

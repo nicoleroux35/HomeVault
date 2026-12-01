@@ -278,7 +278,9 @@ Widgets can be rearranged by drag-and-drop. Monitor panels (Resource, RAID, Secu
 - Share a file or a folder by a revocable download link (URL + QR code; 'anyone' or 'signed-in' only; default 30-day expiry). A link can also require a password and allow a limited number of downloads — "one download" is the one-time link, and a download only counts once it has finished, so an interrupted transfer does not use it up. A folder is served as a tar.gz snapshot built when the link is created. A signed-in link can be limited to named accounts or groups; leaving both empty allows any signed-in account. The owner's own access is re-checked on every download, so revoking their grant kills the link. The recipient's page asks for the password only when the link has one, and the password is never put in the URL
 - Request files: create a public upload link for a folder so someone without a HomeVault account can send files into it. The link can have a password, an expiry and an upload cap; every upload re-checks that the owner still has write access, files are capped at 2 GiB, collisions become a second copy instead of overwriting, and the page is plain HTML with no JavaScript
 - Drag a file onto a folder to move it, or drag a rubber-band box to select several at once
-- Live auto-refresh pushed over SSE when files in the browsed directory change
+- Live auto-refresh pushed over SSE when entries directly inside the browsed
+  directory are created, modified or removed; opening or reading the directory
+  does not itself trigger a refresh
 - A transfers panel (three zones: uploads, downloads, copies) showing every
   running transfer with its progress bar, bytes transferred out of the total,
   speed, time remaining, and a cancel button per row. A badge on the toolbar
@@ -313,7 +315,7 @@ A signed-in member only reaches their own home and the folders or shares an admi
         FeatureDoc {
             id: "backup-target".to_string(),
             title: "Backup destination".to_string(),
-            content: r#"HomeVault can also be the place another computer keeps its backups. Turn the role on, and each computer that sends backups gets its own entry with its own token, its own private repository and its own quota. The token and the repository password are shown exactly once, when the entry is created or when you rotate it — write them down on that machine, because they are never displayed again. A repository receives restic backups in append-only mode, which means the computer that sends the backups cannot delete the history it depends on: ransomware on that machine cannot reach round and wipe its own backups. When a computer grows past its quota it is locked out of its repository until you raise the quota or free space, and the screen says which entry is over. An entry can also ask for a daily integrity check, and Check now runs one immediately. Removing an entry stops that computer's access but leaves its backups on the disk."#.to_string(),
+            content: r#"HomeVault can also be the place another computer keeps its backups. Turn the role on, and each computer that sends backups gets its own entry with its own token, its own private repository and its own quota. The token and the repository password are shown exactly once, when the entry is created — write them down on that machine, because they are never displayed again. Rotating an entry replaces only its HTTP token; the repository encryption password stays the same, so existing backups remain readable. A repository receives restic backups in append-only mode, which means the computer that sends the backups cannot delete the history it depends on: ransomware on that machine cannot reach round and wipe its own backups. When a computer grows past its quota it is locked out of its repository until you raise the quota or free space, and the screen says which entry is over. An entry can also ask for a daily integrity check, and Check now runs one immediately. Removing an entry stops that computer's access but leaves its backups on the disk: those folders stay listed under Backups kept from removed computers with the space they take, so you can delete one to reclaim it or to reuse that computer's name — the delete asks first and names the space it frees, and a folder still belonging to a live entry is never offered for deletion there."#.to_string(),
         },
         FeatureDoc {
             id: "replication".to_string(),
@@ -348,7 +350,7 @@ Test before saving: the panel tries the form as typed, saving nothing, and for a
         FeatureDoc {
             id: "dhcp".to_string(),
             title: "DHCP / TFTP / PXE server".to_string(),
-            content: r#"The DHCP server hands out IPv4 addresses on a network you control, which is useful on an isolated lab or a home LAN where the router's own DHCP is switched off. You pick the interface to serve, the first and last address of the range, the subnet mask, an optional gateway, the DNS servers to advertise and how long a lease lasts; a static reservation gives one device the same address every time, matched on its hardware address. The same screen can serve boot files over TFTP, optionally with a PXE boot file, so another machine can start from files stored here. Only the interface you name is served. Turning the server on is confirmed first, because it is the one action that can hand out wrong addresses on a live network, and a second address server already answering on that interface is refused rather than raced. The screen also lists the leases that are currently active, with the address, hardware address, name and expiry. Only an administrator can change or start it, and the address server software must be installed on the machine — the card says so when it is missing instead of pretending anything changed."#.to_string(),
+            content: r#"The DHCP server hands out IPv4 addresses on a network you control, which is useful on an isolated lab or a home LAN where the router's own DHCP is switched off. You pick the interface to serve, the first and last address of the range, the subnet mask, an optional gateway, the DNS servers to advertise and how long a lease lasts; a static reservation gives one device the same address every time, matched on its hardware address. The same screen can serve boot files over TFTP, optionally with a PXE boot file, so another machine can start from files stored here. Only the interface you name is served. Turning the server on is confirmed first, because it is the one action that can hand out wrong addresses on a live network, and a second address server already answering on that interface is refused rather than raced — the check sends one DHCP discovery on that interface through the nmap package and, when it does find a responder, names its address; the discovery can miss a busy responder, so the confirmation also asks whether this appliance is the only address server, and when the nmap package is missing the screen says the check could not run instead of pretending the network is clear. The screen also lists the leases that are currently active, with the address, hardware address, name and expiry; a machine that has never handed out an address shows an empty list rather than an error. Only an administrator can change or start it, and the address server software must be installed on the machine — the card says so when it is missing instead of pretending anything changed."#.to_string(),
         },
         FeatureDoc {
             id: "local-dns".to_string(),
@@ -383,17 +385,17 @@ Test before saving: the panel tries the form as typed, saving nothing, and for a
         FeatureDoc {
             id: "fan-control".to_string(),
             title: "Fan and thermal control".to_string(),
-            content: r#"Fan control keeps the disks cool without making the appliance loud. HomeVault reads the temperature and fan channels the machine exposes, and you choose a profile: automatic, which hands control back to the firmware; quiet, balanced or performance, which each follow a different temperature curve; or a fixed speed you pick. A per-channel override can pin one fan to a different profile than the rest. Changing what the firmware does requires writing hardware registers, so only an administrator can apply a profile. Several safeguards are not optional: the speed never drops below twenty percent whatever the curve says, on any error the fans go back to firmware control, and a small temperature change does not move the fans so they do not become audible hunting up and down. Restoring automatic control also resets the saved profile, so a performance setting is not re-applied at the next boot. On a laptop the card explains that the embedded controller owns the fan and offers nothing to configure, and on a machine with no controllable fan it says so rather than showing an empty list."#.to_string(),
+            content: r#"Fan control keeps the disks cool without making the appliance loud. HomeVault reads the temperature and fan channels the machine exposes, and you choose a profile: automatic, which hands control back to the firmware; quiet, balanced or performance, which each follow a different temperature curve; or a fixed speed you pick. A per-channel override can pin one fan to a different profile than the rest. Changing what the firmware does requires writing hardware registers, so only an administrator can apply a profile. Several safeguards are not optional: the speed never drops below twenty percent whatever the curve says, on any error the fans go back to firmware control, and a small temperature change does not move the fans so they do not become audible hunting up and down. Restoring automatic control also resets the saved profile, so a performance setting is not re-applied at the next boot. On a laptop the card explains that the embedded controller owns the fan and offers nothing to configure, and on a machine with no controllable fan it says so rather than showing an empty list; applying a profile there is refused outright and nothing is saved, so no profile can be re-applied at the next boot that the machine never accepted."#.to_string(),
         },
         FeatureDoc {
             id: "ups-server".to_string(),
             title: "UPS server mode".to_string(),
-            content: r#"UPS server mode makes HomeVault the machine that other computers ask about the battery, so everything on the network can shut down together when power runs out — the counterpart of the UPS card that watches a battery from this appliance's side. You choose the interface to serve, which is never the whole network by default, the port, how many clients may connect, and which machines are allowed: only the listed ones may read the battery state, and a client can be marked as allowed to shut the appliance down. The shutdown itself follows a policy you set, in order: stop the containers, stop the virtual machines, finish the running backups, stop the file sharing services, then power off. Two of those steps are not available in this version and are reported as skipped, never as done, so a partial shutdown is never mistaken for a complete one; the screen says which ones. A shutdown must be confirmed explicitly, because it ends the machine. Ports twenty-two, eighty, four-four-three and eighty-four-four-three are refused, the last one because it is HomeVault's own alternative web address and taking it would make the dashboard unreachable. Only an administrator can change the configuration or issue the shutdown, and the battery server software must be installed on the machine."#.to_string(),
+            content: r#"UPS server mode makes HomeVault the machine that other computers ask about the battery, so everything on the network can shut down together when power runs out — the counterpart of the UPS card that watches a battery from this appliance's side. You choose the interface to serve, which is never the whole network by default, the port, how many clients may connect, and which machines are allowed: only the listed ones may read the battery state, and a client can be marked as allowed to shut the appliance down. Each allowed machine has a user name and a password its monitor signs in with; the password is kept in a file only the battery server's own service account can read, and it is never shown again through the screen or the interface. A machine not marked as allowed to shut down may only watch. The shutdown itself follows a policy you set, in order: stop the containers, stop the virtual machines, finish the running backups, stop the file sharing services, then power off. Two of those steps are not available in this version and are reported as skipped, never as done, so a partial shutdown is never mistaken for a complete one; the screen says which ones. A shutdown must be confirmed explicitly, because it ends the machine. Ports twenty-two, eighty, four-four-three and eighty-four-four-three are refused, the last one because it is HomeVault's own alternative web address and taking it would make the dashboard unreachable. A secure-certificate upgrade is offered only when a certificate is actually installed, because the battery server refuses to start when one it was told about is missing. Only an administrator can change the configuration or issue the shutdown, and the battery server software must be installed on the machine."#.to_string(),
         },
         FeatureDoc {
             id: "guided-redundancy".to_string(),
             title: "Guided redundancy (RAID layout suggestions)".to_string(),
-            content: r#"Guided redundancy shows what the disks you have could become, so you do not have to know which RAID level to pick. Given the attached disks, it offers the layouts their number and sizes allow — a mirror, a stripe, parity with one or two disk tolerance, a stripe of mirrors, or a mirror with a hot spare — and for each one shows the usable capacity, the efficiency as a percentage of the raw disks, how many disk failures it tolerates, how long a rebuild would take and a plain-language risk assessment. The smallest disk bounds a parity layout, because the array can only use that much of every member. Safety is weighed above raw capacity: a layout with no redundancy is penalised in the ranking, and an option that accepts no redundancy is only shown when you ask for it. Disks already in use are excluded from the suggestions. The recommendation engine is complete, but creating the array from a suggestion is not implemented yet: the apply action answers that it is unavailable and points at the storage screen, and the dialog says so before you click. Only an administrator can reach the apply action."#.to_string(),
+            content: r#"Guided redundancy shows what the disks you have could become, so you do not have to know which RAID level to pick. Given the attached disks, it offers the layouts their number and sizes allow — a mirror, a stripe, parity with one or two disk tolerance, a stripe of mirrors, or a mirror with a hot spare — and for each one shows the usable capacity, the efficiency as a percentage of the raw disks, how many disk failures it tolerates, how long a rebuild would take and a plain-language risk assessment. The smallest disk bounds a parity layout, because the array can only use that much of every member. Safety is weighed above raw capacity: a layout with no redundancy is penalised in the ranking, and an option that accepts no redundancy is only shown when you ask for it. Disks already in use are excluded from the suggestions. Applying a suggestion really creates the array: the recommendation is rebuilt from the disks attached right now rather than taken from the screen, so an answer that has become stale is refused with a message asking you to refresh, and the creation itself goes through exactly the same path as creating a virtual disk by hand, so every device check and every safety rule is shared. Because it erases the listed disks, the dialog asks for a second click that names the consequence before anything is sent. A one-disk layout is refused, since a single disk is not redundant; use the manual creation form for that. The new array is named after the layout, for example pool-raid5. Only an administrator can reach the apply action."#.to_string(),
         },
         FeatureDoc {
             id: "iso-mount".to_string(),
@@ -408,7 +410,7 @@ Test before saving: the panel tries the form as typed, saving nothing, and for a
         FeatureDoc {
             id: "disaster-recovery".to_string(),
             title: "Disaster recovery".to_string(),
-            content: r#"Disaster recovery is the plan for getting your data back, and each kind of copy answers a different question. Snapshots undo a mistake — a deleted folder, an overwritten file — but they live on the same disk, so they disappear with the pool. Replication keeps a second copy on another disk or another machine, and a backup received from another computer is a copy of that computer's data. Configuration backup covers accounts, groups, shares, permissions, quotas and settings, not data: restoring it makes the appliance behave as before, then you restore the data on top. A real rebuild is: install HomeVault, restore the configuration archive, then re-attach the data from the pool itself, from a replica, or with a restic restore — and finally re-issue what was tied to the old machine, such as the certificate, share links, tokens and passkeys. Restores are worth rehearsing: restore one folder to a scratch location and compare a checksum, and run the integrity check on each backup destination, so you know the backups are good before you need them. Settings also has a Verify restore drill: without touching the live data it copies the newest database snapshot and checks it with the database's own integrity check, decodes the newest configuration archive and verifies every entry, and reports the most recent data backup. It answers whether the appliance is ready to restore, and an encrypted configuration archive is only fully verified when its passphrase is entered."#.to_string(),
+            content: r#"Disaster recovery is the plan for getting your data back, and each kind of copy answers a different question. Snapshots undo a mistake — a deleted folder, an overwritten file — but they live on the same disk, so they disappear with the pool. Replication keeps a second copy on another disk or another machine, and a backup received from another computer is a copy of that computer's data. Configuration backup covers accounts, groups, shares, permissions, quotas and settings, not data: restoring it makes the appliance behave as before, then you restore the data on top. A real rebuild is: install HomeVault, restore the configuration archive, then re-attach the data from the pool itself, from a replica, or with a restic restore — and finally re-issue what was tied to the old machine, such as the certificate, share links, tokens and passkeys. Restores are worth rehearsing: restore one folder to a scratch location and compare a checksum, and run the integrity check on each backup destination, so you know the backups are good before you need them. Settings also has a Verify restore drill: without touching the live data it copies the newest database snapshot and checks it with the database's own integrity check, decodes the newest configuration archive and verifies every entry, and reports the most recent data backup. It answers whether the appliance is ready to restore, and an encrypted configuration archive is only fully verified when its passphrase is entered. Settings, System, Off-machine backup closes the remaining manual gap: it builds the same configuration archive every few hours and pushes it to a remote restic repository, refuses a local destination because that would not survive the system disk, shows when the last export succeeded and warns while the only copy is still on this machine; once enabled, a failing or overdue export raises one notification per day."#.to_string(),
         },
         FeatureDoc {
             id: "hardware-testing".to_string(),
@@ -508,7 +510,7 @@ RAID levels: RAID0 (stripe), RAID1 (mirror), RAID5 (parity), RAID6 (double parit
             id: "backup".to_string(),
             title: "Backup (Restic)".to_string(),
             content: r#"The Backup app uses Restic for deduplicated, encrypted backups:
-- Create backup repositories (local, remote targets)
+- Create, edit and re-attach backup repositories (local, remote targets); stored repository passwords are sealed and never returned by the API
 - Manual and scheduled backups
 - Backup verification
 - Restore from snapshots, with a pre-flight check of the space the restore will need
@@ -516,7 +518,7 @@ RAID levels: RAID0 (stripe), RAID1 (mirror), RAID5 (parity), RAID6 (double parit
 - Reminders when a repository has not been backed up for a while
 - Retention policies (keep last N, daily, weekly, monthly)
 - Backup scheduling with cron expressions
-- Progress tracking via SSE, and a floating progress panel that stays visible while you use other apps
+- Progress tracking via SSE, a floating progress panel that stays visible while you use other apps, and a real cancel action for running backups/restores
 
 Schedule lifecycle: create schedule -> set retention policy -> enable. Failed runs are rescheduled automatically.
 HomeVault also snapshots its own database. That matters because the database runs in write-ahead-log mode: copying the single database file on its own gives a file with no tables in it, so the obvious manual backup silently produces nothing restorable. The snapshots here are self-contained single files, written automatically at startup when due, daily, and before any upgrade that changes the database layout — and on demand from Settings, where the schedule and how many to keep are also configurable. Restoring one is a matter of stopping the service, copying the file over the live database and starting it again."#.to_string(),
@@ -597,7 +599,16 @@ requires a session."#.to_string(),
         FeatureDoc {
             id: "shares".to_string(),
             title: "File Sharing (SMB, SFTP, FTP, WebDAV)".to_string(),
-            content: r#"Share directories over multiple protocols:
+            content: r#"Share directories over the network from the Shares app.
+
+To create a share: open Shares and choose New share. In the dialog give it a
+Name (required, for example documents), pick the folder to expose as its Path
+(required - type it or use the folder picker), and tick the protocols it should
+be served over - SMB/CIFS, NFS, FTP, WebDAV and SFTP can be combined on one
+share. A Comment is optional. Create commits it; the share then appears in the
+list, and Start/Stop on its card turns it on or off.
+
+What each protocol gives you:
 - SMB/CIFS: Windows-compatible file sharing, with an optional Windows network
   discovery switch that makes the appliance appear in Explorer without typing
   its address (discovery only; it exposes no share or file, and the card says
@@ -605,6 +616,16 @@ requires a session."#.to_string(),
 - SFTP: SSH-based file transfer with jail (chroot)
 - FTP: Traditional file transfer
 - WebDAV: HTTP-based file access, served by HomeVault itself (in-process Rust server on its own port)
+- NFS: exports to other Unix machines
+
+On a share card you can open Permissions to grant access per user or per group,
+set a per-share size quota where the filesystem supports folder quotas (ZFS, a
+dedicated Btrfs subvolume or XFS with project quotas - ext4 is refused with a
+named reason), and delete the share. SMB shares also keep a per-share recycle
+bin: files deleted over the network land in the share's trash and show up in
+the File Explorer's Trash, where they can be restored. SFTP access is useful
+even without a share, and Rebuild SFTP jails reconciles the chroots with the
+ACLs when they drift.
 
 Features:
 - Per-user ACL grants on shares
@@ -670,7 +691,7 @@ DNS updates preserve existing search/domains. IPv6 nameservers are appended."#.t
 A check that cannot run (a missing binary, an unreadable file, a database that will not answer) degrades to "unknown" on its own card; the other cards still run and the page still answers. The overall verdict uses exactly four values: healthy, warning, unhealthy, unknown. If the page cannot load the data at all it shows an explicit error message with a Retry button instead of pretending to have no data.
 For monitoring, two small public addresses answer without a login: one says the server process is alive, the other says it is actually ready to serve — that second one fails when the database cannot be queried or was found damaged at startup, so an external monitor can take the appliance out of rotation instead of feeding it requests that will fail. Neither reveals anything about the machine.
 
-The same page carries the Security Advisor, above the per-check grid and for administrators only: one read-only answer to "is this box safely configured?". It runs fifteen checks over state the other screens already show — an administrator exists and none uses a default account name (admin, administrator, root), every administrator uses two-factor authentication, no administrator still holds an administrator-chosen password, HTTPS is on with a trusted certificate that is not about to expire, automatic certificate renewal, the firewall is on with the rules that keep SSH and the web interface reachable, SMB refuses guests, requires signing and does not accept SMB1, no share folder is world-writable, share size limits, snapshots scheduled on the data pools, a configuration backup exists, failed sign-ins are blocked, and HomeVault is up to date. Each finding carries a severity (pass, info, warn, fail), the evidence it is based on, the sentence that fixes it and a link to the screen that owns the setting; the card shows a weighted score out of 100 and lists the actionable findings worst first, with the rest behind a disclosure. A check that cannot read its signal says so and is never counted as a pass. The advisor only reads: it never changes a setting, and nothing it answers is cached, so a fixed finding disappears on the very next run. The report names accounts, the certificate, the firewall and the shares, so it is administrator-only."#.to_string(),
+The same page carries the Security Advisor, above the per-check grid and for administrators only: one read-only answer to "is this box safely configured?". It runs seventeen checks over state the other screens already show — an administrator exists and none uses a default account name (admin, administrator, root), every administrator uses two-factor authentication, no administrator still holds an administrator-chosen password, HTTPS is on with a trusted certificate that is not about to expire, automatic certificate renewal, the firewall is on with the rules that keep SSH and the web interface reachable, SMB refuses guests, requires signing and does not accept SMB1, no share folder is world-writable, share size limits, snapshots scheduled on the data pools, a configuration backup exists, failed sign-ins are blocked, SQLite is in FULL synchronous mode when the last transaction must survive a power cut, the service runs unprivileged with AppArmor enforcing (or the advisor says which part is missing), and HomeVault is up to date. Each finding carries a severity (pass, info, warn, fail), the evidence it is based on, the sentence that fixes it and a link to the screen that owns the setting; the card shows a weighted score out of 100 and lists the actionable findings worst first, with the rest behind a disclosure. A check that cannot read its signal says so and is never counted as a pass. The advisor only reads: it never changes a setting, and nothing it answers is cached, so a fixed finding disappears on the very next run. The report names accounts, the certificate, the firewall and the shares, so it is administrator-only. Settings, System, Diagnostic bundle downloads one local JSON report with the version, host, health checks, scheduler state, storage commands, redacted settings and a bounded journal excerpt; it is generated only on request, nothing is uploaded, and credential-shaped keys or journal lines are replaced before the file is written."#.to_string(),
         },
         FeatureDoc {
             id: "terminal".to_string(),
@@ -884,11 +905,14 @@ For safety, the first-run endpoints only answer clients on the local network and
             title: "My Account (self-service)".to_string(),
             content: r#"The signed-in person's own settings, opened from the user menu in the top bar. Everything here concerns the current account only — an administrator who wants to manage someone else uses the Users app.
 
-- Profile: display name and email address.
-- Password: changing your own password requires the current one. It also ends every other session of that account, the current one included, so the page signs out and returns to the login screen.
+- Profile: display name and email address. The email is optional but must be a real address — a typo is refused with the reason shown on the form, not saved.
+- Password: changing your own password requires the current one. It also ends every other session of that account, the current one included, so the page signs out and returns to the login screen. A wrong current password or a mistyped verification code keeps you signed in and shows what to fix.
 - Two-factor authentication: enable TOTP with a QR code, disable it (the current password is required), and view or regenerate the one-time backup codes.
 - Avatar: choose an avatar seed with a live preview; it is stored on the account and served as an image.
-- Active sessions: one row per live session with its IP address, creation time and expiry, a marker on the one you are using, a button to revoke any individual session, and a button to log out every other device.
+- Active sessions: one row per live session with its IP address, creation time and expiry, a marker on the one you are using, a button to revoke any individual session, and a button to log out every other device. The list refreshes by itself when you come back to the window — there is no refresh button on the appliance's screens.
+- Trusted devices: the browsers that may skip the verification code, when each was last used and when its trust ends; revoke one or all.
+- Passkeys: register a fingerprint, face or PIN credential, rename it or revoke it. A passkey is separate from the password and the second factor; the card shows the address the passkeys are bound to, and says so plainly when the current address cannot register one.
+- Rescue address: confirm an email address with a six-digit code before it can be used to recover the account. When no mail relay is configured the card says to check the mail settings instead of showing a technical error.
 - Recent logins: the last sign-in attempts with their IP address, timestamp, success or failure, and the browser's user agent."#.to_string(),
         },
         FeatureDoc {
@@ -1074,6 +1098,19 @@ How it works:
 - A re-index that cannot reach the embedding model fails and reports the failure rather than storing documents no search could ever find.
 
 The embedding model is fixed to nomic-embed-text, which has to be pulled before the first index. The chat screen points at the knowledge base when it is still empty, and if the embedding step is unavailable the chat still works, simply without retrieved context."#.to_string(),
+        },
+        FeatureDoc {
+            id: "errors".to_string(),
+            title: "Errors and Failure Messages".to_string(),
+            content: r#"How HomeVault reports a failure and what the reader can do about it.
+
+- Every API failure answers a JSON envelope { success: false, message }. The message names the field or the missing piece; it never contains a stack trace, raw tool output or a server path.
+- Statuses: 400 for a malformed or refused request, 401 when no valid session is presented, 403 when the account is not an administrator, 503 when the host lacks a tool or module (the message names it, for example "Syncthing is not installed or not running"), 501 for a feature this build cannot perform, and 500 for an internal failure such as a database error.
+- The interface shows the reason where the action was taken: an inline field error while typing, a form alert for a refused submit, the dialog stays open for an action that failed, a toast for a one-shot action, and an error card with a Retry button for a page or listing that could not load.
+- Expired sessions return to the sign-in screen instead of leaving every panel failing silently.
+- Background failures (backup, RAID, S.M.A.R.T., quota, UPS, ransomware, scheduled tasks, database snapshots) also raise a notification with a severity and an Open action that jumps to the screen that explains it.
+- The backend writes handler messages in English; the interface translates them at the API boundary into the reader's language, and an unknown sentence is shown unchanged so a new rule stays visible.
+- Nothing fails silently: an action that was refused always shows its reason, and a success message only appears after the server confirmed the change."#.to_string(),
         },
         FeatureDoc {
             id: "notifications".to_string(),
@@ -1300,9 +1337,11 @@ Everything is admin-only: tasks execute host actions. Payloads are validated at 
         FeatureDoc {
             id: "metrics".to_string(),
             title: "Metrics (historical performance)".to_string(),
-            content: r#"Historical performance charts for the server: CPU usage, memory usage, 1-minute load average, network throughput (receive/transmit) and the maximum thermal-zone temperature. The collector samples once a minute into the database and keeps 8 days of history; three ranges are charted: one hour (1-minute buckets), 24 hours (15-minute buckets) and 7 days (2-hour buckets).
+            content: r#"Historical performance charts for the server: CPU usage, memory usage, 1-minute load average, network throughput (receive/transmit) and the maximum thermal-zone temperature. The collector samples once a minute into the database and keeps the configured retention window (8 days out of the box); three ranges are charted: one hour (1-minute buckets), 24 hours (15-minute buckets) and 7 days (2-hour buckets), each limited by that window.
 
-Buckets without samples (the server was down) show as gaps in the chart, never as a flat zero line. The right edge of a chart is the bucket currently in progress, so the view stays live. The Metrics app is read-only: only the background collector writes samples. Available to every signed-in user, same as the dashboard."#.to_string(),
+Buckets without samples (the server was down) show as gaps in the chart, never as a flat zero line. The right edge of a chart is the bucket currently in progress, so the view stays live. A chart's scale follows the data: CPU and memory stay 0-100 %, but a load average above 4 or a temperature above 100 °C raises the axis instead of being clipped at the top edge, and the network chart draws receive and transmit on one shared scale so their heights compare.
+
+The Metrics app is read-only: only the background collector writes samples. Available to every signed-in user, same as the dashboard. History retention (8, 30 or 90 days, the database accepts 1-365) is chosen by an administrator from the app header; every other user sees the current value as text, because saving it requires an administrator."#.to_string(),
         },
         FeatureDoc {
             id: "power".to_string(),
@@ -1526,6 +1565,7 @@ mod tests {
         ("downloader", "downloader.md"),
         ("chat", "chat.md"),
         ("rag", "rag.md"),
+        ("errors", "errors.md"),
         ("notifications", "notifications.md"),
         ("widgets", "widgets.md"),
         ("shortcuts", "shortcuts.md"),

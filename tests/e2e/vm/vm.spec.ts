@@ -188,6 +188,39 @@ test.describe('1 — Page load', () => {
     await gotoVm(page, adminTokens);
     await expect(win(page).locator('.hv-winhdr')).toHaveCount(1);
   });
+
+  test('1.5 — the first load fires on open, well before the 8 s poll', async ({ page }) => {
+    // `onAppVisible` only reacts to focus/visibility and its interval, so the
+    // component must call `load()` itself; a bare `onAppVisible(load, …)`
+    // left the screen blank until the first 8 s tick.
+    test.setTimeout(60_000);
+    await gotoDesktop(page, adminTokens);
+    const firstLoad = page.waitForRequest((r) => r.url().includes('/api/vm/available'), {
+      timeout: 5_000,
+    });
+    await openVmApp(page);
+    await firstLoad;
+  });
+
+  test('1.6 — closing the window stops the /vm/* poll', async ({ page }) => {
+    // The `onAppVisible` cleanup must run with the component; a bare call
+    // leaked the 8 s interval, so every other screen kept receiving a 503
+    // from `/api/vm/list` after the app was closed.
+    test.setTimeout(60_000);
+    await gotoVm(page, adminTokens);
+    const polled: string[] = [];
+    page.on('request', (r) => {
+      if (r.url().includes('/api/vm/')) polled.push(r.url());
+    });
+    await page
+      .locator('.hv-window', { has: page.locator('[data-testid="vm-page"]') })
+      .locator('[data-testid="win-close"]')
+      .click();
+    await expect(win(page)).toHaveCount(0);
+    // Longer than one 8 s poll interval.
+    await page.waitForTimeout(9_000);
+    expect(polled, 'a closed VM window must not keep querying /api/vm/*').toEqual([]);
+  });
 });
 
 // ===========================================================================
@@ -843,7 +876,16 @@ test.describe('11 — Export / import', () => {
 
     const empty = modal.locator('[data-testid="vm-export-empty"]');
     const list = modal.locator('[data-testid="vm-export-list"]');
-    expect((await empty.count()) + (await list.count())).toBeGreaterThan(0);
+    // The archive list is fetched when the dialog opens and renders a
+    // "loading" status until it lands; the old immediate count ran inside that
+    // window and failed (Firefox, 2026-11-21). Poll for the settled state, then
+    // assert the same thing: one of "no archive yet" or real rows.
+    await expect
+      .poll(
+        async () => (await empty.count()) + (await list.count()),
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThan(0);
 
     // Without Incus, the actions are refused in place with the reason.
     if ((await modal.locator('[data-testid="vm-export-unavailable"]').count()) > 0) {

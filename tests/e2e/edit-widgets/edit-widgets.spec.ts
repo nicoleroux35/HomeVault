@@ -229,6 +229,46 @@ test.describe('4 — Visibility', () => {
 });
 
 // ===========================================================================
+// 6 — The desktop consumes the layout
+// ===========================================================================
+
+test.describe('6 — Desktop stacking order', () => {
+  /**
+   * Until 2026-11-21 the editor's featured list and its order had **no
+   * consumer** — the desktop drew every panel at one z-index, so starring or
+   * reordering a widget changed nothing outside this app. The desktop now
+   * derives each monitor's z-index from the layout (featured = highest band,
+   * then the saved order), which is what the copy promises.
+   */
+  test('6.1 — a featured widget outranks the others on the desktop', async ({ page }) => {
+    await openEditWidgets(page, adminTokens);
+    // Make two widgets visible through the editor's own toggle (real path).
+    const show = (name: string) => win(page).getByRole('button', { name: new RegExp(`^(Show|Hide) ${name}$`) });
+    for (const name of ['Resource Monitor', 'Docker']) {
+      const btn = show(name).first();
+      const pressed = await btn.getAttribute('aria-pressed');
+      if (pressed !== 'true') await btn.click();
+    }
+    // Star the first one (Resources) so it becomes featured.
+    const star = win(page).locator('[data-testid="edit-widgets-feature"]').first();
+    if ((await star.getAttribute('aria-pressed')) !== 'true') await star.click();
+    // Close the editor and read the two panels' computed stacking.
+    await page.locator('[data-testid="win-close"]').last().click();
+    const z = async (sel: string) =>
+      Number(await page.locator(sel).evaluate((el) => getComputedStyle(el).zIndex));
+    await page.locator('.hv-resource-monitor').waitFor({ state: 'attached', timeout: 10_000 });
+    await page.locator('.hv-docker-monitor').waitFor({ state: 'attached', timeout: 10_000 });
+    const featured = await z('.hv-resource-monitor');
+    const other = await z('.hv-docker-monitor');
+    expect(featured).toBeGreaterThan(other);
+    // Both stay inside the monitor band: the dragged panel's ceiling (100)
+    // must remain above every idle one.
+    expect(other).toBeGreaterThanOrEqual(40);
+    expect(featured).toBeLessThan(100);
+  });
+});
+
+// ===========================================================================
 // 5 — Accessibility
 // ===========================================================================
 

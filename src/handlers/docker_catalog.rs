@@ -40,11 +40,18 @@ use crate::handlers::AppState;
 use crate::storage::AppStoreRepository;
 use crate::utils::ResponseHelper;
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
+
+/// `GET /docker/catalog?lang=fr` — the catalogue card's description language.
+/// Anything outside the four shipped locales falls back to the process locale.
+#[derive(Debug, Deserialize)]
+pub struct CatalogLangQuery {
+    pub lang: Option<String>,
+}
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -379,6 +386,7 @@ pub struct InstallCatalogAppRequest {
 pub async fn handle_catalog_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(query): Query<CatalogLangQuery>,
 ) -> Response {
     let username = match require_auth(&state, &headers).await {
         Ok(username) => username,
@@ -395,7 +403,14 @@ pub async fn handle_catalog_list(
     };
 
     let stores = enabled_stores(&state).await;
-    let lang = crate::i18n::I18n::get_locale();
+    // The card's description is language data, and the UI language is a
+    // *request* choice: `I18n::get_locale()` is the process-wide default
+    // ("en"), so a French interface showed the English description even though
+    // every manifest carries `description_fr/_de/_es`.
+    let lang = match query.lang.as_deref() {
+        Some(code @ ("en" | "fr" | "de" | "es")) => code.to_string(),
+        _ => crate::i18n::I18n::get_locale(),
+    };
     let host_arch = std::env::consts::ARCH;
     let proxies = crate::app_proxy::APP_PROXY.snapshot().await;
 
@@ -881,7 +896,7 @@ pub async fn install_catalog_app(
     marker.proxy_port = proxy_port;
     if let Err(e) = write_install_marker(&install_key, marker).await {
         let key = install_key.clone();
-        let _ = tokio::task::spawn_blocking(move || ComposeManager::stop_project(&key)).await;
+        let _ = tokio::task::spawn_blocking(move || ComposeManager::down_project(&key)).await;
         crate::sse::PROGRESS_MANAGER.fail_job(&job_id, &e);
         return Err(format!(
             "Failed to record the proxy of {}: {}",
@@ -941,7 +956,7 @@ pub async fn uninstall_catalog_app(
     // Both compose calls are synchronous CLI invocations (stop can wait on
     // container shutdown), so they run on the blocking pool.
     let key = install_key.clone();
-    let _ = tokio::task::spawn_blocking(move || ComposeManager::stop_project(&key)).await;
+    let _ = tokio::task::spawn_blocking(move || ComposeManager::down_project(&key)).await;
 
     let key = install_key.clone();
     let removed = tokio::task::spawn_blocking(move || ComposeManager::delete_project(&key)).await;

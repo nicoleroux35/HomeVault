@@ -1585,6 +1585,101 @@ async fn test_permissions_get_then_chmod() {
     }
 }
 
+/// The chmod dialog needs the *real* mode, not one rebuilt from the listing's
+/// owner-triad summary (`rw-`).
+///
+/// Regression (2026-11-22, found live): `GET /explorer/permissions` answered
+/// `{"permissions":"rw-"}` only, so the Explorer derived `006` for a 0664 file
+/// and offered that as the dialog's default — applying it removed the owner's
+/// own read/write. The endpoint now answers `mode` as well.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_permissions_get_reports_the_octal_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = setup().await;
+    create_test_user(&h.state, "bob", "Password123!", 1).await;
+    grant_folder(&h.state, "bob", &h.root.to_string_lossy(), "full").await;
+    let mut r = explorer_router(h.state.clone());
+    let token = login(&mut r, "bob", "Password123!").await;
+
+    for (mode, octal, triad) in [(0o664u32, "664", "rw-"), (0o755u32, "755", "rwx")] {
+        let file = h.root.join(format!("mode-{octal}.txt"));
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+
+        let (status, body) = send(
+            &mut r,
+            Method::GET,
+            &format!("/api/explorer/permissions?path={}", file.display()),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["permissions"], json!(triad), "{body}");
+        assert_eq!(
+            body["data"]["mode"],
+            json!(octal),
+            "the dialog must be offered the file's real mode: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_recents_flag_a_folder_that_no_longer_exists() {
+    let h = setup().await;
+    create_test_user(&h.state, "bob", "Password123!", 1).await;
+    grant_folder(&h.state, "bob", &h.root.to_string_lossy(), "write").await;
+    let mut r = explorer_router(h.state.clone());
+    let token = login(&mut r, "bob", "Password123!").await;
+
+    let alive = h.root.join("alive");
+    std::fs::create_dir_all(&alive).unwrap();
+    let doomed = h.root.join("doomed");
+    std::fs::create_dir_all(&doomed).unwrap();
+
+    for dir in [&alive, &doomed] {
+        let (_, body) = send(
+            &mut r,
+            Method::POST,
+            "/api/explorer/recents",
+            Some(&token),
+            Some(json!({ "path": dir.to_string_lossy() })),
+        )
+        .await;
+        assert_eq!(body["success"], json!(true), "{body}");
+    }
+    // The folder disappears (renamed, trashed, disk ejected) — the row stays,
+    // flagged, so the sidebar never offers a dead click that lands on
+    // "Path not found".
+    std::fs::remove_dir_all(&doomed).unwrap();
+
+    let (status, body) = send(
+        &mut r,
+        Method::GET,
+        "/api/explorer/recents",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["data"].as_array().unwrap();
+    let alive_row = rows
+        .iter()
+        .find(|row| row["path"] == json!(alive.to_string_lossy()))
+        .expect("the surviving folder must still be listed");
+    assert_eq!(alive_row["available"], json!(true), "{body}");
+    let doomed_row = rows
+        .iter()
+        .find(|row| row["path"] == json!(doomed.to_string_lossy()))
+        .expect("the vanished folder keeps its row");
+    assert_eq!(
+        doomed_row["available"],
+        json!(false),
+        "a deleted folder must be reported unavailable: {body}"
+    );
+}
+
 #[tokio::test]
 async fn test_permissions_rejects_a_bad_mode() {
     let h = setup().await;
@@ -3531,6 +3626,13 @@ async fn test_network_discovery_returns_shaped_answer() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["data"]["count"].is_number());
     assert!(body["data"]["neighbours"].is_array());
+    // ...and it says whether the host can look at all: an empty list on a box
+    // without `smbtree`/`avahi-browse` used to read as "no NAS on this LAN".
+    assert!(
+        body["data"]["tools"]["smbtree"].is_boolean(),
+        "the answer must report whether smbtree exists: {body}"
+    );
+    assert!(body["data"]["tools"]["avahi"].is_boolean(), "{body}");
 }
 
 /// Drive formatting is admin-only and validates before touching anything.

@@ -488,7 +488,7 @@
   }
 
   .ci-alert-error {
-    border-color: var(--hv-danger, #b42318);
+    border-color: var(--hv-danger);
   }
 
   .ci-check {
@@ -539,7 +539,7 @@
   }
 
   .ci-warn {
-    color: var(--hv-danger, #b42318);
+    color: var(--hv-danger);
     overflow-wrap: anywhere;
   }
 

@@ -572,7 +572,11 @@ async fn test_mcp_rpc_tools_with_grants() {
     .await;
     assert!(body.get("error").is_some());
 
-    // knowledge.search without Ollama surfaces a tool error, never a panic.
+    // knowledge.search must never panic: on a box with Ollama (and the
+    // nomic-embed-text model pulled) it returns a JSON array of passages; on
+    // one without, it surfaces a tool error. Both are correct, so the test
+    // asserts the envelope rather than assuming Ollama is absent — that
+    // assumption held on CI but broke on any developer machine running it.
     let (_, body) = rpc(
         &mut r,
         Some(&token),
@@ -580,7 +584,21 @@ async fn test_mcp_rpc_tools_with_grants() {
         json!({"name": "knowledge.search", "arguments": {"query": "backup"}}),
     )
     .await;
-    assert!(body.get("error").is_some(), "no Ollama here: {body}");
+    assert_eq!(body["jsonrpc"], json!("2.0"), "valid envelope: {body}");
+    let has_error = body.get("error").is_some();
+    let has_result = body.pointer("/result/content/0/text").is_some();
+    assert!(
+        has_error || has_result,
+        "knowledge.search returned neither a tool error nor a result: {body}"
+    );
+    if let Some(text) = body
+        .pointer("/result/content/0/text")
+        .and_then(|t| t.as_str())
+    {
+        let passages: Value =
+            serde_json::from_str(text).expect("a successful call returns a JSON array");
+        assert!(passages.is_array(), "passages must be an array: {text}");
+    }
 }
 
 // ── Catalog phase B ───────────────────────────────────────────────────────

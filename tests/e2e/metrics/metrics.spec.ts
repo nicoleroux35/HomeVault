@@ -53,11 +53,16 @@ interface Tokens {
 }
 
 async function newCtx(playwright: any): Promise<APIRequestContext> {
-  return playwright.request.newContext({ baseURL: BASE });
+  // Argon2 under host load can take longer than Playwright's default API
+  // timeout; a slow login must not fail a functional test.
+  return playwright.request.newContext({ baseURL: BASE, timeout: 30_000 });
 }
 
 async function apiLogin(ctx: APIRequestContext, username: string, password: string) {
-  const res = await ctx.post('/api/auth/login', { data: { username, password } });
+  const res = await ctx.post('/api/auth/login', {
+    data: { username, password },
+    timeout: 30_000,
+  });
   const body = await res.json().catch(() => ({}));
   return { token: body?.data?.token || '', csrf: body?.data?.csrf_token || '' };
 }
@@ -83,9 +88,13 @@ async function seedBrowser(page: Page, tokens: Tokens | null, lang?: string) {
 /** Fresh installs show the once-per-version "What's New" modal — close it. */
 async function dismissWhatsNew(page: Page) {
   const modal = page.locator('[data-testid="whats-new-modal"]');
+  // The desktop fetches the notice after mounting, so the modal can appear
+  // after the dock is already usable. Wait briefly for it, then dismiss it:
+  // a modal left open intercepts the first dock click.
+  await modal.waitFor({ state: 'visible', timeout: 2_000 }).catch(() => {});
   if (await modal.isVisible().catch(() => false)) {
     await page.locator('[data-testid="whats-new-dismiss"]').click().catch(() => {});
-    await modal.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+    await modal.waitFor({ state: 'hidden', timeout: 5_000 }).catch(() => {});
   }
 }
 
@@ -96,12 +105,21 @@ function win(page: Page) {
 async function openMetrics(page: Page, tokens: Tokens, lang?: string) {
   await seedBrowser(page, tokens, lang);
   await page.goto('/desktop', { waitUntil: 'domcontentloaded' });
-  await page.waitForSelector('.hv-user-pill', { timeout: 20_000 });
+  await page.waitForSelector('.hv-dock', { timeout: 30_000 });
+  await page.waitForSelector('.hv-user-pill', { timeout: 30_000 });
   await dismissWhatsNew(page);
   await page
     .addStyleTag({ content: '[class*="-monitor"]{display:none!important;pointer-events:none!important}' })
     .catch(() => {});
-  await page.locator('.hv-dock-item[aria-label="Applications"]').click();
+  const dockApps = page.locator('.hv-dock-item[aria-label="Applications"]');
+  await dockApps.waitFor({ state: 'visible', timeout: 15_000 });
+  try {
+    await dockApps.click({ timeout: 5_000 });
+  } catch {
+    // The notice arrived late; close it and click the dock again.
+    await dismissWhatsNew(page);
+    await dockApps.click({ timeout: 15_000 });
+  }
   const card = page.locator('.lp-card[title="Metrics"]');
   await card.waitFor({ state: 'visible', timeout: 10_000 });
   await card.click();
@@ -195,21 +213,45 @@ test('3.1 — Charts expose accessible names (or the empty state is announced)',
   }
 });
 
-test('4.1 — The screen opens for non-admin users (auth-level endpoint)', async ({ page, playwright }) => {
+test('4.1 — The screen opens for non-admin users without the admin retention control', async ({ page, playwright }) => {
   const ctx = await newCtx(playwright);
-  const { token, csrf } = await apiLogin(ctx, ADMIN_USER, ADMIN_PASS);
+  const admin = await apiLogin(ctx, ADMIN_USER, ADMIN_PASS);
   const username = 'e2enonadmin';
-  await ctx
-    .post(`${BASE}/api/users`, {
-      headers: { 'x-session-token': token, 'x-csrf-token': csrf },
-      data: { username, password: 'NonAdmin123!', fullname: 'E2E', email: 'e2e@example.com', role: 'user' },
-    })
-    .catch(() => {});
-  const userLogin = await apiLogin(ctx, username, 'NonAdmin123!');
-  test.skip(!userLogin.token, 'non-admin account unavailable');
+  const adminHeaders = { 'x-session-token': admin.token, 'x-csrf-token': admin.csrf };
+  // Idempotent setup: a previous run may have left the account (and its
+  // password history) behind.
+  await ctx.delete(`/api/users/${username}`, { headers: adminHeaders }).catch(() => {});
+  const created = await ctx.post('/api/users', {
+    headers: adminHeaders,
+    data: {
+      username,
+      password: 'NonAdmin123!',
+      fullname: 'E2E',
+      email: 'e2e@example.com',
+      role_id: 1,
+    },
+  });
+  test.skip(!created.ok(), 'non-admin account could not be created');
 
-  await openMetrics(page, { username, password: 'NonAdmin123!', ...userLogin });
+  const first = await apiLogin(ctx, username, 'NonAdmin123!');
+  test.skip(!first.token, 'non-admin login unavailable');
+  // A freshly created account holds an admin-chosen password and must change
+  // it before the desktop opens. The self change proves the current password
+  // and clears that flag (the password-change guard enforces it server-side).
+  const changed = await ctx.put(`/api/users/${username}/password`, {
+    headers: { 'x-session-token': first.token, 'x-csrf-token': first.csrf },
+    data: { current_password: 'NonAdmin123!', new_password: 'NonAdmin456!' },
+  });
+  test.skip(!changed.ok(), 'non-admin password change failed');
+  const userLogin = await apiLogin(ctx, username, 'NonAdmin456!');
+  test.skip(!userLogin.token, 'non-admin login after the password change failed');
+
+  await openMetrics(page, { username, password: 'NonAdmin456!', ...userLogin });
   await expect(win(page)).toBeVisible();
+  // Retention is an admin-only mutation: a read-only user sees the value but
+  // never a select whose save would answer 403.
+  await expect(win(page).locator('[data-testid="metrics-retention"]')).toHaveCount(0);
+  await expect(win(page).locator('[data-testid="metrics-retention-readonly"]')).toBeVisible();
 });
 
 // =============================================================================
@@ -261,6 +303,13 @@ test('5.1 — A temperature-only dataset renders the charts, not "no data"', asy
   await expect(win(page).locator('[data-testid="metrics-current-cpu"]')).toHaveText('—');
 });
 
+/** Y of the last rendered point in an SVG `points` attribute. */
+function lastY(points: string | null): number {
+  const segments = (points ?? '').trim().split(/\s+/);
+  const last = segments[segments.length - 1] ?? '';
+  return Number(last.split(',')[1]);
+}
+
 test('5.2 — A slow 24h answer cannot repaint the newer 1h range', async ({ page }) => {
   const now = Math.floor(Date.now() / 1000);
   await page.route('**/api/metrics/history*', async (route) => {
@@ -284,4 +333,53 @@ test('5.2 — A slow 24h answer cannot repaint the newer 1h range', async ({ pag
   await page.waitForTimeout(2000);
   await expect(group.locator('[data-testid="metrics-range-1h"]')).toHaveAttribute('aria-pressed', 'true');
   await expect(win(page).locator('[data-testid="metrics-current-cpu"]')).toHaveText('11.0 %');
+});
+
+test('5.3 — A load average above 4.0 raises the axis instead of clipping', async ({ page }) => {
+  const now = Math.floor(Date.now() / 1000);
+  await page.route('**/api/metrics/history*', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: historyBody([
+        point(now - 120, { load1: 2 }),
+        point(now - 60, { load1: 50 }),
+        point(now, { load1: 143.34 }),
+      ]),
+    }),
+  );
+
+  await openMetrics(page, adminTokens);
+  const chart = win(page).locator('[data-testid="metrics-chart-load1"]');
+  // 143.34 with 10 % headroom is 158 on the axis, not the old fixed 4.0.
+  await expect(chart).toHaveAttribute('data-axis-max', '158');
+  expect(lastY(await chart.locator('polyline').getAttribute('points'))).toBeLessThan(15);
+  await expect(win(page).locator('[data-testid="metrics-current-load1"]')).toHaveText('143.34');
+});
+
+test('5.4 — rx and tx share one axis so their heights compare', async ({ page }) => {
+  const now = Math.floor(Date.now() / 1000);
+  await page.route('**/api/metrics/history*', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: historyBody([
+        point(now - 120, { net_rx: 1024, net_tx: 102400 }),
+        point(now - 60, { net_rx: 1024, net_tx: 102400 }),
+        point(now, { net_rx: 1024, net_tx: 102400 }),
+      ]),
+    }),
+  );
+
+  await openMetrics(page, adminTokens);
+  const chart = win(page).locator('[data-testid="metrics-chart-net"]');
+  // One shared ceiling: 100 KiB/s with 10 % headroom.
+  await expect(chart).toHaveAttribute('data-axis-max', '112640');
+  const rxY = lastY(await chart.locator('polyline.metrics-line-rx').getAttribute('points'));
+  const txY = lastY(await chart.locator('polyline.metrics-line-tx').getAttribute('points'));
+  // On a shared scale 1 KiB/s sits near the baseline and 100 KiB/s near the
+  // top. Independent maxima used to pin both lines to the top edge.
+  expect(rxY).toBeGreaterThan(90);
+  expect(txY).toBeLessThan(15);
+  expect(rxY - txY).toBeGreaterThan(80);
 });

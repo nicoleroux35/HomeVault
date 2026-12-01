@@ -1286,6 +1286,29 @@ pub async fn handle_vm_config(
         return ResponseHelper::json_error("Nothing to change.".to_string());
     }
 
+    // Incus can only *grow* a VM's RAM while it is stopped, and its refusal
+    // ("Cannot increase memory size beyond boot time size when VM is
+    // running", prefixed with "Incus returned HTTP 500:") reached the French
+    // detail drawer verbatim (2026-11-21). Refuse it here with our own
+    // sentence, which the client localises. Shrinking stays allowed.
+    if let Some(mem) = req.memory_mb {
+        match IncusService::get_instance(&name).await {
+            Ok(inst) => {
+                let current_mb = inst
+                    .config
+                    .get("limits.memory")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_size_to_mib);
+                if memory_growth_needs_stop(inst.status_code == STATUS_RUNNING, current_mb, mem) {
+                    return ResponseHelper::json_error(
+                        "Stop the machine before increasing its memory.".to_string(),
+                    );
+                }
+            }
+            Err(e) => return incus_err(e),
+        }
+    }
+
     match IncusService::update_config(&name, config).await {
         Ok(()) => {
             crate::events::log_event(format!("VM '{}' resized by {}", name, admin));
@@ -2609,6 +2632,13 @@ fn apply_audio_device(devices: &mut HashMap<String, serde_json::Value>, audio: b
     }
 }
 
+/// Whether a memory change must be refused because the machine is running:
+/// Incus only grows a VM's RAM while it is stopped. Pure, so the decision is
+/// unit-tested without an Incus daemon.
+fn memory_growth_needs_stop(running: bool, current_mb: Option<u64>, requested_mb: u64) -> bool {
+    running && current_mb.is_some_and(|current| requested_mb > current)
+}
+
 fn incus_err(e: IncusError) -> Response {
     match e {
         IncusError::NotAvailable => ResponseHelper::json_unavailable(
@@ -2758,6 +2788,29 @@ mod tests {
         assert_eq!(parse_size_to_mib("50%"), None);
         assert_eq!(parse_size_to_mib(""), None);
         assert_eq!(parse_size_to_mib("1,5GiB"), Some(1536)); // locale comma
+    }
+
+    #[test]
+    fn test_memory_growth_needs_stop_only_for_a_running_vm_that_grows() {
+        // Growing a running VM is the case Incus refuses with its raw HTTP
+        // sentence; everything else must go through.
+        assert!(memory_growth_needs_stop(true, Some(1024), 2048));
+        assert!(
+            !memory_growth_needs_stop(false, Some(1024), 2048),
+            "a stopped VM accepts any size"
+        );
+        assert!(
+            !memory_growth_needs_stop(true, Some(2048), 2048),
+            "the same size is a no-op"
+        );
+        assert!(
+            !memory_growth_needs_stop(true, Some(2048), 1024),
+            "shrinking is allowed while running"
+        );
+        assert!(
+            !memory_growth_needs_stop(true, None, 4096),
+            "an unknown current size is not guessed"
+        );
     }
 
     #[test]

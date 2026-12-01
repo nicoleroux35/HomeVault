@@ -33,7 +33,11 @@ one-line description. All docs are in English (the product UI defaults to French
 - [Frontend Structure](./FRONTEND.md) — gate routes and the desktop window
   registry, API client, stores, shared components, windowing.
 - [Internationalization (i18n)](./I18N.md) — locales, translation keys, the
-  `api.getTranslations` endpoint, how to add a string.
+  `api.getTranslations` endpoint, how to add a string, and how the `lint:i18n`
+  ratchet decides what counts as a hard-coded string.
+- [Errors](./guides/errors.md) — the error model end to end: envelope,
+  statuses, message localisation, what each screen shows, retry/backoff and
+  background failures.
 - [Testing strategy](./TESTING_STRATEGY.md) — test pyramid, coverage gates, the
   CI pipeline, and when to run each suite.
 - [Advanced testing](./TESTING_ADVANCED.md) — mutation, contract, property,

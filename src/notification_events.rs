@@ -46,6 +46,56 @@ pub const EVENT_CATALOG: &[NotificationEvent] = &[
         label_key: "notifications.events.backup_jobs",
     },
     NotificationEvent {
+        id: "backup.replication",
+        group: "backup",
+        label_key: "notifications.events.backup_replication",
+    },
+    NotificationEvent {
+        id: "backup.destinations",
+        group: "backup",
+        label_key: "notifications.events.backup_destinations",
+    },
+    NotificationEvent {
+        id: "tasks.failures",
+        group: "system",
+        label_key: "notifications.events.tasks_failures",
+    },
+    NotificationEvent {
+        id: "backup.database",
+        group: "backup",
+        label_key: "notifications.events.backup_database",
+    },
+    NotificationEvent {
+        id: "health.ransomware",
+        group: "health",
+        label_key: "notifications.events.health_ransomware",
+    },
+    NotificationEvent {
+        id: "antivirus.scans",
+        group: "health",
+        label_key: "notifications.events.antivirus_scans",
+    },
+    NotificationEvent {
+        id: "cache.jobs",
+        group: "storage",
+        label_key: "notifications.events.cache_jobs",
+    },
+    NotificationEvent {
+        id: "ups.alerts",
+        group: "health",
+        label_key: "notifications.events.ups_alerts",
+    },
+    NotificationEvent {
+        id: "tasks.notifications",
+        group: "system",
+        label_key: "notifications.events.tasks_notifications",
+    },
+    NotificationEvent {
+        id: "users.quotas",
+        group: "system",
+        label_key: "notifications.events.users_quotas",
+    },
+    NotificationEvent {
         id: "snapshot.schedules",
         group: "backup",
         label_key: "notifications.events.snapshot_schedules",
@@ -185,7 +235,16 @@ pub fn is_event_enabled(event_id: &str, toggles: Option<&HashMap<String, bool>>)
 /// Builds the event id for a health-check notification from the check's
 /// name (the engine raises one event per check).
 pub fn health_event_id(check_name: &str) -> String {
-    format!("health.{}", check_name)
+    // `HealthService` names two checks `network` and `services` while the
+    // catalog (and the Settings toggles) spell them out. Without this mapping
+    // the emitted id (`health.network`) never matched a toggle, so switching
+    // "Health — network" or "Health — services" off did nothing.
+    let id = match check_name {
+        "network" => "network_interfaces",
+        "services" => "systemd_services",
+        other => other,
+    };
+    format!("health.{}", id)
 }
 
 #[cfg(test)]

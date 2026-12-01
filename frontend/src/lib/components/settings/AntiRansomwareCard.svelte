@@ -41,6 +41,8 @@
   let loading = $state(true);
   let addingPath = $state(false);
   let newPath = $state('');
+  /** Why adding/removing a protected path was refused. */
+  let actionError = $state('');
 
   let protectedPaths: ProtectedPath[] = $state([]);
   let events: RansomwareEvent[] = $state([]);
@@ -72,15 +74,21 @@
     const res = await api.addProtectedPath({ path: newPath.trim(), place_honeypot: draft.ransomware.honeypots_enabled });
     addingPath = false;
     if (res.success && res.data) {
+      actionError = '';
       protectedPaths = [...protectedPaths, res.data as ProtectedPath];
       newPath = '';
+    } else {
+      actionError = res.message || res.error || $t('ransomware.path_add_failed');
     }
   }
 
   async function handleRemovePath(id: string) {
     const res = await api.deleteProtectedPath(id);
     if (res.success) {
+      actionError = '';
       protectedPaths = protectedPaths.filter((p) => p.id !== id);
+    } else {
+      actionError = res.message || res.error || $t('ransomware.path_remove_failed');
     }
   }
 
@@ -109,6 +117,9 @@
   lives server-side (`honeypot_debounce`, 10 s per path) — untouched.
 -->
 <SettingsCard title={$t('ransomware.title')} subtitle={$t('ransomware.subtitle')} class={klass}>
+  {#if actionError}
+    <div class="rw-warning" role="alert" data-testid="ransomware-action-error">{actionError}</div>
+  {/if}
   {#if loading}
     <p class={settingsHint}>{$t('ransomware.loading')}</p>
   {:else}

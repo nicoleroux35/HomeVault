@@ -458,6 +458,93 @@ controls, a status pill (live / connecting / ended / disconnected), download
 and restart-stream. Everything still renders on `theme/Modal` (bits-ui
 Dialog: focus trap, Escape, focus restore).
 
+**Compose actions mean what their labels say (2026-11-20).** `stop_project`
+used to run `docker compose down`, so the "Arrêter" button **removed** the
+containers, their anonymous volumes and the project network, and "Redémarrer"
+recreated the whole stack every time. Now:
+
+| Action | Command | Effect |
+|--------|---------|--------|
+| Deploy (`POST /compose/projects` + `/start`) | `compose up -d` | the stack is created **and started** (the form only wrote the files before, then reported success over an empty project) |
+| Stop | `compose stop` | services stop, containers stay (`Exited`), a start is instant |
+| Start | `compose up -d` | starts (or creates) the services |
+| Restart | `compose restart` | restarts in place; a config change is "Update to newest images" (`pull` + `up -d`) |
+| Delete | `down` then `remove_dir_all` | containers removed **and** files dropped (deleting only the directory left the containers running with nothing to manage them) |
+| Update / uninstall (catalog) | `down` | the catalog's teardown, unchanged in effect |
+
+A compose stop legitimately takes up to 10 s (Docker's SIGTERM grace period), so
+the row shows a `data-testid="docker-stack-busy"` spinner while an action runs.
+
+**Container limits, and the swap that goes with them (2026-11-20).** `docker
+update --memory 128m` alone is refused by the daemon ("Memory limit should be
+smaller than already set memoryswap limit") on any container whose swap limit is
+already finite — the Limits dialog therefore failed on every container created
+without limits. `update_container` now sends `--memory-swap` with the same value
+(the user's figure is the container's total, no swap on top), and
+`run_args_from_inspect` replays the inspected `MemorySwap` too: `-m` alone made
+Docker derive 2 × memory, so "update to newest image" silently doubled a 128 MiB
+cap. Unit-pinned by `update_container_args_*` and the `INSPECT_FIXTURE`
+assertions.
+
+**The catalog description follows the interface language (2026-11-20).**
+`GET /api/docker/catalog?lang=fr` — the server has no request-scoped locale
+(`I18n::get_locale()` is the process default), so every card printed the
+manifest's English `description` even though the packages ship
+`description_fr/_de/_es`. The screen sends its language; an unknown code falls
+back to English. Guard: `app_catalog_integration.rs` →
+`test_catalog_list_localizes_the_description_from_the_request` + E2E 15.7.
+
+**An install shows that it is working (2026-11-20).** `POST /docker/catalog/{id}/install`
+pulls the image and starts the stack, which takes tens of seconds on a cold
+host; the dialog only greyed its Install button out, so it read as frozen. It
+now swaps the footer for a `data-testid="catalog-installing"` spinner and
+"Installation de %name% — récupération de l'image et démarrage…", then closes
+on success. Verified live end to end: install → `uptime-kuma:Running`, marker
+written, proxy on 47000 (`/` → 302 `/app-auth` → the app), `GET /catalog`
+reporting `installed/running/proxy_port`, then uninstall → container and
+compose project gone, ports closed, `apps/<id>/data` kept.
+
+**Copy that names what happens (2026-11-20).** The prune confirmations read
+"Nettoyer Nettoyer les images…" (the message repeated the button's verb); the
+image deletion asked about `« 16cdb484b020 »` (the sha256 prefix) instead of the
+tag; the registry login printed the daemon's English (`… no such host … exit
+status 1`); the details dialog printed `running` / `unless-stopped` / `healthy`
+verbatim and `bridge· 172.17.0.3`; the compose list printed `running` /
+`stopped` as the pill; the byte chips printed English units in every language;
+the network dialog labelled its name field "Nom du conteneur" and the read-only
+switch rendered the raw key `ro`. All fixed; `serverMessages.ts` carries the
+Docker refusal rules and `serverMessages.test.ts` pins them.
+
+**Container card actions wrap (2026-11-20).** `[data-testid="docker-ctr-actions"]`
+is `flex flex-wrap`: the row carries up to six controls (stop/start, restart,
+logs, Edit for a compose-managed container, the "more actions" menu, delete) and
+the card is `overflow-hidden`, so without wrapping the last two were clipped out
+of the card at the two-column width and could not be seen or clicked. The card
+also exposes the daemon's own state as `data-ctr-state` (`Running`, `Exited`, …)
+— the E2E uses it to pick a running container instead of guessing from order.
+
+**First-fetch states (2026-11-20).** The Containers, Images, Networks and
+Compose tabs show a `data-testid="docker-loading"` skeleton until the daemon
+answers (`containersLoading` / `imagesLoading` / `networksLoading` /
+`projectsLoading`). Before, the empty list state was rendered as if it were the
+truth: an appliance running a dozen containers briefly displayed "Aucun
+conteneur — créez-en un" over them, and the Compose tab showed the deploy form
+with a blank area where the stack list belongs. The Compose tab now also has an
+explicit empty state ("Aucune pile Compose pour l'instant") instead of nothing.
+
+**The pull dialog has its own guard (2026-11-20).** `<Modal open={pullModalOpen}>`
+sat *inside* `{#if netModalOpen}`, so the Images tab's primary action set its
+flag and rendered nothing — pulling an image was dead on every host, while the
+create-network modal accidentally shipped the same markup. It is now its own
+`{#if pullModalOpen}` block, pinned by E2E 11b.1.
+
+**Predefined networks cannot be deleted.** Docker always refuses to remove
+`bridge`/`host`/`none`; the screen therefore hides the Delete control on those
+three cards and prints "Fourni par Docker" instead (the old button only ever
+produced `Error response from daemon: … pre-defined network … exit status 1`).
+The `none` network's driver, which the daemon reports as the literal `null`, is
+rendered `—`.
+
 Two popover menus live in the container card ("Open app" and "More
 actions"). They are `position: fixed` with a viewport-anchored `top`/`left`
 computed from the trigger's `getBoundingClientRect()` — **not** `absolute`.
@@ -569,7 +656,24 @@ query value, so a call site reads like the URL it builds.
 - Docker GET wrappers are uncached unless the desktop monitor is the caller
   (see the caching contract above); a Docker mutation evicts the whole
   `/docker` cache family.
-- Live logs go through the ticket, never a session token in a URL.
+- Live logs go through the ticket, never a session token in a URL. Because
+  `EventSource` cannot send a header, `/docker/containers/{name}/logs/stream`
+  must stay in `middleware::api_auth::is_sessionless` (path-shape rule) — the
+  handler redeems the single-use ticket. Dropping the exemption answers `401`
+  before the handler runs and every live log silently shows "Disconnected"
+  (fixed 2026-11-20; `capability_transports_are_sessionless` + E2E 16.7 pin it).
+- A Compose action never destroys more than its label promises: only
+  `down_project` (catalog teardown, stack deletion) removes containers; `stop`
+  keeps them.
+- Docker refusals are translated at the client boundary
+  (`frontend/src/lib/utils/serverMessages.ts`): the daemon's own English
+  sentences (`is a pre-defined network and cannot be removed`, `the image
+  reference must not contain spaces`, …) are mapped to `server.*` keys, so a
+  French interface never prints `Error response from daemon: … exit status 1`.
+- The repeated rows of the create-container form (ports, volumes, environment)
+  carry an `aria-label` per field (`docker.a11y_*`); a placeholder is not an
+  accessible name. `PathField` takes an optional `ariaLabel` for the same
+  reason.
 - **A container never mounts a path the request names.** A media app's library
   is resolved from the *configured* shares (`SharesService::get_share`) and
   mounted read-only; the container path comes from the package manifest. See

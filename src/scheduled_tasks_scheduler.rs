@@ -36,7 +36,7 @@
 
 use crate::handlers::AppState;
 use crate::power::{host_power_action, PowerAction};
-use crate::restic::ResticService;
+use crate::restic::{ResticService, RESTIC_CHECK_BUSY};
 use crate::snapshots::SnapshotService;
 use crate::storage::restic_repo::ResticRepository;
 use crate::storage::scheduled_task_repo::{ScheduledTask, ScheduledTaskRepository};
@@ -706,6 +706,19 @@ async fn finish_run(state: &Arc<AppState>, task: &ScheduledTask, run_id: &str) {
                     "scheduled_restic_check",
                 )
                 .await;
+            } else {
+                // Every other task type used to fail silently outside its own
+                // history row (db backup, trash purge, command, snapshot…).
+                crate::notification_engine::notify(
+                    state,
+                    "tasks.failures",
+                    &format!("Task: {}", task.name),
+                    &format!("Scheduled task '{}' failed: {e}", task.name),
+                    "error",
+                    "system",
+                    "scheduled_task",
+                )
+                .await;
             }
             let _ = repo
                 .mark_finished(&task.id, run_id, false, Some(&e), None)
@@ -856,19 +869,29 @@ async fn perform(state: &Arc<AppState>, action: &TaskAction) -> Result<String, S
                 // errors. Health-report bits (4 = SMART failing, 8 = self-test
                 // logged failures) are about the *disk*, not about whether the
                 // test was started — starting a test on a failing disk is a
-                // legitimate outcome, so only bits 0-2 count as failure here.
+                // legitimate outcome. Only a zero low-three-bits mask counts as
+                // success: the old `(0..4)` range accepted 1, 2 and 3, i.e. a
+                // missing `smartctl` or an unopenable device, and reported
+                // "test started".
                 let started_ok = output
                     .status
                     .code()
-                    .map(|c| (0..4).contains(&c))
+                    .map(|c| c & 0b111 == 0)
                     .unwrap_or(false);
                 if started_ok {
                     Ok(format!("SMART {test_type} test started on /dev/{device}"))
                 } else {
-                    Err(format!(
-                        "smartctl -t {test_type} failed on /dev/{device}: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    ))
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    if stderr.contains("command not found")
+                        || stderr.contains("not found")
+                        || stderr.contains("No such file")
+                    {
+                        Err("smartctl is not installed on this server".to_string())
+                    } else {
+                        Err(format!(
+                            "smartctl -t {test_type} failed on /dev/{device}: {stderr}"
+                        ))
+                    }
                 }
             })
             .await
@@ -889,6 +912,9 @@ async fn perform(state: &Arc<AppState>, action: &TaskAction) -> Result<String, S
             let subset = subset.clone();
             let display_subset = subset.clone();
             let mut last_error = None;
+            // Tracks whether every attempt merely found the repository busy.
+            // A check that never ran must not overwrite the last real verdict.
+            let mut only_busy_refusals = true;
             for attempt in 0..3u32 {
                 if attempt > 0 {
                     tokio::time::sleep(restic_retry_delay(attempt - 1)).await;
@@ -920,8 +946,16 @@ async fn perform(state: &Arc<AppState>, action: &TaskAction) -> Result<String, S
                             "Restic check passed ({display_subset} of packs read){suffix}"
                         ));
                     }
+                    // A lock held past the wait is transient: the scheduled
+                    // path already retries with backoff, and a check that
+                    // never ran must not be persisted as "the repository is
+                    // broken" — only a real verdict moves the columns.
+                    Ok(check) if check.hit_lock_contention() => {
+                        last_error = Some(RESTIC_CHECK_BUSY.to_string());
+                    }
                     // Repository issues are not transient: retrying would
-                    // read the same broken packs again.
+                    // read the same broken packs again, and they are a real
+                    // verdict (recorded, then the task fails).
                     Ok(check) => {
                         let message =
                             format!("Restic check found issues: {}", check.errors.join("; "));
@@ -933,20 +967,23 @@ async fn perform(state: &Arc<AppState>, action: &TaskAction) -> Result<String, S
                         }
                         return Err(message);
                     }
-                    Err(e) => last_error = Some(e),
+                    Err(e) => {
+                        only_busy_refusals = false;
+                        last_error = Some(e.to_string());
+                    }
                 }
             }
             let message = format!(
                 "Restic check failed after 3 attempts: {}",
-                last_error
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "unknown error".to_string())
+                last_error.unwrap_or_else(|| "unknown error".to_string())
             );
-            if let Err(e) = ResticRepository::new(state.db.pool())
-                .record_check(repo_id, false, Some(&message))
-                .await
-            {
-                tracing::warn!("Could not record the restic check result: {e}");
+            if !only_busy_refusals {
+                if let Err(e) = ResticRepository::new(state.db.pool())
+                    .record_check(repo_id, false, Some(&message))
+                    .await
+                {
+                    tracing::warn!("Could not record the restic check result: {e}");
+                }
             }
             Err(message)
         }
@@ -992,16 +1029,16 @@ async fn perform(state: &Arc<AppState>, action: &TaskAction) -> Result<String, S
             }
             ServiceKind::Notification => {
                 let message = message.as_deref().unwrap_or("Scheduled task ran");
-                let repo = crate::storage::NotificationRepository::new(state.db.pool());
-                repo.create(
+                crate::notification_engine::notify(
+                    state,
+                    "tasks.notifications",
                     "HomeVault scheduled task",
                     message,
                     "info",
                     "system",
                     "scheduled_task",
                 )
-                .await
-                .map_err(|e| format!("Could not create the notification: {e}"))?;
+                .await;
                 Ok("Notification created".to_string())
             }
             ServiceKind::DownloaderRss => {

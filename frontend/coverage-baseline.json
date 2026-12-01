@@ -1,0 +1,7 @@
+{
+  "_comment": "App-wide Vitest coverage floors, in percent. Measured with `npm run test:coverage:app`. These may only rise; never lower one to make a red build green.",
+  "statements": 2.82,
+  "branches": 3.61,
+  "functions": 3.72,
+  "lines": 4.73
+}

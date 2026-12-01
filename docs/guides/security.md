@@ -219,6 +219,14 @@ expires / fresh password not flagged).
 
 ## Process isolation (P2-7, 2026-11-08)
 
+### Isolation status (2026-11-19)
+
+The Security Advisor adds a `process-isolation` finding from
+`src/isolation.rs`: effective UID, AppArmor mode (`enforce`/`complain`/absent),
+`NoNewPrivileges` and `ProtectSystem`. Running as root is a warning even when
+AppArmor enforces; an unprivileged process without an enforcing profile is a
+warning; both together are a pass. The same block is in the diagnostic bundle.
+
 HomeVault is a privileged appliance: it shells out to `sudo` for Samba,
 nftables/ufw, RAID/ZFS/Btrfs, mounts, `modprobe`, `hostnamectl` and
 `timedatectl`. Hardening therefore has to be **measured**, not assumed — every
@@ -351,6 +359,22 @@ The installer copies either key to its default path when it is given as a local
 file, so later verification does not depend on the environment carrying it
 (`install_trust_anchor`).
 
+**Generating a pair.** `scripts/generate-signing-keys.sh` writes the private
+key with mode `0600`, extracts the public key and prints its SHA-256
+fingerprint, for the release and catalogue chains in one run. It refuses any
+output directory inside the repository and any existing private key, so a
+regeneration can never overwrite the key that signed the last release:
+
+```bash
+scripts/generate-signing-keys.sh --out /secure/homevault-keys            # Ed25519
+scripts/generate-signing-keys.sh --out /secure/homevault-keys --rsa      # RSA-4096
+scripts/generate-signing-keys.sh --out /tmp/keys --dry-run               # print only
+# then: HV_RELEASE_PUBKEY=… HV_CATALOG_PUBKEY=… sudo -E bash installer/install.sh
+```
+
+Private keys stay offline and are never committed; only the `.pub.pem` files
+and `catalog-key.ed25519` are published.
+
 **Rotation.** A key change is a *publish-then-replace* operation:
 
 1. Generate the new key pair on the offline machine; never commit the private
@@ -457,6 +481,22 @@ problems on two screens. Both are fixed at the root:
   starts parsing the header itself. Behaviour guard:
   `auth_guard_integration.rs` (missing → `401`, non-admin → `403`, malformed →
   `400`, on the same routes).
+
+**2026-11-19 — the ordering half.** Handler guards run after the request
+extractors, so a malformed query or body could answer `400` before an anonymous
+caller was told `401`; 282 documented routes did exactly that. `middleware::api_auth`
+now runs in front of every JSON API route and answers `401` first. Public flows
+come from `openapi::PUBLIC_ROUTES`, and capability transports (ticket
+download/upload, SSE with a query token, terminal/VM WebSockets, binary
+previews, avatar SVGs) are exempt and validate their own credential;
+`GET /api/health` keeps its documented `200 {success:false}` refusal.
+`tests/api_surface_integration.rs` exercises all **777** documented routes
+anonymously — reads and writes — and fails on any anonymous success, any
+`404`/`405`, or any extractor-first refusal. `docs/TESTING_STRATEGY.md` tracks
+the gate with the rest of the pyramid. The shared refusal body carries **both**
+`error` and `message` (same sentence): the newer envelope reads `message`, while
+the legacy auth clients and the E2E security probes read `error`, and omitting
+one made the same `401` look empty to half of them.
 
 ## Frontend (auto-block card)
 

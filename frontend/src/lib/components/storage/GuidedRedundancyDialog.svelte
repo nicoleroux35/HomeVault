@@ -16,9 +16,10 @@
        answer, CSS variables that do not exist in the token set, and a
        click-only card selection (no keyboard path).
 
-       The Apply button is honest: creating the array from a recommendation is
-       not implemented, and `POST …/apply/{id}` answers `501`. The dialog says
-       so up front instead of letting the click fail.
+       The Apply button is real since 2026-11-29: `POST …/apply/{id}` creates
+       the array through the same `handle_raid_create` path Storage uses. The
+       dialog asks for a second click that names the erase before it sends
+       anything, so a destructive step never happens on one click.
 
      Dependencies:
        - svelte (>= 5), $lib/services/api-phase4, $lib/stores/i18n,
@@ -29,7 +30,7 @@
      ======================================================================== -->
 <script lang="ts">
   import { t } from '$lib/stores/i18n';
-  import { getRedundancyRecommendations } from '$lib/services/api-phase4';
+  import { applyRedundancyLayout, getRedundancyRecommendations } from '$lib/services/api-phase4';
   import type { LayoutRecommendation, RedundancyLevel } from '$lib/types/phase4';
   import Modal from '$lib/components/theme/Modal.svelte';
   import { Button } from '$lib/components/theme';
@@ -37,11 +38,13 @@
   let {
     open = false,
     minRedundancy = 'single' as RedundancyLevel,
-    onclose
+    onclose,
+    onApplied
   }: {
     open?: boolean;
     minRedundancy?: RedundancyLevel;
     onclose?: () => void;
+    onApplied?: () => void;
   } = $props();
 
   let recommendations = $state<LayoutRecommendation[]>([]);
@@ -50,6 +53,9 @@
   let selectedId = $state<string | null>(null);
   let totalDisks = $state(0);
   let availableDisks = $state(0);
+  let confirming = $state(false);
+  let applying = $state(false);
+  let applyError = $state('');
 
   // Load whenever the dialog is opened, not once at mount: the disk inventory
   // can change between two openings.
@@ -63,6 +69,8 @@
     loading = true;
     error = '';
     selectedId = null;
+    confirming = false;
+    applyError = '';
     try {
       const response = await getRedundancyRecommendations(minRedundancy);
       recommendations = response.recommendations ?? [];
@@ -77,6 +85,28 @@
 
   function close() {
     onclose?.();
+  }
+
+  function requestApply() {
+    if (!selectedId) return;
+    confirming = true;
+    applyError = '';
+  }
+
+  async function apply() {
+    if (!selectedId || applying) return;
+    applying = true;
+    applyError = '';
+    try {
+      await applyRedundancyLayout(selectedId, true);
+      onApplied?.();
+      close();
+    } catch (e) {
+      applyError = e instanceof Error ? e.message : $t('settings.guided_redundancy_apply_failed');
+      confirming = false;
+    } finally {
+      applying = false;
+    }
   }
 
   function formatBytes(bytes: number): string {
@@ -161,6 +191,10 @@
                 name="gr-layout"
                 value={layout.id}
                 bind:group={selectedId}
+                onchange={() => {
+                  confirming = false;
+                  applyError = '';
+                }}
                 data-testid={`gr-select-${layout.id}`}
               />
               <span class="min-w-0">
@@ -232,20 +266,29 @@
         {/each}
       </ul>
 
-      <p class="gr-hint" data-testid="gr-apply-unavailable">
-        {$t('settings.guided_redundancy.apply_unavailable')}
-      </p>
+      {#if confirming}
+        <p class="gr-hint" data-testid="gr-apply-warning">
+          {$t('settings.guided_redundancy_apply_warning')}
+        </p>
+      {/if}
+      {#if applyError}
+        <p class="gr-alert" role="alert" data-testid="gr-apply-error">{applyError}</p>
+      {/if}
     {/if}
 
     <div class="gr-actions">
       <Button variant="ghost" onclick={close}>{$t('common.close')}</Button>
       <Button
         variant="primary"
-        onclick={close}
-        disabled={!selectedId || recommendations.length === 0}
+        onclick={confirming ? apply : requestApply}
+        disabled={!selectedId || recommendations.length === 0 || applying}
         data-testid="gr-apply"
       >
-        {$t('settings.guided_redundancy_apply')}
+        {applying
+          ? $t('settings.guided_redundancy_applying')
+          : confirming
+            ? $t('settings.guided_redundancy_apply_confirm')
+            : $t('settings.guided_redundancy_apply')}
       </Button>
     </div>
   </div>

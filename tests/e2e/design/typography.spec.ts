@@ -187,8 +187,9 @@ test.describe('1 — Login screen', () => {
     // Control text and body prose → body step (13).
     expect(await sizeOf(page, '#username'), 'input text').toBe(13);
     expect(await sizeOf(page, '[data-testid="login-remember"] span'), 'prose').toBe(13);
-    // Product name in the card header → title-3 (15).
-    expect(await sizeOf(page, '[data-testid="login-brand-title"]'), 'brand title').toBe(15);
+    // Brand title in the card header → title-1 (22), subtitle → body (13).
+    expect(await sizeOf(page, '[data-testid="login-brand-title"]'), 'brand title').toBe(22);
+    expect(await sizeOf(page, '[data-testid="login-secure-signin"]'), 'brand subtitle').toBe(13);
     // The clock is a decorative display element, not body text.
     expect(await sizeOf(page, '.text-t-clock'), 'clock').toBe(72);
   });
@@ -366,12 +367,12 @@ test.describe('6 — Text scaling (HIG Layout → Adaptability)', () => {
     // what the guide documents, so scaling costs nothing at 100%.
     expect(design.label, 'label at root 16px').toBe(11);
     expect(design.body, 'body at root 16px').toBe(13);
-    expect(design.title, 'title at root 16px').toBe(15);
+    expect(design.title, 'title at root 16px').toBe(22);
 
     // 20px is the 1.25x ceiling: every step follows the root.
     expect(bigger.label, 'label at root 20px').toBeCloseTo(11 * 1.25, 1);
     expect(bigger.body, 'body at root 20px').toBeCloseTo(13 * 1.25, 1);
-    expect(bigger.title, 'title at root 20px').toBeCloseTo(15 * 1.25, 1);
+    expect(bigger.title, 'title at root 20px').toBeCloseTo(22 * 1.25, 1);
     expect(bigger.body, 'body must be larger than at 100%').toBeGreaterThan(design.body);
   });
 

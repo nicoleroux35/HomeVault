@@ -37,7 +37,7 @@
     description?: string | null;
   }
 
-  type QuotaUnit = 'MB' | 'TB' | 'PB';
+  type QuotaUnit = 'MB' | 'GB' | 'TB' | 'PB';
   type QuotaPeriod = 'lifetime' | 'day' | 'week' | 'month';
 
   // ROADMAP 23.2 — the window the transfer counters are counted in. Same
@@ -51,6 +51,10 @@
 
   const QUOTA_UNIT_BYTES: Record<QuotaUnit, number> = {
     MB: 1024 * 1024,
+    // GB is the unit an admin actually thinks in for a transfer quota ("5 GB a
+    // day"); it was missing from the menu, so every whole gigabyte had to be
+    // entered as a four-digit MB figure.
+    GB: 1024 * 1024 * 1024,
     TB: 1024 * 1024 * 1024 * 1024,
     PB: 1024 * 1024 * 1024 * 1024 * 1024,
   };
@@ -62,6 +66,12 @@
 
   let groups: Group[] = [];
   let loading = true;
+  /**
+   * Why the list could not be read. Without it a refused `/groups` read left
+   * `groups` empty and the rail rendered "Aucun groupe" — a French admin then
+   * believed the host had no groups instead of reading that `getent` failed.
+   */
+  let loadError = '';
 
   let search = '';
 
@@ -83,6 +93,8 @@
   let membersBefore: string[] = [];
   let memberSearch = '';
   let loadingMembers = false;
+  /** A refused member read: the checklist is unknown, so it must not look empty. */
+  let membersError = '';
 
   let allUsernames: string[] | null = null;
   let loadingUsers = false;
@@ -96,6 +108,12 @@
   /** The period and reset instant of the *saved* row — never of the form. */
   let quotaSaved = { period: 'lifetime' as QuotaPeriod, resetsAt: null as string | null };
   let loadingQuota = false;
+  /**
+   * A refused quota read leaves the form at its defaults, and saving it would
+   * then overwrite the group's real limits with "no limit". The Save button is
+   * disabled until the true row has been read.
+   */
+  let quotaError = '';
   const dlg = createConfirmState();
 
   // True below the 860px breakpoint (the old `@media (max-width: 860px)`):
@@ -117,6 +135,7 @@
   function bytesToQuotaValue(bytes: number): { value: number; unit: QuotaUnit } {
     if (bytes > 0 && bytes % QUOTA_UNIT_BYTES.PB === 0) return { value: bytes / QUOTA_UNIT_BYTES.PB, unit: 'PB' };
     if (bytes > 0 && bytes % QUOTA_UNIT_BYTES.TB === 0) return { value: bytes / QUOTA_UNIT_BYTES.TB, unit: 'TB' };
+    if (bytes > 0 && bytes % QUOTA_UNIT_BYTES.GB === 0) return { value: bytes / QUOTA_UNIT_BYTES.GB, unit: 'GB' };
     return { value: Math.round(bytes / QUOTA_UNIT_BYTES.MB), unit: 'MB' };
   }
   // Locale-aware date, used for the "resets on …" line only.
@@ -175,7 +194,14 @@
   async function loadGroups() {
     loading = true;
     const res = await api.getGroups();
-    if (res.success && res.data) groups = res.data as Group[];
+    if (res.success && res.data) {
+      groups = res.data as Group[];
+      loadError = '';
+    } else {
+      // Keep the rows already shown: a failed revalidation must not empty the
+      // rail, and the banner says why the list may be stale.
+      loadError = res.message || res.error || translate('groups.load_failed');
+    }
     loading = false;
   }
 
@@ -239,6 +265,8 @@
     errors = {};
     memberSearch = '';
     metaOk = '';
+    membersError = '';
+    quotaError = '';
     metaForm = { name: g.display_name || g.name, description: g.description ?? '' };
     loadMembers(g);
     loadQuota(g);
@@ -256,14 +284,24 @@
 
   async function loadMembers(g: Group) {
     loadingMembers = true;
+    membersError = '';
     const res = await api.getGroup(g.display_name);
     loadingMembers = false;
-    membersBefore = res.success && res.data ? (res.data as { members: string[] }).members : [];
-    membersSelected = [...membersBefore];
+    if (res.success && res.data) {
+      membersBefore = (res.data as { members: string[] }).members;
+      membersSelected = [...membersBefore];
+    } else {
+      // Never fall back to an empty checklist: it reads as "nobody is in this
+      // group", and a save from that state would look like a removal.
+      membersBefore = [];
+      membersSelected = [];
+      membersError = res.message || res.error || translate('groups.members_load_failed');
+    }
   }
 
   async function loadQuota(g: Group) {
     loadingQuota = true;
+    quotaError = '';
     const res = await api.getTransferQuota('group', g.display_name);
     loadingQuota = false;
     if (res.success && res.data) {
@@ -281,6 +319,7 @@
       quotaForm = { uploadEnabled: false, uploadValue: 0, uploadUnit: 'MB', downloadEnabled: false, downloadValue: 0, downloadUnit: 'MB', period: 'lifetime' };
       quotaUsage = { uploadUsedBytes: 0, downloadUsedBytes: 0 };
       quotaSaved = { period: 'lifetime', resetsAt: null };
+      quotaError = res.message || res.error || translate('groups.quota_load_failed');
     }
   }
 
@@ -394,7 +433,7 @@
   }
 
   async function saveQuota() {
-    if (!selectedGroup) return;
+    if (!selectedGroup || quotaError) return;
     submitting = true;
     const res = await api.setTransferQuota('group', selectedGroup.display_name, {
       upload_enabled: quotaForm.uploadEnabled,
@@ -467,6 +506,9 @@
     </div>
 
     <div class="p-3 flex flex-col gap-2 overflow-y-auto">
+      {#if loadError}
+        <div role="alert" data-testid="groups-load-err" class="px-3 py-2.5 rounded-lg bg-[var(--hv-error-bg)] border border-[var(--hv-error)] text-xs text-[var(--hv-error-text)]">{loadError}</div>
+      {/if}
       {#if loading}
         <div data-testid="groups-empty" class="text-center py-12 text-[var(--hv-shell-text)]">
           <p class="text-c-base">{$t('users.loading')}</p>
@@ -532,7 +574,7 @@
         </div>
 
         {#if errors.action}
-          <div data-testid="groups-err" class="px-3 py-2.5 rounded-lg bg-[var(--hv-error-bg)] border border-[var(--hv-error)] mb-3 text-xs text-[var(--hv-error-text)]">{errors.action}</div>
+          <div role="alert" data-testid="groups-err" class="px-3 py-2.5 rounded-lg bg-[var(--hv-error-bg)] border border-[var(--hv-error)] mb-3 text-xs text-[var(--hv-error-text)]">{errors.action}</div>
         {/if}
 
         <SectionCard data-testid="groups-card" class="mb-4">
@@ -547,7 +589,7 @@
               id="c-name"
               class={cn(inp, 'font-[family-name:var(--hv-font-mono)]', errors.name && 'border-[var(--hv-error)]')}
               bind:value={createForm.name}
-              placeholder="ex. developpeurs"
+              placeholder={$t('groups.example_name')}
               autocomplete="off"
             />
           </FormRow>
@@ -642,7 +684,7 @@
         </div>
 
         {#if errors.action}
-          <div data-testid="groups-err" class="px-3 py-2.5 rounded-lg bg-[var(--hv-error-bg)] border border-[var(--hv-error)] mb-3 text-xs text-[var(--hv-error-text)]">{errors.action}</div>
+          <div role="alert" data-testid="groups-err" class="px-3 py-2.5 rounded-lg bg-[var(--hv-error-bg)] border border-[var(--hv-error)] mb-3 text-xs text-[var(--hv-error-text)]">{errors.action}</div>
         {/if}
 
         <SectionCard data-testid="groups-meta-card" class="mb-4">
@@ -708,6 +750,8 @@
 
           {#if loadingMembers}
             <div data-testid="groups-hint" class="text-c-label text-[var(--hv-shell-text)]">{$t('users.loading')}</div>
+          {:else if membersError}
+            <div role="alert" data-testid="groups-members-err" class="px-3 py-3 rounded-lg bg-[var(--hv-error-bg)] border border-[var(--hv-error)] text-c-label leading-relaxed text-[var(--hv-error-text)]">{membersError}</div>
           {:else}
             <div data-testid="groups-search" class="sub flex items-center gap-2 h-10 px-3 rounded-lg bg-[var(--hv-shell-border-soft)] border border-[var(--hv-shell-border)] text-[var(--hv-shell-text)]">
               <IconSearch size={16} strokeWidth={1.8} />
@@ -740,7 +784,7 @@
                 <div data-testid="groups-hint" class="pad text-c-label text-[var(--hv-shell-text)] py-3">{$t('groups.no_user_match')}</div>
               {/if}
             </div>
-            {#if errors.membersOk}<span data-testid="groups-ok" class="text-xs text-[var(--hv-success)]">{errors.membersOk}</span>{/if}
+            {#if errors.membersOk}<span role="status" data-testid="groups-ok" class="text-xs text-[var(--hv-success)]">{errors.membersOk}</span>{/if}
             {#if !prot}
               <Button variant="primary" size="sm" fullWidth class="mt-3" onclick={saveMembers} disabled={submitting} data-testid="groups-members-save">
                 <IconCheck size={16} strokeWidth={2.2} /> {$t('common.save')}
@@ -754,6 +798,9 @@
           {#if loadingQuota}
             <div data-testid="groups-hint" class="text-c-label text-[var(--hv-shell-text)]">{$t('users.loading')}</div>
           {:else}
+            {#if quotaError}
+              <div role="alert" data-testid="groups-quota-err" class="mb-3 px-3 py-3 rounded-lg bg-[var(--hv-error-bg)] border border-[var(--hv-error)] text-c-label leading-relaxed text-[var(--hv-error-text)]">{quotaError}</div>
+            {/if}
             <div data-testid="groups-quota-block" class="py-3 border-t border-[var(--hv-shell-border-soft)] first:border-t-0 first:pt-1">
               <div class="flex items-center gap-3">
                 <div class="min-w-0 flex-1">
@@ -780,7 +827,7 @@
                 <div class="flex gap-2.5 mt-2.5">
                   <input data-testid="groups-input" class={cn(inp, 'flex-1')} type="number" min="0" step="1" bind:value={quotaForm.uploadValue} aria-label={$t('groups.quota_value_label')} />
                   <select data-testid="groups-input" class={cn(inp, 'flex-[0_0_90px]')} bind:value={quotaForm.uploadUnit} aria-label={$t('groups.quota_unit_label')}>
-                    <option value="MB">MB</option><option value="TB">TB</option><option value="PB">PB</option>
+                    <option value="MB">MB</option><option value="GB">GB</option><option value="TB">TB</option><option value="PB">PB</option>
                   </select>
                 </div>
                 <div class="h-2 mt-2.5 rounded-full bg-[var(--hv-shell-border-soft)] overflow-hidden">
@@ -816,7 +863,7 @@
                 <div class="flex gap-2.5 mt-2.5">
                   <input data-testid="groups-input" class={cn(inp, 'flex-1')} type="number" min="0" step="1" bind:value={quotaForm.downloadValue} aria-label={$t('groups.quota_value_label')} />
                   <select data-testid="groups-input" class={cn(inp, 'flex-[0_0_90px]')} bind:value={quotaForm.downloadUnit} aria-label={$t('groups.quota_unit_label')}>
-                    <option value="MB">MB</option><option value="TB">TB</option><option value="PB">PB</option>
+                    <option value="MB">MB</option><option value="GB">GB</option><option value="TB">TB</option><option value="PB">PB</option>
                   </select>
                 </div>
                 <div class="h-2 mt-2.5 rounded-full bg-[var(--hv-shell-border-soft)] overflow-hidden">
@@ -841,8 +888,10 @@
               <p data-testid="groups-quota-resets" class="text-c-label text-[var(--hv-shell-text)]">{$t('quotas.period_change_resets')}</p>
             {/if}
 
-            {#if errors.quotaOk}<span data-testid="groups-ok" class="text-xs text-[var(--hv-success)]">{errors.quotaOk}</span>{/if}
-            <Button variant="primary" size="sm" fullWidth class="mt-3" onclick={saveQuota} disabled={submitting}>
+            {#if errors.quotaOk}<span role="status" data-testid="groups-ok" class="text-xs text-[var(--hv-success)]">{errors.quotaOk}</span>{/if}
+            <!-- A failed read leaves defaults in the form; saving them would
+                 replace the group's real limits with "no limit". -->
+            <Button variant="primary" size="sm" fullWidth class="mt-3" onclick={saveQuota} disabled={submitting || !!quotaError}>
               <IconCheck size={16} strokeWidth={2.2} /> {$t('common.save')}
             </Button>
           {/if}
@@ -850,7 +899,7 @@
 
         <SectionCard data-testid="groups-card" class="mb-4 bg-[var(--hv-error-bg)] border-[color:var(--hv-error)]/40">
           <div class="flex items-center gap-3 flex-wrap">
-            <span class="grid place-items-center w-8 h-8 rounded-[9px] bg-[var(--hv-error)]/25 text-[var(--hv-error)] flex-none"><IconTrash size={20} strokeWidth={1.8} /></span>
+            <span class="grid place-items-center w-8 h-8 rounded-badge bg-[var(--hv-error)]/25 text-[var(--hv-error)] flex-none"><IconTrash size={20} strokeWidth={1.8} /></span>
             <div class="min-w-0 flex-1">
               <strong class="block text-sm font-semibold text-[var(--hv-shell-text-strong)]">{$t('groups.delete')}</strong>
               <small class="text-c-xs text-[var(--hv-shell-text)]">{prot ? $t('groups.protected_desc') : $t('groups.delete_action_desc')}</small>

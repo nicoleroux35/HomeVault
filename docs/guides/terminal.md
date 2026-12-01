@@ -146,6 +146,13 @@ to break):
 
 ## Lifecycle / invariants
 
+- **The upgrade must survive the API error layer.** `middleware::api_errors`
+  rewrites `/api/...` refusals, and a `101 Switching Protocols` is not a 2xx —
+  it used to be read and rebuilt, which consumed the PTY stream and dropped
+  `Connection`/`Upgrade`, so every socket failed with "'Upgrade' header is
+  missing" (2026-11-21). The layer returns informational statuses untouched;
+  `tests/websocket_upgrade_integration.rs` pins it. The same rule protects the
+  VM console and screen relays.
 - A single-use ticket is minted by `getTerminalTicket` and redeemed by the
   WebSocket upgrade; it cannot be reused.
 - When the shell exits (e.g. user types `exit`), the server sends a clean WebSocket

@@ -346,8 +346,8 @@ impl Default for NfsConfig {
             networks: vec!["*".to_string()],
             default_access: "rw".to_string(),
             // `auto` keeps the pre-existing kernel-negotiated behaviour for
-            // installs that never touched the field; an explicit 3/4/4.2 is
-            // written as `vers=` and therefore enforced.
+            // installs that never touched the field. Explicit versions are
+            // applied service-wide through the `[nfsd]` section of nfs.conf.
             version: "auto".to_string(),
             root_squash: "root_squash".to_string(),
             security_flavor: default_nfs_security_flavor(),
@@ -643,6 +643,11 @@ const RESERVED_SMB_SECTION_NAMES: [&str; 4] = ["global", "homes", "printers", "a
 /// reboot), disabling rewrites the file, so the state survives restarts.
 pub(crate) const NFS_DISABLED_TAG: &str = "# homevault-nfs-disabled:";
 
+/// Inline comment that preserves the logical share name. `/etc/exports` has
+/// no name column, so deriving it from the path basename renamed every share
+/// whose folder name differed and made later update/delete calls miss it.
+const NFS_NAME_TAG: &str = "# homevault-nfs-share:";
+
 /// Maximum accepted length for a share name.
 const SHARE_NAME_MAX: usize = 64;
 
@@ -739,6 +744,14 @@ pub fn validate_nfs_options(options: &[String]) -> Result<(), String> {
             c.is_whitespace() || c.is_control() || matches!(c, '(' | ')' | ',' | '#' | '"' | '\'')
         }) {
             return Err(format!("NFS option '{opt}' contains a forbidden character (whitespace, control character or one of ( ) , # \" ') — options are embedded in /etc/exports as 'path *(opts)'"));
+        }
+        // nfs-utils 2.6+ configures protocol versions in nfs.conf, not in
+        // /etc/exports. Accepting vers= here used to write a file exportfs
+        // rejected, so the API reported success while no NFS share came up.
+        if opt.starts_with("vers=") || opt.starts_with("nfsvers=") {
+            return Err(format!(
+                "NFS version '{opt}' cannot be set per share — choose it in the NFS service Version field"
+            ));
         }
     }
     Ok(())
@@ -1198,6 +1211,15 @@ fn ftp_user_list_text(users: &[String]) -> String {
     }
 }
 
+/// Dedicated PAM policy for vsftpd. HomeVault's FTP grantees are real
+/// shell-less (`nologin`) accounts because they must never get SSH access.
+/// Ubuntu's stock vsftpd policy includes `pam_shells`, which rejects those
+/// accounts before vsftpd can apply its own chroot. Keep the normal password,
+/// account and session checks plus the ftpusers deny-list, but not pam_shells.
+const FTP_PAM_PATH: &str = "/etc/pam.d/homevault-ftp";
+const FTP_PAM_SERVICE: &str = "homevault-ftp";
+const FTP_PAM_TEXT: &str = "# Managed by HomeVault: FTP-only authentication for shell-less share users.\nauth required pam_listfile.so item=user sense=deny file=/etc/ftpusers onerr=succeed\n@include common-account\n@include common-session\n@include common-auth\n";
+
 /// Render the whole `vsftpd.conf`. Exhaustive destructuring: a new
 /// `FtpConfig` field that is not rendered here is a compile error.
 fn ftp_config_text(config: &FtpConfig) -> String {
@@ -1233,6 +1255,7 @@ listen_port={port}
 anonymous_enable={anon}
 local_enable=YES
 check_shell=NO
+pam_service_name={pam_service}
 write_enable=YES
 local_umask=022
 dirmessage_enable=YES
@@ -1252,6 +1275,7 @@ userlist_file=/etc/vsftpd.user_list
 ftpd_banner={banner}
 "#,
         anon = if *allow_anonymous { "YES" } else { "NO" },
+        pam_service = FTP_PAM_SERVICE,
         user_config_dir = crate::config::paths::ftp_user_conf_dir().display(),
         userlist_enable = if allowed_users.is_empty() {
             "NO"
@@ -1363,8 +1387,9 @@ pub fn smb_valid_users(
 /// Build the appended smb.conf section for a share (single line per field;
 /// inputs are validated by the caller).
 fn smb_share_section(name: &str, comment: &str, path: &str, access: &SmbShareAccess) -> String {
-    let mut section =
-        format!("\n[{name}]\n  comment = {comment}\n  path = {path}\n  browseable = yes\n");
+    let mut section = format!(
+        "\n[{name}]\n  comment = {comment}\n  path = {path}\n  browseable = yes\n  available = yes\n"
+    );
     for line in access.render() {
         section.push_str(&line);
         section.push('\n');
@@ -1389,6 +1414,15 @@ fn set_smb_managed_line(section: &str, key: &str, value: Option<&str>) -> String
         out.push('\n');
     }
     out
+}
+
+/// Set both Samba switches that represent a disabled share. `browseable = no`
+/// only hides the share from network discovery; clients that know its name can
+/// still connect. `available = no` is the switch that actually refuses access.
+fn set_smb_section_enabled(section: &str, enabled: bool) -> String {
+    let value = if enabled { "yes" } else { "no" };
+    let out = set_smb_managed_line(section, "available", Some(value));
+    set_smb_managed_line(&out, "browseable", Some(value))
 }
 
 /// Replace the managed access directives inside one existing section while
@@ -1778,7 +1812,7 @@ pub fn validate_nfs_config(config: &NfsConfig) -> Result<(), String> {
             ))
         }
     }
-    nfs_version_option(&config.version)?;
+    nfsd_version_settings(&config.version)?;
     match config.security_flavor.trim() {
         "sys" | "" => {}
         "krb5" | "krb5i" | "krb5p" => {
@@ -1854,17 +1888,31 @@ pub fn validate_nfs_rules(rules: &[NfsClientRule]) -> Result<(), String> {
     Ok(())
 }
 
-/// Translate the UI's version choice into a `vers=` export option.
-/// `auto` (and an empty value) lets the kernel negotiate; this keeps existing
-/// installs working when the field was never touched.
-fn nfs_version_option(version: &str) -> Result<Option<String>, String> {
-    match version.trim() {
-        "" | "auto" => Ok(None),
-        "3" | "4" | "4.1" | "4.2" => Ok(Some(format!("vers={}", version.trim()))),
-        other => Err(format!(
-            "NFS version '{other}' is not valid (use 3, 4, 4.1, 4.2 or auto)"
-        )),
-    }
+/// Translate the UI's version choice into the service-wide `[nfsd]` settings
+/// consumed by `rpc.nfsd`. Modern nfs-utils deliberately removed `vers=` from
+/// `/etc/exports`; writing it there makes `exportfs -ra` reject the whole file.
+/// `auto` restores every version supported by the host, while an explicit
+/// choice enables only that protocol generation.
+fn nfsd_version_settings(version: &str) -> Result<[(&'static str, &'static str); 5], String> {
+    let (vers3, vers4, vers40, vers41, vers42) = match version.trim() {
+        "" | "auto" => ("on", "on", "on", "on", "on"),
+        "3" => ("on", "off", "off", "off", "off"),
+        "4" => ("off", "on", "on", "off", "off"),
+        "4.1" => ("off", "on", "off", "on", "off"),
+        "4.2" => ("off", "on", "off", "off", "on"),
+        other => {
+            return Err(format!(
+                "NFS version '{other}' is not valid (use 3, 4, 4.1, 4.2 or auto)"
+            ))
+        }
+    };
+    Ok([
+        ("vers3", vers3),
+        ("vers4", vers4),
+        ("vers4.0", vers40),
+        ("vers4.1", vers41),
+        ("vers4.2", vers42),
+    ])
 }
 
 /// Option classes used to merge service defaults with per-share overrides.
@@ -1876,7 +1924,7 @@ fn nfs_option_class(option: &str) -> &'static str {
         "sync" | "async" => "sync",
         "subtree_check" | "no_subtree_check" => "subtree",
         "root_squash" | "no_root_squash" | "all_squash" => "squash",
-        _ if option.starts_with("vers=") => "vers",
+        _ if option.starts_with("vers=") || option.starts_with("nfsvers=") => "vers",
         _ if option.starts_with("sec=") => "sec",
         _ => "other",
     }
@@ -1886,6 +1934,12 @@ fn nfs_merge_options(defaults: &[String], overrides: &[String]) -> Vec<String> {
     let mut merged: Vec<String> = Vec::new();
     for option in defaults.iter().chain(overrides.iter()) {
         let class = nfs_option_class(option);
+        if class == "vers" {
+            // Strip version options written by older HomeVault releases. New
+            // input is rejected by validate_nfs_options; dropping the legacy
+            // token here lets the next save repair an existing invalid file.
+            continue;
+        }
         if class == "other" {
             if merged.iter().any(|existing| existing == option) {
                 continue;
@@ -1912,6 +1966,7 @@ fn nfs_merge_options(defaults: &[String], overrides: &[String]) -> Vec<String> {
 /// subtree, squash, vers, sec). Every token is guarded by
 /// [`validate_nfs_options`] / [`validate_nfs_config`].
 fn nfs_export_line(
+    name: &str,
     path: &str,
     share_options: &[String],
     config: &NfsConfig,
@@ -1922,7 +1977,9 @@ fn nfs_export_line(
     let NfsConfig {
         networks,
         default_access,
-        version,
+        // Protocol versions are rendered to nfs.conf by
+        // apply_nfsd_version_config, never into an export option.
+        version: _,
         root_squash,
         security_flavor,
         custom_options,
@@ -1934,9 +1991,6 @@ fn nfs_export_line(
         "no_subtree_check".to_string(),
         root_squash.trim().to_string(),
     ];
-    if let Ok(Some(version)) = nfs_version_option(version) {
-        defaults.push(version);
-    }
     if !matches!(security_flavor.trim(), "" | "sys") {
         defaults.push(format!("sec={}", security_flavor.trim()));
     }
@@ -1968,7 +2022,7 @@ fn nfs_export_line(
             })
             .collect()
     };
-    format!("{path} {}\n", clauses.join(" "))
+    format!("{path} {} {NFS_NAME_TAG}{name}\n", clauses.join(" "))
 }
 
 /// Build the tagged (disabled) form of an `/etc/exports` line:
@@ -1989,19 +2043,28 @@ fn parse_nfs_export_line(raw_line: &str) -> Option<Share> {
         return None;
     }
 
+    let mut tagged_name: Option<&str> = None;
     let body = match trimmed.strip_prefix(NFS_DISABLED_TAG) {
         Some(rest) => {
             // "<name> <path> *(opts)" → the share body after the tag name.
-            match rest.split_once(' ') {
-                Some((_, line)) => line.trim(),
-                None => rest,
-            }
+            let (name, line) = match rest.split_once(' ') {
+                Some((name, line)) => (name, line.trim()),
+                None => (rest, rest),
+            };
+            tagged_name = Some(name);
+            line
         }
         None => {
             if trimmed.starts_with('#') {
                 return None;
             }
-            trimmed
+            // exportfs accepts a trailing # comment. Keep the logical name
+            // there instead of guessing it from the path basename.
+            let (body, comment) = trimmed.split_once(NFS_NAME_TAG).unwrap_or((trimmed, ""));
+            if !comment.is_empty() {
+                tagged_name = Some(comment.trim());
+            }
+            body.trim()
         }
     };
     let enabled = trimmed.strip_prefix(NFS_DISABLED_TAG).is_none();
@@ -2011,10 +2074,15 @@ fn parse_nfs_export_line(raw_line: &str) -> Option<Share> {
         return None;
     }
     let path = parts[0];
-    let name = std::path::Path::new(path)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.to_string());
+    let name = tagged_name
+        .filter(|name| validate_share_name(name).is_ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            std::path::Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string())
+        });
 
     // `*(rw,sync)` or `192.168.1.0/24(rw) 10.0.0.0/8(rw)` → the option list,
     // so it round-trips through `nfs_export_line` exactly. A client clause is
@@ -2305,9 +2373,9 @@ impl SharesService {
         }
     }
 
-    /// Enable or disable a share. For SMB, toggles `browseable`; for NFS,
-    /// rewrites the `/etc/exports` line (tagged-comment form, so the state
-    /// survives a reboot) and reloads exports.
+    /// Enable or disable a share. For SMB, toggles `available` (access) and
+    /// `browseable` (discovery); for NFS, rewrites the `/etc/exports` line
+    /// (tagged-comment form, so the state survives a reboot) and reloads exports.
     pub fn set_share_enabled(
         name: &str,
         share_type: ShareType,
@@ -2334,11 +2402,7 @@ impl SharesService {
                     let end = after_section.find("\n[").unwrap_or(after_section.len());
                     let section_content = &after_section[..end];
 
-                    let new_content = if enabled {
-                        section_content.replace("browseable = no", "browseable = yes")
-                    } else {
-                        section_content.replace("browseable = yes", "browseable = no")
-                    };
+                    let new_content = set_smb_section_enabled(section_content, enabled);
 
                     let mut new_config = config[..start].to_string();
                     new_config.push_str(&new_content);
@@ -2810,6 +2874,7 @@ impl SharesService {
                 match parse_nfs_export_line(line) {
                     Some(share) if share.name == name => {
                         let plain = nfs_export_line(
+                            &share.name,
                             &share.path,
                             &share.options,
                             &config,
@@ -2828,6 +2893,49 @@ impl SharesService {
             write_file_as_root(exports, &out)?;
         }
         Self::reload_nfs_exports(name, "save NFS rules");
+        Ok(())
+    }
+
+    /// Apply the selected NFS protocol versions to `rpc.nfsd` through
+    /// `/etc/nfs.conf`. `exportfs` no longer accepts `vers=`, and a reload only
+    /// refreshes exports; an already-running daemon needs a restart to change
+    /// the versions it offers.
+    fn apply_nfsd_version_config(version: &str) -> Result<(), ShareError> {
+        let settings = nfsd_version_settings(version).map_err(ShareError::InvalidField)?;
+        for (tag, value) in settings {
+            let mut cmd = Command::new("sudo");
+            cmd.args(["nfsconf", "--set", "nfsd", tag, value]);
+            let output = run_command(&mut cmd, SHARES_SERVICE_TIMEOUT).map_err(|e| {
+                ShareError::CommandFailed(format!("Failed to configure NFS version {tag}: {e}"))
+            })?;
+            if !output.status.success() {
+                return Err(ShareError::CommandFailed(format!(
+                    "Failed to configure NFS version {tag}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+        }
+
+        // Saving a stopped service must not start it. When it is active,
+        // restart so rpc.nfsd reads the new [nfsd] settings immediately.
+        let mut probe = Command::new("systemctl");
+        probe.args(["is-active", "--quiet", "nfs-server"]);
+        let active = run_command(&mut probe, SHARES_SERVICE_TIMEOUT).map_err(|e| {
+            ShareError::CommandFailed(format!("Failed to inspect nfs-server state: {e}"))
+        })?;
+        if active.status.success() {
+            let mut restart = Command::new("sudo");
+            restart.args(["systemctl", "restart", "nfs-server"]);
+            let output = run_command(&mut restart, SHARES_SERVICE_TIMEOUT).map_err(|e| {
+                ShareError::CommandFailed(format!("Failed to restart nfs-server: {e}"))
+            })?;
+            if !output.status.success() {
+                return Err(ShareError::CommandFailed(format!(
+                    "Failed to restart nfs-server: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -2852,6 +2960,7 @@ impl SharesService {
             &serde_json::to_string_pretty(config)?,
         )?;
         Self::rewrite_nfs_exports(config)?;
+        Self::apply_nfsd_version_config(&config.version)?;
         Self::reload_nfs_exports("all shares", "apply NFS service config");
         Ok(())
     }
@@ -2871,7 +2980,8 @@ impl SharesService {
         for line in raw.lines() {
             if let Some(share) = parse_nfs_export_line(line) {
                 let rules = all_rules.get(&share.name).map(Vec::as_slice).unwrap_or(&[]);
-                let plain = nfs_export_line(&share.path, &share.options, config, rules);
+                let plain =
+                    nfs_export_line(&share.name, &share.path, &share.options, config, rules);
                 if share.enabled {
                     out.push_str(plain.trim_end());
                 } else {
@@ -3025,6 +3135,7 @@ impl SharesService {
             "/etc/vsftpd.user_list",
             &ftp_user_list_text(&config.allowed_users),
         )?;
+        write_file_as_root(FTP_PAM_PATH, FTP_PAM_TEXT)?;
         write_file_as_root(vsftpd_conf, &ftp_config_text(config))?;
 
         let mut cmd = Command::new("sudo");
@@ -3110,6 +3221,7 @@ impl SharesService {
         let exports_path = "/etc/exports";
         let nfs_config = Self::get_nfs_config().unwrap_or_default();
         let export_line = nfs_export_line(
+            &share.name,
             &share.path,
             &share.options,
             &nfs_config,
@@ -3275,7 +3387,14 @@ impl SharesService {
                         share.path = stripped.to_string();
                     } else if let Some(stripped) = trimmed.strip_prefix("comment = ") {
                         share.comment = stripped.to_string();
+                    } else if trimmed == "available = no" {
+                        share.enabled = false;
+                    } else if trimmed == "available = yes" {
+                        share.enabled = true;
                     } else if trimmed == "browseable = no" {
+                        // Legacy HomeVault sections used browseable as the
+                        // enabled flag. Keep reading them so the UI can repair
+                        // the section on the next toggle.
                         share.enabled = false;
                     } else if trimmed == "read only = yes" {
                         share.read_only = true;
@@ -3715,11 +3834,7 @@ impl SharesService {
             }
 
             if let Some(enabled) = update.enabled {
-                if enabled {
-                    new_content = new_content.replace("browseable = no", "browseable = yes");
-                } else {
-                    new_content = new_content.replace("browseable = yes", "browseable = no");
-                }
+                new_content = set_smb_section_enabled(&new_content, enabled);
             }
 
             if let Some(read_only) = update.read_only {
@@ -3795,7 +3910,7 @@ impl SharesService {
         // Preserve the enable/disable state carried by the existing line.
         let nfs_config = Self::get_nfs_config().unwrap_or_default();
         let rules = Self::get_nfs_rules(name);
-        let rendered = nfs_export_line(&new_path, &new_options, &nfs_config, &rules);
+        let rendered = nfs_export_line(name, &new_path, &new_options, &nfs_config, &rules);
         let replacement = if existing.enabled {
             rendered
         } else {
@@ -3872,6 +3987,7 @@ impl SharesService {
                 let parsed = parse_nfs_export_line(line)
                     .ok_or_else(|| ShareError::NotFound(name.to_string()))?;
                 let plain = nfs_export_line(
+                    name,
                     &parsed.path,
                     &parsed.options,
                     &nfs_config,
@@ -4371,6 +4487,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_smb_toggle_sets_available_and_browseable() {
+        let base = format!(
+            "{}\n  veto files = /secret/\n",
+            smb_share_section(
+                "media",
+                "Family media",
+                "/mnt/pool/media",
+                &SmbShareAccess::admin_only(),
+            )
+        );
+        let disabled = set_smb_section_enabled(&base, false);
+        assert!(disabled.contains("  available = no\n"), "{disabled:?}");
+        assert!(disabled.contains("  browseable = no\n"), "{disabled:?}");
+        assert!(
+            disabled.contains("  veto files = /secret/\n"),
+            "{disabled:?}"
+        );
+        assert_eq!(disabled, set_smb_section_enabled(&disabled, false));
+
+        let enabled = set_smb_section_enabled(&disabled, true);
+        assert!(enabled.contains("  available = yes\n"), "{enabled:?}");
+        assert!(enabled.contains("  browseable = yes\n"), "{enabled:?}");
+        assert!(enabled.contains("  veto files = /secret/\n"), "{enabled:?}");
+        assert_eq!(enabled, set_smb_section_enabled(&enabled, true));
+    }
+
     // -----------------------------------------------------------------
     // Per-share recycle bin
     // -----------------------------------------------------------------
@@ -4631,24 +4774,47 @@ mod tests {
     #[test]
     fn test_nfs_export_line_defaults_and_round_trip() {
         let config = NfsConfig::default();
+        let expected =
+            "/mnt/pool/media *(rw,sync,no_subtree_check,root_squash) # homevault-nfs-share:media\n";
         assert_eq!(
-            nfs_export_line("/mnt/pool/media", &[], &config, &[]),
-            "/mnt/pool/media *(rw,sync,no_subtree_check,root_squash)\n"
+            nfs_export_line("media", "/mnt/pool/media", &[], &config, &[]),
+            expected
         );
 
-        let line = "/mnt/pool/media *(rw,sync,no_subtree_check,root_squash,vers=4)";
+        let line = expected.trim_end();
         let parsed = parse_nfs_export_line(line).unwrap();
         assert_eq!(parsed.name, "media");
         assert_eq!(parsed.path, "/mnt/pool/media");
         assert!(parsed.enabled);
         assert_eq!(
             parsed.options,
-            vec!["rw", "sync", "no_subtree_check", "root_squash", "vers=4"]
+            vec!["rw", "sync", "no_subtree_check", "root_squash"]
         );
         // Round-trip: re-serialising the parsed options reproduces the line.
         assert_eq!(
-            nfs_export_line(&parsed.path, &parsed.options, &config, &[]),
+            nfs_export_line(&parsed.name, &parsed.path, &parsed.options, &config, &[]),
             format!("{line}\n")
+        );
+    }
+
+    #[test]
+    fn test_nfs_export_name_survives_a_path_with_a_different_basename() {
+        let config = NfsConfig::default();
+        let line = nfs_export_line("family-videos", "/mnt/pool/media", &[], &config, &[]);
+        let parsed = parse_nfs_export_line(&line).unwrap();
+        assert_eq!(parsed.name, "family-videos");
+        assert_eq!(parsed.path, "/mnt/pool/media");
+
+        let disabled = parse_nfs_export_line(&nfs_disabled_line(&parsed.name, &line)).unwrap();
+        assert_eq!(disabled.name, "family-videos");
+        assert!(!disabled.enabled);
+
+        let legacy =
+            parse_nfs_export_line("/mnt/pool/media *(rw,sync,no_subtree_check,root_squash)")
+                .unwrap();
+        assert_eq!(
+            legacy.name, "media",
+            "untagged legacy exports keep the basename fallback"
         );
     }
 
@@ -4666,12 +4832,13 @@ mod tests {
             "rw".to_string(),
             "async".to_string(),
             "no_root_squash".to_string(),
-            "vers=4.2".to_string(),
         ];
-        let opts = "rw,async,no_subtree_check,no_root_squash,vers=4.2,no_wdelay";
-        let expected = format!("/mnt/pool/media 192.168.1.0/24({opts}) 10.0.0.0/8({opts})\n");
+        let opts = "rw,async,no_subtree_check,no_root_squash,no_wdelay";
+        let expected = format!(
+            "/mnt/pool/media 192.168.1.0/24({opts}) 10.0.0.0/8({opts}) # homevault-nfs-share:media\n"
+        );
         assert_eq!(
-            nfs_export_line("/mnt/pool/media", &overrides, &config, &[]),
+            nfs_export_line("media", "/mnt/pool/media", &overrides, &config, &[]),
             expected
         );
 
@@ -4679,7 +4846,7 @@ mod tests {
         let expected_options: Vec<String> = opts.split(',').map(str::to_string).collect();
         assert_eq!(parsed.options, expected_options);
         assert_eq!(
-            nfs_export_line(&parsed.path, &parsed.options, &config, &[]),
+            nfs_export_line(&parsed.name, &parsed.path, &parsed.options, &config, &[]),
             expected,
             "the multi-client line must round-trip"
         );
@@ -4693,9 +4860,19 @@ mod tests {
             ..NfsConfig::default()
         };
         assert!(validate_nfs_config(&config).is_ok());
-        let line = nfs_export_line("/mnt/pool/media", &[], &config, &[]);
-        assert!(line.contains("vers=4.2"));
+        let line = nfs_export_line("media", "/mnt/pool/media", &[], &config, &[]);
+        assert!(!line.contains("vers="));
         assert!(line.contains("sec=krb5p"));
+        assert_eq!(
+            nfsd_version_settings(&config.version).unwrap(),
+            [
+                ("vers3", "off"),
+                ("vers4", "on"),
+                ("vers4.0", "off"),
+                ("vers4.1", "off"),
+                ("vers4.2", "on"),
+            ]
+        );
 
         config.version = "auto".to_string();
         assert!(validate_nfs_config(&config).is_err());
@@ -4703,7 +4880,7 @@ mod tests {
         config.security_flavor = "none".to_string();
         assert!(validate_nfs_config(&config).is_err());
         config.security_flavor = "sys".to_string();
-        let line = nfs_export_line("/mnt/pool/media", &[], &config, &[]);
+        let line = nfs_export_line("media", "/mnt/pool/media", &[], &config, &[]);
         assert!(!line.contains("sec="));
         assert!(!nfs_kerberos_available_at(&["/nonexistent/keytab"]));
     }
@@ -4714,11 +4891,92 @@ mod tests {
             version: "auto".to_string(),
             ..NfsConfig::default()
         };
-        let line = nfs_export_line("/mnt/pool/media", &[], &config, &[]);
+        let line = nfs_export_line("media", "/mnt/pool/media", &[], &config, &[]);
         assert_eq!(
             line,
-            "/mnt/pool/media *(rw,sync,no_subtree_check,root_squash)\n"
+            "/mnt/pool/media *(rw,sync,no_subtree_check,root_squash) # homevault-nfs-share:media\n"
         );
+    }
+
+    #[test]
+    fn test_nfs_versions_are_applied_to_nfsd_not_exports() {
+        let cases: [(&str, [(&str, &str); 5]); 5] = [
+            (
+                "auto",
+                [
+                    ("vers3", "on"),
+                    ("vers4", "on"),
+                    ("vers4.0", "on"),
+                    ("vers4.1", "on"),
+                    ("vers4.2", "on"),
+                ],
+            ),
+            (
+                "3",
+                [
+                    ("vers3", "on"),
+                    ("vers4", "off"),
+                    ("vers4.0", "off"),
+                    ("vers4.1", "off"),
+                    ("vers4.2", "off"),
+                ],
+            ),
+            (
+                "4",
+                [
+                    ("vers3", "off"),
+                    ("vers4", "on"),
+                    ("vers4.0", "on"),
+                    ("vers4.1", "off"),
+                    ("vers4.2", "off"),
+                ],
+            ),
+            (
+                "4.1",
+                [
+                    ("vers3", "off"),
+                    ("vers4", "on"),
+                    ("vers4.0", "off"),
+                    ("vers4.1", "on"),
+                    ("vers4.2", "off"),
+                ],
+            ),
+            (
+                "4.2",
+                [
+                    ("vers3", "off"),
+                    ("vers4", "on"),
+                    ("vers4.0", "off"),
+                    ("vers4.1", "off"),
+                    ("vers4.2", "on"),
+                ],
+            ),
+        ];
+        for (version, expected) in cases {
+            assert_eq!(
+                nfsd_version_settings(version).unwrap(),
+                expected,
+                "{version}"
+            );
+        }
+        assert!(nfsd_version_settings("5").is_err());
+
+        for option in ["vers=4.1", "nfsvers=4.2"] {
+            assert!(validate_nfs_options(&[option.to_string()]).is_err());
+        }
+        let legacy = parse_nfs_export_line(
+            "/mnt/pool/media *(rw,sync,no_subtree_check,root_squash,vers=4.1)",
+        )
+        .unwrap();
+        let repaired = nfs_export_line(
+            &legacy.name,
+            &legacy.path,
+            &legacy.options,
+            &NfsConfig::default(),
+            &[],
+        );
+        assert!(!repaired.contains("vers="), "{repaired}");
+        assert!(repaired.contains("root_squash"), "{repaired}");
     }
 
     #[test]
@@ -4759,7 +5017,13 @@ mod tests {
     #[test]
     fn test_nfs_disabled_tag_round_trips_as_a_disabled_share() {
         let config = NfsConfig::default();
-        let plain = nfs_export_line("/mnt/pool/media", &["rw".to_string()], &config, &[]);
+        let plain = nfs_export_line(
+            "media",
+            "/mnt/pool/media",
+            &["rw".to_string()],
+            &config,
+            &[],
+        );
         let tagged = nfs_disabled_line("media", &plain);
         assert!(tagged.starts_with(NFS_DISABLED_TAG), "{tagged:?}");
 
@@ -5061,6 +5325,7 @@ mod tests {
             "anonymous_enable=YES",
             "anon_root=/srv/public",
             "chroot_local_user=YES",
+            "pam_service_name=homevault-ftp",
             "userlist_enable=YES",
             "userlist_deny=NO",
             "userlist_file=/etc/vsftpd.user_list",
@@ -5069,6 +5334,16 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing '{expected}' in:\n{text}");
         }
+    }
+
+    #[test]
+    fn test_ftp_pam_service_allows_shell_less_jail_users_without_weakening_auth() {
+        assert_eq!(FTP_PAM_PATH, "/etc/pam.d/homevault-ftp");
+        assert!(FTP_PAM_TEXT.contains("@include common-auth\n"));
+        assert!(FTP_PAM_TEXT.contains("@include common-account\n"));
+        assert!(FTP_PAM_TEXT.contains("@include common-session\n"));
+        assert!(FTP_PAM_TEXT.contains("file=/etc/ftpusers"));
+        assert!(!FTP_PAM_TEXT.contains("pam_shells"));
     }
 
     #[test]
@@ -5336,7 +5611,7 @@ mod tests {
                 options: vec![],
             },
         ];
-        let line = nfs_export_line("/srv/media", &[], &config, &rules);
+        let line = nfs_export_line("media", "/srv/media", &[], &config, &rules);
         assert!(line.contains("192.168.1.0/24(ro,"), "{line}");
         assert!(line.contains("10.0.0.0/8(rw,"), "{line}");
         assert!(!line.contains("*(rw"), "{line}");
@@ -5423,7 +5698,7 @@ mod tests {
         assert!(validate_nfs_config(&config).is_err());
         config.version = "4.2".to_string();
         assert!(validate_nfs_config(&config).is_ok());
-        let line = nfs_export_line("/srv/media", &[], &config, &[]);
+        let line = nfs_export_line("media", "/srv/media", &[], &config, &[]);
         assert!(line.contains("sec=krb5"), "{line}");
     }
 

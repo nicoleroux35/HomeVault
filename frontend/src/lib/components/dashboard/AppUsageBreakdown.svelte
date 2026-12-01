@@ -100,6 +100,10 @@
 
   /** The container whose action menu is open (freezes polling). */
   let menuFor: string | null = null;
+  /** The trigger of the open menu, so focus can return to it on close. */
+  let menuTrigger: HTMLButtonElement | null = null;
+  /** The open menu element (keyboard navigation + outside-click detection). */
+  let menuEl: HTMLDivElement | null = null;
   /** A container with an in-flight action (row shows a spinner). */
   let busyFor: string | null = null;
 
@@ -135,12 +139,17 @@
         api.getDockerContainersWithStats(),
         api.getServerDetails(),
       ]);
+      // `api.get*` resolves `{ success: false }` on an HTTP refusal, so a
+      // failing `/docker/containers` used to leave the card on its "no app
+      // running" empty state — a lie — with nothing on screen.
+      let failure = '';
       if (containersRes.success) containers = (containersRes.data as Container[]) ?? [];
+      else failure = containersRes.message || containersRes.error || translate('dashboard.usage_load_failed');
       if (detailsRes.success) {
         hostCpuPct = detailsRes.data?.cpu?.usage_percent ?? detailsRes.data?.cpu_usage ?? 0;
         hostMemPct = detailsRes.data?.memory?.usage_percent ?? 0;
       }
-      error = '';
+      error = failure;
       pushHistory();
       updatedAt = new Date().toLocaleTimeString();
     } catch (e) {
@@ -162,7 +171,7 @@
   }
 
   async function act(name: string, action: 'restart' | 'stop' | 'uninstall') {
-    menuFor = null;
+    closeMenu();
     if (action === 'uninstall') {
       const ok = await dlg.ask(translate('dashboard.usage_uninstall_confirm', { name }));
       if (!ok) return;
@@ -170,10 +179,20 @@
     busyFor = name;
     actionError = '';
     try {
-      if (action === 'restart') await api.restartContainer(name);
-      else if (action === 'stop') await api.stopContainer(name);
-      else await api.removeDockerContainer(name, true);
-      await refresh();
+      // `api.put`/`api.delete` resolve with `{ success: false, error }` on an
+      // HTTP refusal (404 container gone, 500 daemon error) — they only throw
+      // on a transport failure. Waiting for an exception meant a failed
+      // restart/stop/uninstall did nothing visible at all: the row stayed,
+      // and the documented `role="alert"` band never appeared.
+      const res =
+        action === 'restart'
+          ? await api.restartContainer(name)
+          : action === 'stop'
+            ? await api.stopContainer(name)
+            : await api.removeDockerContainer(name, true);
+      if (!res?.success) {
+        actionError = res?.error || translate('dashboard.usage_action_failed', { name });
+      }
     } catch (e) {
       // A failed action must say so on screen, not only in the console.
       actionError = translate('dashboard.usage_action_failed', { name });
@@ -181,10 +200,87 @@
     } finally {
       busyFor = null;
     }
+    // `refresh()` refuses to run while an action is in flight, so the
+    // post-action re-read has to happen once the guard is released —
+    // otherwise the row kept its pre-action state (a stopped container still
+    // listed) until the next 5 s tick.
+    await refresh();
   }
 
-  function toggleMenu(name: string) {
-    menuFor = menuFor === name ? null : name;
+  /** A menu item element list, in DOM order. */
+  function menuItems(): HTMLButtonElement[] {
+    return menuEl ? [...menuEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')] : [];
+  }
+
+  /**
+   * Close the action menu, restoring focus to its trigger.
+   *
+   * Escape and a click elsewhere dismiss it like every other overlay. Without
+   * them the menu stayed open for good — and an open menu pauses the poll (the
+   * list must not reorder under the cursor), so the card silently stopped
+   * updating until the user clicked the same trigger again.
+   */
+  function closeMenu(restoreFocus = true) {
+    if (menuFor === null) return;
+    menuFor = null;
+    if (restoreFocus) menuTrigger?.focus();
+    menuTrigger = null;
+  }
+
+  function toggleMenu(name: string, ev: MouseEvent) {
+    if (menuFor === name) {
+      closeMenu();
+      return;
+    }
+    menuFor = name;
+    menuTrigger = ev.currentTarget as HTMLButtonElement;
+    // Move focus into the menu once it is rendered (WAI-ARIA menu-button
+    // pattern: a keyboard user must not have to Tab past the trigger).
+    requestAnimationFrame(() => menuItems()[0]?.focus());
+  }
+
+  /** Arrow / Home / End / Escape navigation inside an open menu. */
+  function onMenuKeydown(ev: KeyboardEvent) {
+    const items = menuItems();
+    if (items.length === 0) return;
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      closeMenu();
+    } else if (ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      items[(current + 1) % items.length]?.focus();
+    } else if (ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      items[(current - 1 + items.length) % items.length]?.focus();
+    } else if (ev.key === 'Home') {
+      ev.preventDefault();
+      items[0]?.focus();
+    } else if (ev.key === 'End') {
+      ev.preventDefault();
+      items[items.length - 1]?.focus();
+    } else if (ev.key === 'Tab') {
+      closeMenu(false);
+    }
+  }
+
+  /** A press outside the menu (and its trigger) dismisses it. */
+  function onDocumentPointerDown(ev: PointerEvent) {
+    if (menuFor === null) return;
+    const target = ev.target as HTMLElement | null;
+    if (
+      target?.closest(
+        '[data-testid="dashboard-usage-menu"], [data-testid="dashboard-usage-menu-btn"]',
+      )
+    ) {
+      return;
+    }
+    closeMenu(false);
+  }
+
+  /** Escape closes the menu even while focus is still on the trigger. */
+  function onDocumentKeydown(ev: KeyboardEvent) {
+    if (ev.key === 'Escape' && menuFor !== null) closeMenu();
   }
 
   function onVisibilityChange() {
@@ -195,23 +291,29 @@
     refresh();
     const timer = setInterval(refresh, 5000);
     document.addEventListener('visibilitychange', onVisibilityChange);
+    document.addEventListener('keydown', onDocumentKeydown);
+    // Capture phase: a row that swallows the press must not keep the menu
+    // (and therefore the paused poll) alive.
+    document.addEventListener('pointerdown', onDocumentPointerDown, true);
     return () => {
       clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      document.removeEventListener('keydown', onDocumentKeydown);
+      document.removeEventListener('pointerdown', onDocumentPointerDown, true);
     };
   });
 
   function fmtMem(mb: number | null): string {
     if (!mb) return '—';
-    if (mb >= 1024) return (mb / 1024).toFixed(1) + ' Go';
-    return mb.toFixed(0) + ' Mo';
+    if (mb >= 1024) return (mb / 1024).toFixed(1) + ' ' + $t('dashboard.unit_gb');
+    return mb.toFixed(0) + ' ' + $t('dashboard.unit_mb');
   }
 </script>
 
 <SectionCard data-testid="dashboard-usage-card" class="col-span-12 [&>.hv-section-card-body]:flex [&>.hv-section-card-body]:flex-col">
   {#snippet titleSnippet()}
     <div class="flex items-center gap-3">
-      <span class="grid place-items-center w-[52px] h-[52px] rounded-2xl flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary)]">
+      <span class="grid place-items-center w-[52px] h-[52px] rounded-2xl flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]">
         <IconContainer size={24} strokeWidth={1.8} />
       </span>
       <div class="flex-1 min-w-0">
@@ -237,6 +339,8 @@
     <div data-testid="dashboard-usage-admin-only" class="py-10 text-center text-c-base text-[var(--hv-shell-text-2)]">
       {$t('dashboard.usage_admin_only')}
     </div>
+  {:else if error || actionError}
+    <div role="alert" data-testid="dashboard-usage-error" class="mb-4 px-4 py-2.5 rounded-md bg-[var(--hv-error-bg)] border border-[var(--hv-error)]/30 text-[var(--hv-error-text)] text-sm">{error || actionError}</div>
   {:else if loading && containers.length === 0}
     <div class="flex items-center justify-center gap-3 py-12 text-[var(--hv-shell-text-3)]">
       <Spinner />
@@ -247,10 +351,6 @@
       {$t('dashboard.usage_empty')}
     </div>
   {:else}
-    {#if error || actionError}
-      <div role="alert" class="mb-4 px-4 py-2.5 rounded-md bg-[var(--hv-error-bg)] border border-[var(--hv-error)]/30 text-[var(--hv-error-text)] text-sm">{error || actionError}</div>
-    {/if}
-
     <!-- Composition charts: one band per app, stacked to the host total. -->
     <div class="grid grid-cols-2 gap-5 mt-2 @max-[768px]:grid-cols-1">
       <div>
@@ -315,7 +415,7 @@
               aria-haspopup="menu"
               aria-expanded={menuFor === c.name}
               data-testid="dashboard-usage-menu-btn"
-              onclick={() => toggleMenu(c.name)}
+              onclick={(ev) => toggleMenu(c.name, ev)}
             >
               <IconDots size={18} strokeWidth={1.8} />
             </button>
@@ -326,7 +426,10 @@
                  reorder while it is open (see the file header). -->
             <div
               role="menu"
+              tabindex="-1"
               data-testid="dashboard-usage-menu"
+              bind:this={menuEl}
+              onkeydown={onMenuKeydown}
               class="absolute right-2 top-[calc(100%-4px)] z-20 min-w-[190px] py-1 rounded-lg border border-[var(--hv-shell-border)] bg-[var(--hv-shell-card)] shadow-[var(--hv-shell-shadow-card)]"
             >
               <button type="button" role="menuitem" class="hv-usage-menu-item" onclick={() => act(c.name, 'restart')}>
@@ -348,6 +451,7 @@
 
 <ConfirmDialog
   {dlg}
+  confirmLabel={$t('dashboard.usage_uninstall')}
   onconfirm={() => dlg.settle(true)}
   oncancel={() => dlg.settle(false)}
 />

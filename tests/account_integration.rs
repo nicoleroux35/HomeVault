@@ -391,6 +391,73 @@ async fn test_self_update_profile_empty_fullname() {
 }
 
 #[tokio::test]
+async fn test_self_update_profile_rejects_an_invalid_email() {
+    let (state, _tmp, _lock) = setup_state().await;
+    create_test_user(&state, "gina", "Passw0rd!", 1).await;
+    let mut app = account_router(Arc::clone(&state));
+    let token = login(&mut app, "gina", "Passw0rd!").await;
+
+    // The Account and Users forms save through a button, so the browser's
+    // `type="email"` check never runs: the server has to refuse the address
+    // itself, and must not write anything (the old value stays).
+    for bad in ["pas-un-email", "a@b", "a b@example.com", "<a@example.com>"] {
+        let (status, body) = put_json_with_token(
+            &mut app,
+            "/api/users/gina",
+            json!({"fullname": "Gina", "email": bad}),
+            &token,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "'{bad}' must be refused, body: {body}"
+        );
+        assert_eq!(body["success"], false);
+    }
+
+    let (_, me) = get_json_with_token(&mut app, "/api/auth/me", &token).await;
+    assert_eq!(
+        me["data"]["email"], "test@example.com",
+        "a refused address must not overwrite the stored one"
+    );
+    assert_eq!(
+        me["data"]["fullname"], "Test User",
+        "a refused save must not change the profile either"
+    );
+
+    // An empty address stays legal (it is optional), and a real one is kept.
+    let (status, body) = put_json_with_token(
+        &mut app,
+        "/api/users/gina",
+        json!({"fullname": "Gina", "email": "  "}),
+        &token,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "empty e-mail must stay allowed: {body}"
+    );
+
+    let (status, body) = put_json_with_token(
+        &mut app,
+        "/api/users/gina",
+        json!({"fullname": "Gina", "email": "  gina@example.com  "}),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["success"], true);
+
+    let (_, me) = get_json_with_token(&mut app, "/api/auth/me", &token).await;
+    assert_eq!(
+        me["data"]["email"], "gina@example.com",
+        "the address is trimmed"
+    );
+}
+
+#[tokio::test]
 async fn test_update_other_user_denied_for_non_admin() {
     let (state, _tmp, _lock) = setup_state().await;
     create_test_user(&state, "alice2", "Passw0rd!", 1).await;
@@ -735,7 +802,12 @@ async fn test_2fa_verify_wrong_code() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // Try verify with wrong code
+    // Try verify with wrong code.
+    //
+    // A mistyped code is a refused *request*, not an expired session: the
+    // handler answered `401` until 2026-11-21, which the SPA's global 401
+    // rule reads as "session expired" — it cleared the token and dropped the
+    // Account window, so the inline error could never render.
     let (status, body) = post_json_with_token(
         &mut app,
         "/api/auth/2fa/setup",
@@ -744,11 +816,27 @@ async fn test_2fa_verify_wrong_code() {
     )
     .await;
 
-    if status == StatusCode::OK {
-        assert_eq!(body["success"], false, "Wrong TOTP code should be rejected");
-    } else {
-        assert!(status.is_client_error());
-    }
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a wrong TOTP code must be a 400, never a 401: {body}"
+    );
+    assert_eq!(body["success"], false, "a wrong TOTP code must be refused");
+
+    // The session survived the refusal and 2FA stayed off.
+    let (alive, status_body) = post_json_with_token(
+        &mut app,
+        "/api/auth/2fa/setup",
+        json!({"action": "status"}),
+        &token,
+    )
+    .await;
+    assert_eq!(
+        alive,
+        StatusCode::OK,
+        "the refusal must not invalidate the session"
+    );
+    assert_eq!(status_body["data"]["enabled"], false);
 }
 
 #[tokio::test]
@@ -923,7 +1011,9 @@ async fn test_2fa_disable_wrong_password() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // Try disable with wrong password
+    // Try disable with wrong password: a step-up refusal (`400`), never a
+    // `401` — the SPA treats a 401 as an expired session and would sign the
+    // owner out of the appliance instead of showing the inline error.
     let (status, body) = post_json_with_token(
         &mut app,
         "/api/auth/2fa/setup",
@@ -932,23 +1022,29 @@ async fn test_2fa_disable_wrong_password() {
     )
     .await;
 
-    if status == StatusCode::OK {
-        assert_eq!(
-            body["success"], false,
-            "Wrong password should prevent disable"
-        );
-    } else {
-        assert!(status.is_client_error());
-    }
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a wrong confirmation password must be a 400, never a 401: {body}"
+    );
+    assert_eq!(
+        body["success"], false,
+        "Wrong password should prevent disable"
+    );
 
-    // Should still be enabled
-    let (_, s) = post_json_with_token(
+    // Should still be enabled, and the session still alive.
+    let (status, s) = post_json_with_token(
         &mut app,
         "/api/auth/2fa/setup",
         json!({"action": "status"}),
         &token,
     )
     .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the refusal must not invalidate the session"
+    );
     assert_eq!(s["data"]["enabled"], true);
 }
 

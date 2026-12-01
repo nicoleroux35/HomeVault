@@ -218,6 +218,9 @@ fn check_samba_cli() -> bool {
 fn check_exportfs() -> bool {
     binary_present("exportfs", "/usr/sbin/exportfs")
 }
+fn check_nfsconf() -> bool {
+    binary_present("nfsconf", "/usr/sbin/nfsconf")
+}
 fn check_vsftpd() -> bool {
     binary_present("vsftpd", "/usr/sbin/vsftpd")
 }
@@ -321,6 +324,10 @@ fn check_lspci() -> bool {
 
 fn check_upnpc() -> bool {
     binary_present("upnpc", "/usr/bin/upnpc")
+}
+
+fn check_nmap() -> bool {
+    binary_present("nmap", "/usr/bin/nmap")
 }
 
 fn check_hostname() -> bool {
@@ -530,6 +537,15 @@ fn specs() -> Vec<DependencySpec> {
             check_running: None,
         },
         DependencySpec {
+            name: "nmap",
+            package: "nmap",
+            category: "Network",
+            required: false,
+            used_by: "DHCP conflict detection (Settings → Security → DHCP server)",
+            check_installed: check_nmap,
+            check_running: None,
+        },
+        DependencySpec {
             name: "sensors",
             package: "lm-sensors",
             category: "Storage",
@@ -632,6 +648,15 @@ fn specs() -> Vec<DependencySpec> {
             used_by: "NFS shares",
             check_installed: check_exportfs,
             check_running: Some(running_nfs),
+        },
+        DependencySpec {
+            name: "nfsconf",
+            package: "nfs-common",
+            category: "Shares",
+            required: false,
+            used_by: "NFS protocol version selection",
+            check_installed: check_nfsconf,
+            check_running: None,
         },
         DependencySpec {
             name: "vsftpd",
@@ -1233,6 +1258,23 @@ mod tests {
             text.contains("armv7l|armv6l"),
             "install.sh must skip Ollama on 32-bit ARM (no upstream build)"
         );
+        // Ollama's own installer only creates the daemon's home in the branch
+        // that *creates* the `ollama` user. On a host where that account
+        // already exists (an image or an earlier partial install) the home can
+        // be missing, `systemctl start ollama` then fails with
+        // `mkdir /usr/share/ollama: permission denied`, and the unit
+        // crash-loops — Chat is dead behind a green install log. Verified on a
+        // real host 2026-11-29. The installer must repair the tree itself.
+        assert!(
+            text.contains("getent passwd ollama"),
+            "install.sh must resolve the ollama daemon's home from the account, \
+             not assume upstream created it"
+        );
+        assert!(
+            text.contains("chown -R ollama:ollama"),
+            "install.sh must own the ollama home before starting the unit, or the \
+             daemon cannot create its models directory and crash-loops"
+        );
     }
 
     /// Reads `installer/install.sh` as text for the interface-invariant tests
@@ -1717,6 +1759,62 @@ mod tests {
             text.contains("The Incus repository is unreachable"),
             "a failing Incus repository must warn and remove its list file instead of aborting"
         );
+    }
+
+    /// The installer runs under `set -euo pipefail`, and a `… | grep -q`
+    /// probe is silently **false** there: `grep -q` exits on its first match,
+    /// the producer dies of SIGPIPE, and `pipefail` reports the pipeline as a
+    /// failure. `pkg_available` was written that way, so every alternate-name
+    /// decision (7zip/p7zip-full, exfatprogs/exfat-utils, docker-compose-v2 vs
+    /// the third-party plugin, Incus in the base repos vs the Zabbly repo) took
+    /// its fallback branch — on exactly the releases where that fallback has
+    /// been removed. Same hazard in `sudo_is_classic` (`sudo -V | grep -qi`),
+    /// where a false "classic sudo" skips the switch and breaks every sudoers
+    /// grant on a sudo-rs host.
+    ///
+    /// `installer/tests/dependency-probes.test.sh` proves the behaviour against
+    /// real dpkg/apt; this pins the shape so `cargo test` alone catches a
+    /// regression.
+    #[test]
+    fn test_install_sh_package_probes_survive_pipefail() {
+        let text = install_sh_text();
+        let code: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect();
+        let code = code.join("\n");
+
+        assert!(
+            code.contains("status=$(dpkg-query"),
+            "pkg_installed must capture dpkg-query's status instead of piping it into grep -q"
+        );
+        assert!(
+            code.contains("policy=$(LC_ALL=C apt-cache policy"),
+            "pkg_available must capture apt-cache's policy instead of piping it into grep -q"
+        );
+        assert!(
+            !code.contains("apt-cache policy \"$1\" 2>/dev/null | grep"),
+            "pkg_available is back to `apt-cache policy | grep -q`, which is false for every package under pipefail"
+        );
+        assert!(
+            !code.contains("sudo -V 2>&1 | grep"),
+            "sudo_is_classic must not pipe `sudo -V` into grep -q: a SIGPIPE there reads as \"classic sudo\" on a sudo-rs host"
+        );
+        // The probe helpers must be declared before the HV_LIB_ONLY return, or
+        // the shell suites cannot exercise them (and the regression stays
+        // invisible to CI).
+        let lib_return = text
+            .find("Sourced by `installer/tests/*.test.sh`: stop here.")
+            .expect("the HV_LIB_ONLY early-return block moved");
+        for helper in ["pkg_installed() {", "pkg_available() {"] {
+            let at = text
+                .find(helper)
+                .expect("a package probe helper is missing");
+            assert!(
+                at < lib_return,
+                "{helper} is declared after the HV_LIB_ONLY return, so installer/tests cannot source it"
+            );
+        }
     }
 
     #[test]

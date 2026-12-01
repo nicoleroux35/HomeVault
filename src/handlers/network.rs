@@ -101,6 +101,20 @@ pub struct InterfaceConfigRequest {
 #[derive(Debug, Serialize)]
 pub struct WifiScanResponse {
     pub networks: Vec<WifiNetwork>,
+    /// `false` when the scan itself could not run (no radio, or the control
+    /// socket refused the service account) — the list is then empty because
+    /// nothing was measured, not because nothing is in range.
+    pub available: bool,
+    /// Stable machine code for *why* it could not run (`no_interface`,
+    /// `privilege_denied`, `tool_failed`), so the screen can say it in the
+    /// reader's language. Never a translated sentence: the API has no request
+    /// locale (same rule as `reachability`'s `code`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<&'static str>,
+    /// The server's own English sentence, for the log and for a client that
+    /// does not know the code yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -209,6 +223,7 @@ pub async fn handle_network_interface_config(
 pub async fn handle_network_interface_config_update(
     State(state): State<AppStateArc>,
     headers: HeaderMap,
+    peer: crate::middleware::PeerAddr,
     Path(name): Path<String>,
     Json(config): Json<InterfaceConfigRequest>,
 ) -> Response {
@@ -255,19 +270,47 @@ pub async fn handle_network_interface_config_update(
     // Success tuple: (persisted?, rolled-back?). The order inside is the
     // safety contract:
     //   1. capture the PRE-change live state (the rollback target),
-    //   2. live-apply (on failure nothing is touched — plain error),
+    //   2. live-apply (on failure the captured state is restored — the apply
+    //      itself already destroyed the old one),
     //   3. persist (best effort — never fails the request),
     //   4. reconcile the netplan file (apply + verify; on failure everything
     //      is rolled back to step 1's state and an error is reported).
     // `name` is needed again below (log/event lines) — the closure takes its
     // own copy.
     let iface_name = name.clone();
+    let peer_ip = peer.0;
+    let session_check_cfg = cfg.clone();
+    let session_check_name = name.clone();
     let (persisted, rolled_back) =
         match tokio::task::spawn_blocking(move || -> Result<(bool, Option<String>), String> {
             let name = iface_name;
+
+            // Session safety, before a single host command touches the card.
+            // No verify/rollback step can report a change that severed the
+            // reply path — the same reason the bond/VLAN path refuses first.
+            net::refuse_if_moves_session_address(peer_ip, &session_check_name, &session_check_cfg)?;
+
             let previous_config = net::get_interface_config(&name);
 
-            net::apply_interface_config(&name, &cfg)?;
+            // The live apply is NOT atomic: both branches destroy the old
+            // state before they install the new one (DHCP releases the lease
+            // and flushes the addresses before it asks for another; static
+            // flushes before it adds). A failure here therefore has to put the
+            // captured state back itself — without this, a DHCP change on a
+            // segment with no server left the interface with no address at
+            // all, while the answer only said "no lease arrived" (found live,
+            // 2026-11-26, docs/guides/network.md step 2 claimed the opposite).
+            if let Err(e) = net::apply_interface_config(&name, &cfg) {
+                if let Err(restore) = net::apply_interface_config(&name, &previous_config) {
+                    tracing::warn!(
+                        "network apply for '{}' failed ({}) and the previous configuration could not be restored: {}",
+                        name,
+                        e,
+                        restore
+                    );
+                }
+                return Err(e);
+            }
 
             let persisted = match net::persist_interface_config(&name, &cfg) {
                 Ok(change) => Some(change),
@@ -366,11 +409,20 @@ pub async fn handle_network_wifi_scan(
         return response;
     }
 
-    let networks = match tokio::task::spawn_blocking(net::scan_wifi_networks).await {
-        Ok(networks) => networks,
+    let (networks, reason) = match tokio::task::spawn_blocking(net::scan_wifi_networks).await {
+        Ok(result) => result,
         Err(e) => return ResponseHelper::json_error(format!("Internal error: {}", e)),
     };
-    ResponseHelper::json_success(WifiScanResponse { networks })
+    // `available:false` + `reason_code` when the scan could not run at all (no
+    // radio, or `wpa_cli` refused us): the screen then says why — in the
+    // reader's language, from the code — instead of "no network found", which
+    // is only true of an empty list we actually obtained.
+    ResponseHelper::json_success(WifiScanResponse {
+        available: reason.is_none(),
+        reason_code: reason.as_ref().map(|r| r.code),
+        reason: reason.as_ref().map(|r| r.detail.clone()),
+        networks,
+    })
 }
 
 /// GET /api/network/wifi/status - Get current WiFi connection status
@@ -510,11 +562,22 @@ pub async fn handle_network_summary(
         Ok(summary) => summary,
         Err(e) => return ResponseHelper::json_error(format!("Internal error: {}", e)),
     };
+
+    // `get_connection_summary` deliberately leaves `public_ip` empty (it is a
+    // pure, blocking snapshot); the handler fills it. It was never filled, so
+    // the documented field was `null` on every response and the screen needed a
+    // second call to `/public-ip` to display it. The lookup is cached
+    // (`PublicIpCache`, 15 min), so this costs nothing after the first view.
+    let public_ip = summary
+        .public_ip
+        .clone()
+        .or_else(|| net::cached_public_ip().map(|ip| ip.to_string()));
+
     ResponseHelper::json_success(ConnectionSummaryResponse {
         local_ip: summary.local_ip,
         gateway: summary.gateway,
         dns_servers: summary.dns_servers,
-        public_ip: summary.public_ip,
+        public_ip,
         primary_interface: summary.primary_interface,
         connection_type: summary.connection_type,
     })
@@ -881,19 +944,28 @@ pub async fn handle_network_routes_list(
         return response;
     }
     let result = tokio::task::spawn_blocking(
-        || -> Result<(bool, Vec<crate::static_routes::StaticRouteView>), String> {
+        || -> Result<(bool, Vec<crate::static_routes::StaticRouteView>, Vec<String>), String> {
             if !crate::static_routes::ip_available() {
-                return Ok((false, Vec::new()));
+                return Ok((false, Vec::new(), Vec::new()));
             }
-            Ok((true, crate::static_routes::list_views()?))
+            // The form must only offer interfaces a route can actually leave
+            // through. Passing every interface let a person pick a Docker bridge
+            // or a `veth` and get "Nexthop has invalid gateway" from the kernel
+            // (found live, 2026-11-26) — a refusal the screen caused by offering
+            // an impossible choice.
+            let routable = net::routable_interfaces();
+            Ok((true, crate::static_routes::list_views()?, routable))
         },
     )
     .await;
     match result {
-        Ok(Ok((available, routes))) => ResponseHelper::json_success(serde_json::json!({
-            "available": available,
-            "routes": routes,
-        })),
+        Ok(Ok((available, routes, interfaces))) => {
+            ResponseHelper::json_success(serde_json::json!({
+                "available": available,
+                "routes": routes,
+                "interfaces": interfaces,
+            }))
+        }
         Ok(Err(e)) => ResponseHelper::json_internal_error(e),
         Err(e) => ResponseHelper::json_internal_error(format!("Internal error: {e}")),
     }

@@ -219,7 +219,7 @@
       <ul data-testid="users-access-list" class="m-0 p-0 list-none flex flex-col gap-1.5">
         {#each grants as g (g.id)}
           <li data-testid="users-access-row" class="flex items-center gap-3 min-h-[44px] px-2 rounded-lg bg-[var(--hv-shell-fill)]">
-            <span class="inline-flex items-center h-6 px-2 rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary)] text-c-xs font-bold">{kindLabel(g.kind)}</span>
+            <span class="inline-flex items-center h-6 px-2 rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)] text-c-xs font-bold">{kindLabel(g.kind)}</span>
             <span class="flex-1 min-w-0 truncate font-[family-name:var(--hv-font-mono)] text-c-base text-[var(--hv-shell-text-strong)]">{g.resource}</span>
             <span class="text-c-base text-[var(--hv-shell-text-2)]">{permLabel(g.permission)}</span>
             <button
@@ -317,7 +317,7 @@
             {#each groupGrants as g (g.id)}
               <li data-testid="users-access-group-row" class="flex items-center gap-3 min-h-[44px] px-2 rounded-lg bg-[var(--hv-shell-fill)]">
                 <span class="inline-flex items-center h-6 px-2 rounded-full bg-[var(--hv-shell-border)] text-[var(--hv-shell-text-2)] text-c-xs font-bold">{g.group_name}</span>
-                <span class="inline-flex items-center h-6 px-2 rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary)] text-c-xs font-bold">{kindLabel(g.kind)}</span>
+                <span class="inline-flex items-center h-6 px-2 rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)] text-c-xs font-bold">{kindLabel(g.kind)}</span>
                 <span class="flex-1 min-w-0 truncate font-[family-name:var(--hv-font-mono)] text-c-base text-[var(--hv-shell-text-strong)]">{g.resource}</span>
                 <span class="text-c-base text-[var(--hv-shell-text-2)]">{permLabel(g.permission)}</span>
                 <button

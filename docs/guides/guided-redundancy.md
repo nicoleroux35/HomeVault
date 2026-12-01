@@ -7,48 +7,48 @@ A home user who does not know which RAID level to pick can compare the options
 in plain language instead of reading `mdadm` documentation.
 
 **Who can use it:** any signed-in account may read the recommendations. The
-`apply` route is **admin-only from the start**, even though it does not create
-anything yet — it is the route a destructive implementation will hang off, so
-its privilege boundary is already the right one.
+`apply` route is **admin-only** and destructive: it creates the selected array
+through the same device gates and progress job as Storage → Create.
 
 ## Where it lives
 
-- **Screen:** Storage → **Guided redundancy** →
+- **Screen:** Storage → **Virtual disks** → **Suggest a RAID layout** →
   `frontend/src/lib/components/storage/GuidedRedundancyDialog.svelte`.
+  The button has **two entry points on purpose**: the tab's empty state (a
+  fresh machine has nothing to compare against) and the tab toolbar, which
+  appears once `virtualDisks.length > 0`. Without the second one the
+  suggestions became unreachable as soon as the machine owned a single array —
+  exactly when a user plugs in a new disk and wants to know what it could
+  become.
 - **Backend:** `src/guided_redundancy.rs` (layout construction, capacity
   arithmetic, scoring, risk) and `src/handlers/guided_redundancy.rs`.
-- **Storage:** none. The dialog is a pure recommendation engine.
+- **Storage:** the result is a virtual disk under
+  `pool-<layout id>`; the dialog itself keeps no state — every open re-reads
+  the live inventory.
 
 ## Endpoints
 
 | Method | Path | Guard |
 |--------|------|-------|
 | `GET`  | `/api/storage/guided-redundancy?min_redundancy=none\|single\|double` | `require_auth` |
-| `POST` | `/api/storage/guided-redundancy/apply/{id}` | `require_admin` → **`501`** |
+| `POST` | `/api/storage/guided-redundancy/apply/{id}` | `require_admin` — `{confirmed:true}` creates the layout |
 
 ## What is implemented, and what is not
 
-**Implemented:** the recommendation engine. Layouts are generated from the disk
-count and sizes, a capacity is computed per layout (the smallest disk bounds a
-parity layout), each layout is scored, and the list is sorted by score
-descending. `min_redundancy` filters the candidates: `none` allows RAID 0,
-`single` excludes it, `double` adds RAID 6.
+**Implemented:** the recommendation engine, the live disk inventory, and the
+apply path. `handle_recommend` reads `DiskService::get_available_devices()` and
+excludes in-use disks; `handle_apply` regenerates the recommendation from that
+same inventory (never trusts a client layout), maps it to a
+`CreateRaidRequest` and calls `handle_raid_create`, so device validation,
+same-type checks, name collisions, the progress job and the resync-speed hook
+are shared with the Storage wizard.
 
-**Not implemented: creating the array.** `POST …/apply/{id}` answers `501` with
-a sentence pointing at the Storage screen. The dialog says the same thing
-*before* the click, so the button is never a trap.
-
-> This is a deliberate, stated limitation rather than a silent one. The route
-> exists so the screen can ask "can this be applied?" and get an honest answer
-> instead of a `404` it would have to guess about. Wiring it to `disk.rs` is a
-> separate change with its own risk review, because the same route would then
-> start creating arrays.
-
-**The disk inventory is empty for now.** `handle_recommend` builds an empty
-`Vec<DiskInfo>`, so the dialog currently reports "no recommendation available,
-every disk is already in use". Connecting it to `disk.rs`'s inventory is a
-precondition for the feature being useful end to end, and is the first step of
-any follow-up work.
+**Safety.** Apply requires `{confirmed: true}`, is admin-only, and the dialog
+asks for a second click that names the consequence before sending it. A
+single-disk recommendation is refused (it is not a redundant array); use
+Storage → Create for that. An unknown or stale id is a named `400` asking the
+user to refresh, never a silent creation. The generated virtual disk is named
+`pool-<layout id>` (`pool-raid1`, `pool-raid5`, …).
 
 ## Rules
 
@@ -82,7 +82,7 @@ keyboard could not. Hover and focus reveal the same affordance
 |-------|----------------|
 | `src/guided_redundancy.rs` (`#[cfg(test)]`) | capacity arithmetic, layout ids, scoring |
 | `tests/guided_redundancy_integration.rs` | disk-count matrix, filtering by `min_redundancy`, sorting, scoring |
-| `tests/phase4_auth_integration.rs` | `401` without a session, `403` for a member, `501` for an admin |
+| `tests/phase4_auth_integration.rs` | `401` without a session, `403` for a member, named `400` for an unknown layout |
 
 ## Related
 

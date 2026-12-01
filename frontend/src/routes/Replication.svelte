@@ -24,6 +24,7 @@
   import { PageLayout, ConfirmDialog, EmptyState } from '$lib/components/app';
   import { createConfirmState } from '$lib/utils/confirmDialog.svelte';
   import { notifyError, notifySuccess } from '$lib/utils/notify';
+  import { localizeServerMessage } from '$lib/utils/serverMessages';
   import { cn } from '$lib/utils.js';
   import { IconPlus, IconPlayerPlay, IconTrash, IconTool, IconArrowsExchange } from '$lib/icons/lucide';
 
@@ -357,7 +358,7 @@
                 {#if job.next_run_at}<span>→ {new Date(job.next_run_at).toLocaleString()}</span>{/if}
                 {#if job.last_status}
                   <span class={job.last_status === 'success' ? 'text-[var(--hv-success)]' : 'text-[var(--hv-danger)]'}>
-                    {job.last_status}{job.last_run_at ? ` · ${new Date(job.last_run_at).toLocaleString()}` : ''}
+                    {job.last_status === 'success' ? $t('replication.status_success') : $t('replication.status_failed')}{job.last_run_at ? ` · ${new Date(job.last_run_at).toLocaleString()}` : ''}
                   </span>
                 {/if}
                 {#if job.running}<span class="text-[var(--hv-primary)]">{$t('replication.running')}</span>{/if}
@@ -366,7 +367,7 @@
                 <span class="text-c-label text-[var(--hv-shell-text-2)]">{$t('replication.last_snapshot', { snapshot: job.last_snapshot })}</span>
               {/if}
               {#if job.last_error}
-                <p class="m-0 text-c-label text-[var(--hv-danger)]" role="alert">{job.last_error}</p>
+                <p class="m-0 text-c-label text-[var(--hv-danger)]" role="alert">{localizeServerMessage(job.last_error)}</p>
               {/if}
               {#if job.bandwidth_note}
                 <p class="m-0 text-c-label text-[var(--hv-warning)]">{job.bandwidth_note}</p>

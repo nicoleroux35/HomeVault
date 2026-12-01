@@ -43,7 +43,21 @@ they drive `dnsmasq` through `sudo systemctl`.
   learns nothing about the payload shape. Extracting `Json<T>` first (the shape
   before the fix) answered `422` and echoed the deserializer's message.
 - **A conflict is refused, not overwritten.** Enabling DHCP on an interface
-  where another server already answers is a `409`, never a silent takeover.
+  where another server already answers is a `409` naming that server's address,
+  never a silent takeover. The probe is `nmap --script broadcast-dhcp-discover`,
+  which `installer/install.sh` now offers (package `nmap`) and `src/setup.rs`
+  grants scoped to that one script; before, `nmap` was absent on a stock Ubuntu
+  image and **undeclared**, so `detect_conflict` silently answered "no
+  conflict" for every interface and the guard was dead code. "Could not run" is
+  now a `412` naming the missing package instead of being folded into "safe".
+  A negative result stays advisory: the discovery listens for a fixed window
+  and can miss a busy responder (about half the probes on Wi-Fi), so the card
+  also asks the operator to confirm that this appliance is the only address
+  server.
+- **A missing lease file is empty, not an error.** `/leases` answered `500` when
+  `/var/lib/misc/dnsmasq.leases` did not exist — the normal state before the
+  first client asks for an address, and on any appliance whose DHCP half is off
+  but whose DNS half is on. It now returns `[]`.
 - **Validation precedes persistence.** `validate_config` and the conflict probe
   both run before anything is written, so a refused configuration leaves the
   previous one intact and the daemon untouched.

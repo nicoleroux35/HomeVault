@@ -840,9 +840,14 @@
 
   /* INTENTIONAL OFF-RHYTHM OFFSETS — the 4px rhythm above is the rule; these
      documented exceptions are deliberate optical placement, not oversights:
-     routes/Login.svelte:387 uses pt-[140px] (pt-[116px] ≤480px) + pb-10 on the
+     routes/Login.svelte uses pt-[140px] (pt-[116px] ≤480px) + pb-10 on the
      vertically-centred card wrapper so the auth card clears the fixed clock
      composition (top-10) and the orb artwork and reads optically centred.
+     2026-11-27: the gateway clock adopted the desktop's mono/semibold voice,
+     so it runs at `leading-none` to stay inside this clearance — the 1.1 box
+     pushed the date under the card edge, and raising the padding instead
+     pushed the version line under the fold at 720px height. Re-measure both
+     when the clock type or this offset changes.
      Do NOT "normalise" these to a spacing token without re-checking the full
      Login composition at both widths (UI audit W3, 2026-09). */
 
@@ -1142,6 +1147,14 @@
   --hv-ease-out: cubic-bezier(0, 0, 0.2, 1);
   --hv-ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
   --hv-spring-easing: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  /* Checkbox confirmation gesture (2026-11-27): the ring that breathes out of
+     the box when a check lands. Brand tint at low alpha — a halo, never a
+     boundary, so it carries no contrast obligation (1.4.11 applies to the
+     control's own border, which stays #2E72C9 at 3:1+). Sized to read on the
+     16px box without bleeding into a neighbouring row (the label is 44px). */
+  --hv-checkbox-check-ring: rgba(46, 114, 201, 0.35);
+  --hv-checkbox-check-ring-size: 5px;
 
   /* ============================================
      RESPONSIVE BREAKPOINTS

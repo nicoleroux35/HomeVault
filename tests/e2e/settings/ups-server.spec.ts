@@ -260,6 +260,9 @@ test.describe('UPS server mode card', () => {
     await page.locator('[data-testid="ups-new-name"]').fill('office-nas');
     await page.locator('[data-testid="ups-new-address"]').fill('192.168.1.60');
     await page.locator('[data-testid="ups-new-username"]').fill('monitor');
+    // `upsd` checks this password verbatim: a client added without one could
+    // never log in, so the form requires it before it will add the machine.
+    await page.locator('[data-testid="ups-new-password"]').fill('Mons3cret!');
     await page.locator('[data-testid="ups-confirm-client"]').click();
 
     await expect(page.locator('[data-testid="ups-clients"]')).toContainText('office-nas');
@@ -269,6 +272,9 @@ test.describe('UPS server mode card', () => {
     await expect.poll(() => recorder.puts.length).toBe(1);
     expect(recorder.puts[0].config.allowed_clients).toHaveLength(1);
     expect(recorder.puts[0].config.allowed_clients[0].name).toBe('office-nas');
+    // The password field is named `password_hash` on the wire for
+    // compatibility, but the value is the secret `upsd.users` will hold.
+    expect(recorder.puts[0].config.allowed_clients[0].password_hash).toBe('Mons3cret!');
   });
 
   test('the card says two shutdown stages are not available', async ({ page, request }) => {

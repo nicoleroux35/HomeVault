@@ -27,6 +27,8 @@
 //! HTTP middleware: logging, rate limiting, CSRF protection, the first-run
 //! setup guard, and security headers.
 
+pub mod api_auth;
+pub mod api_errors;
 pub mod auto_block;
 pub mod contract;
 pub mod csp_nonce;
@@ -40,6 +42,7 @@ pub mod rate_limit;
 pub mod security_headers;
 pub mod setup_guard;
 
+pub use api_auth::api_auth_middleware;
 pub use auto_block::auto_block_middleware;
 pub use contract::contract_middleware;
 pub use csp_nonce::{stamp_nonce, CspNonce, NONCE_PLACEHOLDER};

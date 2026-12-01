@@ -136,6 +136,8 @@ pub enum AuthError {
     TooManyRecoveryAttempts,
     #[error("Host account update failed: {0}")]
     HostSync(String),
+    #[error("Enter a valid e-mail address")]
+    InvalidEmail,
 }
 
 impl From<crate::storage::DbError> for AuthError {
@@ -889,7 +891,16 @@ except Exception as e:
             expires_at: None,
         };
 
-        user_repo.create(&user).await?;
+        if let Err(e) = user_repo.create(&user).await {
+            // Two concurrent creations race past the existence check above; the
+            // second one hit the UNIQUE index and used to surface as
+            // "Database error: ... UNIQUE constraint failed" in the UI.
+            let text = e.to_string();
+            if text.contains("UNIQUE constraint failed") && text.contains("username") {
+                return Err(AuthError::UserAlreadyExists);
+            }
+            return Err(AuthError::Database(text));
+        }
         self.add_password_to_history(&username, &user.password_hash)
             .await?;
 
@@ -1207,6 +1218,17 @@ except Exception as e:
             .find_by_username(username)
             .await?
             .ok_or(AuthError::UserNotFound)?;
+
+        // The profile e-mail is optional, but it is still an address. The
+        // Account and Users forms save through a button (not a form submit),
+        // so `type="email"` never runs and "pas-un-email" used to be stored
+        // and then printed in the identity line. Same rule as the rescue
+        // address (`identity::validate_rescue_email`), minus the "required"
+        // half; surrounding spaces are dropped.
+        let email = email.trim().to_string();
+        if !email.is_empty() {
+            crate::identity::validate_rescue_email(&email).map_err(|_| AuthError::InvalidEmail)?;
+        }
 
         user.fullname = fullname;
         user.email = email;

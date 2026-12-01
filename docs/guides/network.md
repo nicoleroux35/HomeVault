@@ -115,6 +115,75 @@ is an error. A source guard
 (`test_no_subprocess_of_this_module_runs_without_a_deadline`) fails if a bare
 `.output()`/`.spawn()`/`.status()`/`wait_with_output()` comes back.
 
+## `dhclient` is start-then-verify, never wait-for-exit (2026-11-26)
+
+`dhclient <iface>` stays in the foreground while it retries, configures the
+interface, and **only then** re-execs itself into the background. Both shapes
+break a "run it and read the exit code" call, and both were observed live:
+
+- **Without a lease it never exits.** With no DHCP server on the segment the
+  deadline killed it, so a lease could never arrive and the operator only read
+  "no lease".
+- **With a lease the daemon keeps our pipes.** The parent exits but the
+  backgrounded child still holds the inherited stdout/stderr write ends, so
+  `run_timed`'s drain threads never saw EOF: the call blocked for minutes past
+  its deadline and the config `PUT` answered **nothing at all** — the change had
+  already been applied and rolled back behind a request that never returned.
+
+So the module never waits for it:
+
+1. `run_dhclient`/`dhcp_acquire` starts it through
+   `crate::utils::process::spawn_detached` (both streams `/dev/null`, its own
+   process group — no pipe for the daemon to inherit).
+2. The verdict comes from the **wire**: `DHCP_VERIFY_GRACE` (10 s) polling for
+   any global IPv4 address (IPv4) or any non-link-local IPv6 address (DHCPv6).
+3. On a grace that expires the whole group is stopped
+   (`stop_detached_tree` — a plain `Child::kill` misses the daemonised
+   grandchild) and the answer names the segment to go and check.
+
+`run_timed` itself is now hardened for any *other* tool with the same shape:
+`pipe_reader_grace` bounds the reader joins, so a surviving child can no longer
+park a caller past its own deadline.
+
+## The three failure paths that must restore state (2026-11-26)
+
+A configuration change is not atomic anywhere, so each failing branch has to put
+back what it already destroyed:
+
+1. **Live apply fails** → the handler re-applies the captured `previous_config`
+   (`apply_interface_config`). Both branches destroy first (DHCP releases the
+   lease and flushes the addresses; static flushes before adding), so without
+   this a DHCP change on a segment with no server left the card with **no
+   address at all** while the answer only blamed the missing lease.
+2. **Persist fails** → the request still succeeds with
+   `"(temporary — persistence unavailable)"`; the live state is already applied.
+3. **Reconcile fails** (`netplan apply` + verify) → the previous netplan file is
+   restored (or ours deleted) **and** the previous live configuration is
+   re-applied through `apply_interface_config`; only then is the error written.
+
+## The session-safety refusal covers a plain config change too (2026-11-26)
+
+`refuse_if_carries_session_address` compares interface *names* — right for a
+bond/VLAN mutation, too blunt for a config change (re-applying the current
+address is normal). `refuse_if_moves_session_address(peer, name, config)` is the
+narrow rule used by `PUT /interfaces/{name}/config`: it refuses, before a single
+`ip` runs, **only** when the card hosting the caller's TCP peer is about to lose
+the address that peer is using. Found live — that change ran `netplan apply`,
+dropped the Wi-Fi link, rolled the wire back, and then had nowhere to send the
+answer. The peer comes from `middleware::PeerAddr` (the socket), never a header;
+a same-address re-apply is allowed through.
+
+## Lease detection is per interface, not per file (2026-11-26)
+
+`has_dhcp_lease` used to answer `true` as soon as any lease file existed.
+`/var/lib/dhcp/dhclient.leases` is **global**, so on any host that had ever run a
+DHCP client every card read as `method: dhcp` — including one holding a static
+address. That is not cosmetic: `get_interface_config` is the rollback target, so
+a wrong method restored the wrong configuration. The global files are now parsed
+for an `interface "…";` block naming the card (`lease_interfaces`), and the `ps`
+fallback matches the real `dhclient <name>` / `-v6` argv (`line_names_interface`)
+instead of the literal `dhclient.*<name>` needle that could never appear.
+
 ## Link aggregation and VLAN devices (2026-11-04, phase B5 + B6)
 
 Two ways to grow a wired network out of the physical NICs, both creating a
@@ -226,7 +295,7 @@ unaffected: the Wi-Fi endpoints report the tool as unavailable.
 | `GET /network/interfaces/{name}/config` | auth | IP/DNS/gateway config |
 | `PUT /network/interfaces/{name}/config` | admin | change config — persisted **and applied** (apply-verify-rollback, see above); a failed reconcile answers `success:false` after the wire was rolled back to the pre-change state |
 | `PUT /network/interfaces/{name}/state` | admin | bring up/down (`{ up }`) |
-| `GET /network/wifi/scan` | auth | scan APs |
+| `GET /network/wifi/scan` | auth | scan APs. `available:false` + `reason_code` (`no_interface` / `privilege_denied` / `tool_failed`) when the scan could not run at all — an empty list then means "nothing was measured", not "nothing in range"; `reason` carries the server's English detail for the log |
 | `GET /network/wifi/status` | auth | WiFi status |
 | `POST /network/wifi/connect` | admin | connect (`{ ssid, password, security }`) |
 | `POST /network/wifi/disconnect` | admin | disconnect (`{ ssid }`) |
@@ -236,11 +305,11 @@ unaffected: the Wi-Fi endpoints report the tool as unavailable.
 | `GET /network/vlans` | auth | VLAN devices, valid parents, `max_vid` |
 | `POST /network/vlans` | admin | `{ parent, vid }` → `<parent>.<vid>`; `vid` bounded to `1..=4094` |
 | `DELETE /network/vlans/{name}` | admin | deletes the VLAN and its persisted file |
-| `GET /network/routes` | auth | `{ available, routes[] }` — saved static routes with an `active` flag; `available: false` when `ip` is missing |
+| `GET /network/routes` | auth | `{ available, routes[], interfaces[] }` — saved static routes with an `active` flag; `available: false` when `ip` is missing. `interfaces` is the **routable** list the form must offer: no `lo`, `veth*`, `docker*`, `br-*`, `virbr*`, `vmnet*` (a bridge/veth has no reachable next hop, so `ip route … via` answers "Nexthop has invalid gateway"); bonds and VLANs stay |
 | `POST /network/routes` | admin | `{ destination, via, metric?, interface }` — validated, `ip route replace`, read back, then persisted; one route per destination; `503` when `ip` is missing |
 | `DELETE /network/routes` | admin | `{ destination, interface }` — removes the saved route from the kernel and the store; `503` when `ip` is missing |
 | `GET /network/diagnostics` | auth | gateway/DNS/internet checks |
-| `GET /network/summary` | auth | connection summary |
+| `GET /network/summary` | auth | connection summary — `public_ip` is filled from the 15-min `PublicIpCache` when it is warm (never a fetch per poll); `null` on a cold cache, and `GET /network/public-ip` fills it |
 | `GET /network/public-ip` | auth | public IP (geo lookup) |
 | `GET /network/services` | auth | managed network services list — not currently called by `Network.svelte` or `api.ts` |
 
@@ -259,6 +328,15 @@ unaffected: the Wi-Fi endpoints report the tool as unavailable.
   say which one needs a switch configured; the VLAN field states the `1..4094`
   bound; deleting asks first and names what the network loses. `Network.svelte`
   is runes-based (`$state`/`$derived`) throughout.
+- **The Routes card's interface picker offers `data.interfaces` only** — the
+  runtime filter above, never `interfaces` (the whole inventory). Offering a
+  Docker bridge produced a kernel refusal the person could not act on.
+- **The Wi-Fi empty state distinguishes "nothing in range" from "the scan could
+  not run".** `available:false` renders `network.scan_reason_<code>` (a stable
+  backend code, translated on the client — the JSON API has no request locale);
+  an unknown code falls back to the server's sentence so the cause is never
+  hidden. The card's diagnostics summary is derived from the three booleans and
+  the `network.diagnostics_*` keys, never the server's English `message`.
 
 ## Invariants
 
@@ -266,8 +344,18 @@ unaffected: the Wi-Fi endpoints report the tool as unavailable.
   endpoints use `require_auth`; config/state/WiFi/bond/VLAN mutations use
   `require_admin` — do not collapse that split to "no check".
 - **A change that would cut the caller's own session is refused, never
-  attempted** (`refuse_if_carries_session_address`, peer from the TCP socket).
-  Verification and rollback cannot report a change that severed the reply path.
+  attempted** — `refuse_if_carries_session_address` (name-based) for the
+  bond/VLAN paths and `refuse_if_moves_session_address` (address-based) for
+  `PUT /interfaces/{name}/config`. The peer comes from the TCP socket
+  (`middleware::PeerAddr`), never a header. Verification and rollback cannot
+  report a change that severed the reply path, so the refusal is the only honest
+  answer for that case.
+- **Every failing branch restores what it destroyed** (live apply → re-apply the
+  captured state; reconcile → previous netplan file **and** previous live
+  configuration). See "The three failure paths" above.
+- **Nothing waits for `dhclient` to exit** — it only daemonises on success, and
+  its daemon keeps inherited pipes. Start detached, verify the wire, stop the
+  group on failure.
 - Toast messages use translation keys (a past bug hardcoded English strings);
   diagnostic labels are not double-prefixed (a past bug produced "Gateway Gateway
   reachable").

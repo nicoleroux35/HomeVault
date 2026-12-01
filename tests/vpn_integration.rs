@@ -284,6 +284,49 @@ async fn test_wg_server_status_no_token() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+/// The WireGuard server status provisions on first call (it writes
+/// `/etc/wireguard/wg0.conf`, runs `wg-quick` and touches iptables through
+/// `sudo`), so on a host where the service account holds no grant it cannot
+/// succeed — but it must never look like a *broken server*. A privileged
+/// command the account may not run is a capability refusal (`503`), the same
+/// answer groups, shares and the WiFi scanner give, so the VPN screen's own
+/// "no 5xx on a normal load" gate can hold.
+///
+/// This test asserts the status class, not the provisioning: it never needs
+/// the wireguard tools, and it passes both on an unprivileged workstation
+/// (503) and on a privileged host where the interface actually comes up (200).
+#[tokio::test]
+async fn test_wg_server_status_never_500s_and_names_a_missing_privilege() {
+    let (state, _tmp, _guard) = setup_state().await;
+    create_test_user(&state, "admin1", "Password123!", 2).await;
+    let mut router = vpn_router(state);
+    let token = login(&mut router, "admin1", "Password123!").await;
+
+    let (status, body) = send(
+        &mut router,
+        Method::GET,
+        "/api/vpn/wireguard/server",
+        Some(&token),
+        None,
+    )
+    .await;
+
+    // `503` is a documented capability refusal, not a server fault — the whole
+    // point of the change is that a missing sudoers grant stops being a `500`.
+    assert!(
+        status == StatusCode::OK || status == StatusCode::SERVICE_UNAVAILABLE,
+        "only 200 (provisioned) or 503 (no privilege) are documented: {status} {body}"
+    );
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        // The sentence must tell the operator what to fix, in plain words.
+        let message = body["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("service account") || message.contains("permission"),
+            "a capability refusal must say what is missing: {body}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_wg_peer_create_no_token() {
     let (state, _tmp, _guard) = setup_state().await;

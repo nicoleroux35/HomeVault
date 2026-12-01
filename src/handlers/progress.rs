@@ -81,9 +81,12 @@ pub async fn handle_progress_sse(
         if let Some(snapshot) = PROGRESS_MANAGER.get_progress(&job_id) {
             let event_json = serde_json::to_string(&snapshot).unwrap_or_default();
             let terminal = snapshot.state == crate::sse::ProgressState::Completed
-                || snapshot.state == crate::sse::ProgressState::Failed;
+                || snapshot.state == crate::sse::ProgressState::Failed
+                || snapshot.state == crate::sse::ProgressState::Cancelled;
             let event_name = if snapshot.state == crate::sse::ProgressState::Completed {
                 "done"
+            } else if snapshot.state == crate::sse::ProgressState::Cancelled {
+                "cancelled"
             } else {
                 "progress"
             };
@@ -103,14 +106,18 @@ pub async fn handle_progress_sse(
                             let event_name = if event.progress >= 100.0 ||
                                 event.state == crate::sse::ProgressState::Completed {
                                 "done"
+                            } else if event.state == crate::sse::ProgressState::Cancelled {
+                                "cancelled"
                             } else {
                                 "progress"
                             };
                             yield Ok::<_, Infallible>(Event::default().event(event_name).data(event_json));
 
-                            // Exit if completed or failed
+                            // Exit on every terminal state so the client never
+                            // waits for a heartbeat after a cancellation.
                             if event.state == crate::sse::ProgressState::Completed ||
-                               event.state == crate::sse::ProgressState::Failed {
+                               event.state == crate::sse::ProgressState::Failed ||
+                               event.state == crate::sse::ProgressState::Cancelled {
                                 break;
                             }
                         }

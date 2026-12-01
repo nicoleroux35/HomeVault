@@ -117,7 +117,7 @@ pub async fn handle_share_permission_grant(
 
     let share_path = match SharesService::get_share(&share_name, parsed_type) {
         Ok(share) => share.path,
-        Err(e) => return ResponseHelper::json_error(format!("Share not found: {}", e)),
+        Err(e) => return ResponseHelper::json_error(e.to_string()),
     };
     let recursive = req.recursive.unwrap_or(true);
 
@@ -163,7 +163,7 @@ pub async fn handle_share_permission_revoke(
 
     let share_path = match SharesService::get_share(&share_name, parsed_type) {
         Ok(share) => share.path,
-        Err(e) => return ResponseHelper::json_error(format!("Share not found: {}", e)),
+        Err(e) => return ResponseHelper::json_error(e.to_string()),
     };
 
     match PermissionService::revoke_permission(
@@ -198,7 +198,7 @@ pub async fn handle_share_permissions_sync(
 
     let share_path = match SharesService::get_share(&share_name, parsed_type) {
         Ok(share) => share.path,
-        Err(e) => return ResponseHelper::json_error(format!("Share not found: {}", e)),
+        Err(e) => return ResponseHelper::json_error(e.to_string()),
     };
 
     match PermissionService::sync_share_permissions(

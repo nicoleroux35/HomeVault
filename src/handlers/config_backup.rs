@@ -38,7 +38,7 @@ use axum::{
 };
 use serde::Deserialize;
 
-use crate::config_backup::{self, ArchiveError, ExportInput};
+use crate::config_backup::{self, ArchiveError};
 use crate::handlers::admin_guard::require_admin;
 use crate::utils::ResponseHelper;
 
@@ -158,71 +158,23 @@ pub async fn handle_config_backup_export(
         }
     }
 
-    // A consistent snapshot: `VACUUM INTO` while the server keeps serving.
-    let snapshot_dir = crate::config::paths::data_dir().join("config-backups");
-    let service = crate::db_backup::DbBackupService::new(state.db.clone());
-    let snapshot = service.snapshot_into(&snapshot_dir).await;
-    let snapshot = match snapshot {
-        Ok(entry) => entry,
-        Err(e) => {
-            return ResponseHelper::json_error(format!(
-                "Could not snapshot the database, so no archive was written: {e}"
-            ))
-        }
-    };
-    // Secrets excluded means the *bytes* must be clean, not just the manifest:
-    // the snapshot is scrubbed before it is read into the archive.
-    if !body.include_secrets {
-        if let Err(e) = config_backup::scrub_database(std::path::Path::new(&snapshot.path)).await {
-            return ResponseHelper::json_error(e);
-        }
-    }
-
-    let database = match tokio::fs::read(&snapshot.path).await {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            return ResponseHelper::json_error(format!("The snapshot could not be read: {e}"))
-        }
-    };
-
-    // Settings: the existing export already masks the SMTP password.
-    let settings = match crate::settings_persistence::export_settings() {
-        Some(json) => json,
-        None => {
-            return ResponseHelper::json_error(
-                "The settings could not be exported, so no archive was written".to_string(),
-            )
-        }
-    };
-
-    // Configs: allow-listed, and a missing one is reported rather than fatal.
-    let mut configs = Vec::new();
-    let mut skipped = Vec::new();
-    for (archive_path, host_path) in config_backup::CONFIG_FILES {
-        match config_backup::read_config(archive_path, host_path) {
-            Ok(bytes) => configs.push((archive_path.to_string(), bytes)),
-            Err(skipped_entry) => skipped.push(skipped_entry),
-        }
-    }
-
-    let input = ExportInput {
-        database,
-        settings,
-        configs,
-        skipped,
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
-        settings_schema: crate::settings_persistence::CURRENT_SETTINGS_SCHEMA,
-    };
-    let created_at = chrono::Utc::now().to_rfc3339();
-    let bytes = match config_backup::build(
-        &input,
+    // One shared builder for the manual and automatic (FIAB-04) exports.
+    let built = match config_backup::build_export_archive(
+        state.db.clone(),
         body.include_secrets,
         body.passphrase.as_deref(),
-        &created_at,
-    ) {
-        Ok(bytes) => bytes,
+    )
+    .await
+    {
+        Ok(built) => built,
         Err(e) => return ResponseHelper::json_error(e),
     };
+    let config_backup::BuiltArchive {
+        bytes,
+        skipped,
+        created_at,
+        entry_count,
+    } = built;
 
     // `2026-10-31T12-00-00Z` — filesystem-safe, sorts chronologically.
     let id = created_at
@@ -247,7 +199,7 @@ pub async fn handle_config_backup_export(
     crate::events::log_event(format!(
         "Admin '{}' exported a configuration backup ({} files, {}, secrets={}, encrypted={})",
         username,
-        input.configs.len() + 2,
+        entry_count,
         crate::share_quota::human_size(bytes.len() as u64),
         body.include_secrets,
         body.passphrase
@@ -262,19 +214,8 @@ pub async fn handle_config_backup_export(
         "created_at": created_at,
         "includes_secrets": body.include_secrets,
         "encrypted": body.passphrase.as_deref().is_some_and(|p| !p.trim().is_empty()),
-        "skipped": input_skipped_echo(&bytes),
+        "skipped": serde_json::json!(skipped),
     }))
-}
-
-/// The skipped list as the archive recorded it, so the card can name what the
-/// restore will not have.
-fn input_skipped_echo(bytes: &[u8]) -> serde_json::Value {
-    // Reading our own archive back is the cheapest way to echo exactly what it
-    // says; a failure here must not fail the export.
-    match config_backup::read(bytes, None) {
-        Ok(archive) => serde_json::json!(archive.manifest.skipped),
-        Err(_) => serde_json::json!([]),
-    }
 }
 
 /// `GET /api/settings/config-backup/archives/{id}` — the archive itself.

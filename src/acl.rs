@@ -378,6 +378,14 @@ impl AclService {
                     // `symlink_metadata` is not followed: an ACL must never
                     // be propagated through a symlink into another share.
                     if entry.file_type()?.is_dir() {
+                        // The SMB recycle repository is private to the user
+                        // who deleted the file (Samba creates it 0700). It is
+                        // not share content: traversing it both fails for an
+                        // unprivileged service and would copy one member's
+                        // deleted files into another member's ACL scope.
+                        if current == root && entry.file_name() == crate::browser::TRASH_DIR_NAME {
+                            continue;
+                        }
                         stack.push(child);
                     } else if entry.file_type()?.is_file() {
                         visit(&child, false)?;
@@ -660,6 +668,40 @@ mod recursive_tests {
         .unwrap();
         assert_eq!(dirs, 3, "root + a + a/b");
         assert_eq!(files, 2);
+    }
+
+    #[test]
+    fn test_walk_tree_skips_only_the_private_root_recycle_repository() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let trash = root.path().join(crate::browser::TRASH_DIR_NAME);
+        std::fs::create_dir_all(trash.join("nested")).unwrap();
+        std::fs::write(trash.join("nested/private.txt"), b"deleted").unwrap();
+        let ordinary = root.path().join("a");
+        std::fs::create_dir_all(ordinary.join(crate::browser::TRASH_DIR_NAME)).unwrap();
+        std::fs::write(
+            ordinary
+                .join(crate::browser::TRASH_DIR_NAME)
+                .join("ordinary.txt"),
+            b"shared",
+        )
+        .unwrap();
+
+        let mut visited = Vec::new();
+        AclService::walk_tree(&root.path().to_string_lossy(), |path, _| {
+            visited.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert!(!visited.contains(&trash));
+        assert!(!visited.contains(&trash.join("nested")));
+        assert!(!visited.contains(&trash.join("nested/private.txt")));
+        assert!(visited.contains(&ordinary));
+        assert!(visited.contains(&ordinary.join(crate::browser::TRASH_DIR_NAME)));
+        assert!(visited.contains(
+            &ordinary
+                .join(crate::browser::TRASH_DIR_NAME)
+                .join("ordinary.txt")
+        ));
     }
 }
 

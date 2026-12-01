@@ -134,7 +134,7 @@ shows `A size quota cannot be enforced on ext4 — <reason>` instead of a field.
 | `backend_for(fs, source, options, mount_point)` | pure backend matrix (unit-tested without quota tooling on the host). |
 | `inspect(user, path, limit)` | read-only: detects the backend and reports the live state. No `sudo`, no mutation. |
 | `apply(user, path, limit)` | applies (or clears) the hard limit, then **verifies it with a read-back** and returns that state. |
-| `activate_mount(fs, mount_point)` | `quotaon -u <mount>`; on failure runs `quotacheck -cugm -f <mount>` then retries. Called after a pool/RAID array is mounted with quota options and by the installer. No-op on XFS. |
+| `activate_mount(fs, mount_point)` | **probes `repquota -u` first** (accounting already on ⇒ done, without touching anything), else `quotaon -u <mount>`, then `quotacheck -cugm -f <mount>` + retry, then a final probe. Called after a pool/RAID array is mounted with quota options and by the installer. No-op on XFS. |
 | `activate_all()` | `quotaon -aug` once at startup, so a reboot cannot silently turn enforcement off (`src/web/mod.rs`). |
 | `quota_mount_options(fs)` | mount options that make the kernel account per-user usage, or `None` when the filesystem cannot (`disk.rs`, installer). |
 | `privileged_argv` / `run_privileged` | every privileged call goes through `sudo -n` (see below). |
@@ -181,6 +181,37 @@ before they reach a command line.
 The commands run through `tokio::process` with `kill_on_drop`, so a stuck
 `quotacheck` on a huge array cannot pin a request thread; the API answers with
 the state it has (not enforced + `command_failed`) once the deadline hits.
+
+## Two applied-quota bugs fixed on a real quota mount (2026-11-21)
+
+Verified on a loopback ext4 mounted `usrquota,grpquota` (with `quota-tools`
+installed and `quotacheck -cugm` run) — the first host where the write path
+could actually be exercised end to end:
+
+1. **`setquota` was invoked with the binary name as the username.**
+   `setquota_args` returns `["setquota", "-u", user, …]` (that is what its unit
+   test asserts) and `run_setquota` passed the whole vector to
+   `run_privileged("setquota", …)`, producing
+   `sudo -n setquota setquota -u alice …`. The daemon answered
+   `setquota: l'utilisateur setquota n'existe pas`, so **no limit was ever
+   applied** on any VFS backend — the read-back then reported
+   `enforced:false / limit_mismatch`, which is why the card always said "not
+   enforced". `setquota_argv` now splits the program name off and two unit
+   tests pin the exact `sudo` argv (one `setquota` token, right after `-n`).
+2. **An already-active mount was treated as a failure.** `quotaon` is not
+   idempotent on ext4 with external quota files: it exits `EBUSY`
+   ("Périphérique ou ressource occupé") while quotas are on. The old sequence
+   then ran `quotacheck -cugm -f`, which **rebuilds `aquota.user` from current
+   usage and wipes every per-user limit**, and finally failed anyway.
+   `activate_mount` now probes accounting with `repquota -u <mount>` (the only
+   reliable probe — `quotaon -p` exits **1** when quotas *are* enabled) and
+   returns immediately when it is already on; it also re-probes after a refused
+   `quotaon`/`quotacheck` before giving up.
+
+End-to-end result after the fix, on both a mount where accounting was already
+on and a fresh mount where it was off: `GET /users/{u}/home` →
+`enforced:true`, `used_bytes` from `repquota`, `reason_code:null`, and a real
+write past the limit refused by the kernel (`dd` → exit 1, 0 bytes).
 
 ## Reason codes
 

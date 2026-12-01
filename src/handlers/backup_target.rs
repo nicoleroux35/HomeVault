@@ -26,7 +26,7 @@
 //! * `PUT    /api/backup-target/config`             — enable/port/listen
 //! * `POST   /api/backup-target/tenants`            — create (secrets once)
 //! * `PUT    /api/backup-target/tenants/{id}`       — quota / verification
-//! * `POST   /api/backup-target/tenants/{id}/rotate`— new token + password
+//! * `POST   /api/backup-target/tenants/{id}/rotate`— new HTTP token
 //! * `DELETE /api/backup-target/tenants/{id}`       — delete the tenant row
 //! * `POST   /api/backup-target/tenants/{id}/verify`— integrity check now
 
@@ -72,9 +72,23 @@ fn advertised_host(headers: &HeaderMap) -> String {
     headers
         .get(axum::http::header::HOST)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(':').next())
-        .filter(|host| !host.is_empty() && *host != "localhost" && *host != "127.0.0.1")
-        .map(str::to_string)
+        .and_then(|value| {
+            let value = value.trim();
+            if value.starts_with('[') {
+                return value
+                    .split_once(']')
+                    .map(|(host, _)| host.trim_start_matches('[').to_string());
+            }
+            if let Some((host, port)) = value.rsplit_once(':') {
+                if port.parse::<u16>().is_ok() {
+                    return Some(host.to_string());
+                }
+            }
+            Some(value.to_string())
+        })
+        .filter(|host| {
+            !host.is_empty() && host != "localhost" && host != "127.0.0.1" && host != "::1"
+        })
         .unwrap_or_else(crate::mdns::mdns_hostname)
 }
 
@@ -83,8 +97,11 @@ async fn payload(state: &Arc<AppState>, headers: &HeaderMap) -> Result<serde_jso
     let tenants = repo.list().await.map_err(|e| e.to_string())?;
     let settings = backup_target::load_settings();
     let host = advertised_host(headers);
-    let usage = backup_target::tenant_usage(&tenants);
-    Ok(serde_json::json!({
+    let (usage, usage_error) = match backup_target::tenant_usage(&tenants) {
+        Ok(usage) => (usage, None),
+        Err(error) => (Default::default(), Some(error)),
+    };
+    let mut payload = serde_json::json!({
         "settings": {
             "enabled": settings.enabled,
             "port": settings.port,
@@ -104,7 +121,18 @@ async fn payload(state: &Arc<AppState>, headers: &HeaderMap) -> Result<serde_jso
         "service_active": backup_target::service_active(),
         "default_port": backup_target::DEFAULT_PORT,
         "repos_root": backup_target::repos_root().to_string_lossy(),
-    }))
+    });
+    if let Some(error) = usage_error {
+        payload["usage_error"] = serde_json::json!(error);
+    }
+    // Kept repositories whose tenant row is gone. They are unreachable through
+    // the tenant endpoints (the row was the handle), so without this list the
+    // only way to reclaim one is a shell on the host — while creating the same
+    // name keeps answering "purge it before reusing the name".
+    if let Ok(orphans) = orphaned_repositories(state).await {
+        payload["retained"] = serde_json::json!(orphans);
+    }
+    Ok(payload)
 }
 
 /// `GET /api/backup-target`
@@ -175,6 +203,125 @@ pub async fn handle_backup_target_settings_update(
     }
 }
 
+/// `GET /api/backup-target` — a tenant's retained data and every orphaned
+/// repository directory, so a kept backup can be reclaimed.
+///
+/// **The defect this closes (2026-11-29):** deleting a tenant without ticking
+/// "also delete the received backups" keeps its repository on disk — that is
+/// deliberate, the guide says nothing is destroyed by accident. But the row is
+/// the only handle the API had on that directory: once it was gone, the direct
+/// child directory stayed forever, `POST /api/backup-target/tenants` refused
+/// the name ("purge it before reusing the name"), and there was no way to
+/// purge it from the product. The admin was told to delete data the UI could
+/// no longer reach, so the only route left was a shell on the host.
+///
+/// Every directory under the repository root that is **not** owned by a live
+/// tenant is listed here, and `POST .../retained/{name}/purge` reclaims exactly
+/// one of them, with the same path confinement as the tenant delete.
+async fn orphaned_repositories(state: &Arc<AppState>) -> Result<Vec<serde_json::Value>, String> {
+    let repo = BackupTenantRepository::new(state.db.pool());
+    let tenants = repo.list().await.map_err(|e| e.to_string())?;
+    let owned: std::collections::HashSet<&str> =
+        tenants.iter().map(|tenant| tenant.name.as_str()).collect();
+    let root = backup_target::repos_root();
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("cannot read {}: {error}", root.display())),
+    };
+    let mut orphans = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if owned.contains(name.as_str()) {
+            continue;
+        }
+        let metadata = match std::fs::symlink_metadata(entry.path()) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        let used = backup_target::dir_size(&entry.path()).unwrap_or(0);
+        orphans.push(serde_json::json!({
+            "name": name,
+            "repo_path": entry.path().to_string_lossy(),
+            "used_bytes": used,
+        }));
+    }
+    orphans.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or_default()
+            .cmp(b["name"].as_str().unwrap_or_default())
+    });
+    Ok(orphans)
+}
+
+/// `POST /api/backup-target/retained/{name}/purge` — delete the repository a
+/// deleted tenant left behind. Admin only, and confined to the tenant's exact
+/// direct child under the destination root.
+pub async fn handle_backup_retained_purge(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let admin = match require_admin(&state, &headers).await {
+        Ok(username) => username,
+        Err(resp) => return resp,
+    };
+    if let Err(e) = backup_target::validate_tenant_name(&name) {
+        return ResponseHelper::json_error(e);
+    }
+    // A live tenant's directory is never purgeable through this route: the
+    // tenant delete owns that decision (and revokes access first).
+    let repo = BackupTenantRepository::new(state.db.pool());
+    match repo.list().await {
+        Ok(tenants) if tenants.iter().any(|tenant| tenant.name == name) => {
+            return ResponseHelper::json_error(format!(
+                "'{name}' is still a tenant; remove the tenant instead of purging its data"
+            ))
+        }
+        Ok(_) => {}
+        Err(e) => return ResponseHelper::json_error(format!("Failed to read the tenants: {e}")),
+    }
+    let root = backup_target::repos_root();
+    let path = match backup_target::repo_path_for(&root, &name) {
+        Ok(path) => path,
+        Err(e) => return ResponseHelper::json_error(e),
+    };
+    // Same confinement as the tenant delete: the derived direct child, and an
+    // existing symlink must not resolve outside the root.
+    if let Err(e) = backup_target::validate_repo_data_path(&root, &name, &path.to_string_lossy()) {
+        return ResponseHelper::json_error(e);
+    }
+    let target = path.clone();
+    let result = tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&target) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("the data could not be deleted: {error}")),
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {
+            crate::events::log_event(format!(
+                "Admin '{admin}' purged the retained backups of deleted tenant '{name}'"
+            ));
+            match payload(&state, &headers).await {
+                Ok(mut payload) => {
+                    if let Ok(orphans) = orphaned_repositories(&state).await {
+                        payload["retained"] = serde_json::json!(orphans);
+                    }
+                    ResponseHelper::json_success(payload)
+                }
+                Err(e) => ResponseHelper::json_internal_error(format!("Purged, but: {e}")),
+            }
+        }
+        Ok(Err(e)) => ResponseHelper::json_error(format!("Purge failed: {e}")),
+        Err(e) => ResponseHelper::json_internal_error(format!("Purge failed: {e}")),
+    }
+}
+
 /// `POST /api/backup-target/tenants`
 #[derive(Debug, Deserialize)]
 pub struct CreateTenantRequest {
@@ -214,6 +361,51 @@ pub async fn handle_backup_tenant_create(
         Err(e) => return ResponseHelper::json_error(format!("Failed to check the name: {e}")),
     }
 
+    let repo_path = match backup_target::repo_path_for(&backup_target::repos_root(), &name) {
+        Ok(path) => path,
+        Err(e) => return ResponseHelper::json_error(e),
+    };
+    // Delete keeps received data by default. Reusing the same name while that
+    // data exists would issue a new encryption password for an old repository.
+    match std::fs::symlink_metadata(&repo_path) {
+        Ok(metadata) if metadata.is_symlink() => {
+            return ResponseHelper::json_error(
+                "A tenant with this name already has a repository path".to_string(),
+            )
+        }
+        Ok(metadata) if metadata.is_dir() => {
+            let mut entries = match std::fs::read_dir(&repo_path) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    return ResponseHelper::json_internal_error(format!(
+                        "Cannot inspect the existing repository: {error}"
+                    ))
+                }
+            };
+            if entries.next().is_some() {
+                return ResponseHelper::json_error(format!(
+                    "Received backup data already exists for '{name}'; purge it before reusing the name"
+                ));
+            }
+        }
+        Ok(_) => {
+            return ResponseHelper::json_error(
+                "A tenant with this name already has a repository path".to_string(),
+            )
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return ResponseHelper::json_internal_error(format!(
+                "Cannot inspect the repository path: {error}"
+            ))
+        }
+    }
+    if let Err(error) = std::fs::create_dir_all(&repo_path) {
+        return ResponseHelper::json_internal_error(format!(
+            "Cannot create the repository directory: {error}"
+        ));
+    }
+
     let token = backup_target::generate_token();
     let repo_password = backup_target::generate_repo_password();
     let auth_hash = backup_target::htpasswd_entry(&name, &token);
@@ -221,10 +413,6 @@ pub async fn handle_backup_tenant_create(
     let sealed = match secret_box::seal(&format!("backup-tenant:{name}"), &repo_password) {
         Ok(sealed) => sealed,
         Err(e) => return ResponseHelper::json_error(format!("Could not store the password: {e}")),
-    };
-    let repo_path = match backup_target::repo_path_for(&backup_target::repos_root(), &name) {
-        Ok(path) => path,
-        Err(e) => return ResponseHelper::json_error(e),
     };
     let repo_path_text = repo_path.to_string_lossy().to_string();
 
@@ -241,19 +429,21 @@ pub async fn handle_backup_tenant_create(
         .await;
     let tenant = match created {
         Ok(tenant) => tenant,
-        Err(e) => return ResponseHelper::json_error(format!("Failed to save the tenant: {e}")),
+        Err(e) => {
+            let _ = std::fs::remove_dir(&repo_path);
+            return ResponseHelper::json_error(format!("Failed to save the tenant: {e}"));
+        }
     };
 
-    // Create the repository directory with the daemon's expectation, then
-    // regenerate the auth file/unit so the new tenant can connect at once.
-    let dir = repo_path.clone();
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        crate::events::log_event(format!(
-            "Backup tenant '{name}' saved but its directory could not be created: {e}"
-        ));
-    }
     let settings = backup_target::load_settings();
-    let tenants = repo.list().await.unwrap_or_default();
+    let tenants = match repo.list().await {
+        Ok(tenants) => tenants,
+        Err(e) => {
+            let _ = repo.delete(tenant.id).await;
+            let _ = std::fs::remove_dir(&repo_path);
+            return ResponseHelper::json_internal_error(format!("Failed to read tenants: {e}"));
+        }
+    };
     if let Err(e) = run_op(
         "apply the backup destination",
         BACKUP_OP_TIMEOUT,
@@ -261,8 +451,12 @@ pub async fn handle_backup_tenant_create(
     )
     .await
     {
-        return ResponseHelper::json_error(format!(
-            "The tenant was saved but the daemon could not be updated: {e}"
+        // The one-time secrets have not been returned yet, so rollback is safe
+        // and leaves no orphan tenant whose credentials were lost.
+        let _ = repo.delete(tenant.id).await;
+        let _ = std::fs::remove_dir(&repo_path);
+        return ResponseHelper::json_internal_error(format!(
+            "The tenant could not be activated: {e}"
         ));
     }
     crate::events::log_event(format!(
@@ -315,7 +509,12 @@ pub async fn handle_backup_tenant_update(
     let repo = BackupTenantRepository::new(state.db.pool());
     let existing = match repo.find(id).await {
         Ok(Some(tenant)) => tenant,
-        Ok(None) => return ResponseHelper::json_error("That tenant no longer exists".to_string()),
+        Ok(None) => {
+            return ResponseHelper::json_error_with_status(
+                axum::http::StatusCode::NOT_FOUND,
+                "That tenant no longer exists".to_string(),
+            )
+        }
         Err(e) => return ResponseHelper::json_error(format!("Failed to read the tenant: {e}")),
     };
     let quota = body.quota_bytes.unwrap_or(existing.quota_bytes);
@@ -329,7 +528,14 @@ pub async fn handle_backup_tenant_update(
     // Raising the quota may unblock a revoked tenant: re-evaluate from the
     // current size rather than waiting for the next watchdog tick.
     let tenants = repo.list().await.unwrap_or_default();
-    let usage = backup_target::tenant_usage(&tenants);
+    let usage = match backup_target::tenant_usage(&tenants) {
+        Ok(usage) => usage,
+        Err(error) => {
+            return ResponseHelper::json_internal_error(format!(
+                "Could not measure backup repositories: {error}"
+            ))
+        }
+    };
     let used = usage.get(&id).copied().unwrap_or(0);
     let blocked = backup_target::quota_verdict(used, quota).blocks();
     if blocked != existing.is_over_quota() {
@@ -368,29 +574,40 @@ pub async fn handle_backup_tenant_rotate(
     let repo = BackupTenantRepository::new(state.db.pool());
     let existing = match repo.find(id).await {
         Ok(Some(tenant)) => tenant,
-        Ok(None) => return ResponseHelper::json_error("That tenant no longer exists".to_string()),
+        Ok(None) => {
+            return ResponseHelper::json_error_with_status(
+                axum::http::StatusCode::NOT_FOUND,
+                "That tenant no longer exists".to_string(),
+            )
+        }
         Err(e) => return ResponseHelper::json_error(format!("Failed to read the tenant: {e}")),
     };
     let token = backup_target::generate_token();
-    let repo_password = backup_target::generate_repo_password();
     let auth_hash = backup_target::htpasswd_entry(&existing.name, &token);
     let token_hash = backup_target::hash_token(&token);
-    let sealed = match secret_box::seal(&existing.secret_scope(), &repo_password) {
-        Ok(sealed) => sealed,
-        Err(e) => return ResponseHelper::json_error(format!("Could not store the password: {e}")),
-    };
-    let tenant = match repo
-        .set_credentials(id, &auth_hash, &token_hash, &sealed)
-        .await
-    {
+    let tenant = match repo.set_credentials(id, &auth_hash, &token_hash).await {
         Ok(tenant) => tenant,
         Err(e) => return ResponseHelper::json_error(format!("Failed to save the tenant: {e}")),
     };
     let settings = backup_target::load_settings();
-    let tenants = repo.list().await.unwrap_or_default();
-    if let Err(e) = backup_target::apply(&settings, &tenants) {
-        return ResponseHelper::json_error(format!(
-            "Rotated, but the daemon could not be updated: {e}"
+    let tenants = match repo.list().await {
+        Ok(tenants) => tenants,
+        Err(error) => {
+            let _ = repo
+                .set_credentials(id, &existing.auth_hash, &existing.token_hash)
+                .await;
+            return ResponseHelper::json_internal_error(format!("Failed to read tenants: {error}"));
+        }
+    };
+    if let Err(error) = backup_target::apply(&settings, &tenants) {
+        let _ = repo
+            .set_credentials(id, &existing.auth_hash, &existing.token_hash)
+            .await;
+        if let Ok(previous_tenants) = repo.list().await {
+            let _ = backup_target::apply(&settings, &previous_tenants);
+        }
+        return ResponseHelper::json_internal_error(format!(
+            "The token could not be activated: {error}"
         ));
     }
     crate::events::log_event(format!(
@@ -400,9 +617,8 @@ pub async fn handle_backup_tenant_rotate(
     let host = advertised_host(&headers);
     ResponseHelper::json_success(serde_json::json!({
         "token": token,
-        "repository_password": repo_password,
         "repository_url": backup_target::repository_url(&settings, &host, &tenant.name),
-        "warning": "A new repository password means the existing repository can no longer be read by the source. Re-initialise the repository (or keep the old password) before relying on this tenant.",
+        "warning": "The repository encryption password is unchanged, so existing snapshots remain readable. Update the source with this new HTTP token.",
     }))
 }
 
@@ -427,53 +643,89 @@ pub async fn handle_backup_tenant_delete(
     let repo = BackupTenantRepository::new(state.db.pool());
     let existing = match repo.find(id).await {
         Ok(Some(tenant)) => tenant,
-        Ok(None) => return ResponseHelper::json_error("That tenant no longer exists".to_string()),
+        Ok(None) => {
+            return ResponseHelper::json_error_with_status(
+                axum::http::StatusCode::NOT_FOUND,
+                "That tenant no longer exists".to_string(),
+            )
+        }
         Err(e) => return ResponseHelper::json_error(format!("Failed to read the tenant: {e}")),
     };
-    if let Err(e) = repo.delete(id).await {
-        return ResponseHelper::json_error(format!("Failed to delete the tenant: {e}"));
-    }
     let delete_data = body.map(|Json(b)| b.delete_data).unwrap_or(false);
-    let mut data_note = String::new();
-    if delete_data {
-        // Only ever inside the repository root: a stored path that was edited
-        // by hand must not turn a delete into `rm -rf /`.
-        let root = backup_target::repos_root();
-        let path = std::path::Path::new(&existing.repo_path);
-        match std::fs::canonicalize(path) {
-            Ok(canonical) if canonical.starts_with(&root) => {
-                if let Err(e) = std::fs::remove_dir_all(&canonical) {
-                    data_note = format!(" (the repository data could not be deleted: {e})");
-                }
-            }
-            _ => {
-                data_note =
-                    " (the repository data was left in place: its path is outside the destination root)"
-                        .to_string();
+    let purge_path = if delete_data {
+        match backup_target::validate_repo_data_path(
+            &backup_target::repos_root(),
+            &existing.name,
+            &existing.repo_path,
+        ) {
+            Ok(path) => Some(path),
+            Err(error) => return ResponseHelper::json_error(error),
+        }
+    } else {
+        None
+    };
+
+    // Revoke HTTP access before deleting the row or walking the repository.
+    // A failed revoke leaves the tenant intact and retryable.
+    let settings = backup_target::load_settings();
+    let all_tenants = match repo.list().await {
+        Ok(tenants) => tenants,
+        Err(error) => {
+            return ResponseHelper::json_internal_error(format!("Failed to read tenants: {error}"))
+        }
+    };
+    let remaining: Vec<_> = all_tenants
+        .iter()
+        .filter(|tenant| tenant.id != id)
+        .cloned()
+        .collect();
+    if let Err(error) = backup_target::apply(&settings, &remaining) {
+        return ResponseHelper::json_internal_error(format!(
+            "The tenant access could not be revoked: {error}"
+        ));
+    }
+    if let Err(error) = repo.delete(id).await {
+        let _ = backup_target::apply(&settings, &all_tenants);
+        return ResponseHelper::json_internal_error(format!(
+            "Failed to delete the tenant: {error}"
+        ));
+    }
+
+    let mut warning = None;
+    let mut data_deleted = None;
+    if let Some(path) = purge_path {
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => data_deleted = Some(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => data_deleted = Some(true),
+            Err(error) => {
+                data_deleted = Some(false);
+                warning = Some(format!("The repository data could not be deleted: {error}"));
             }
         }
     }
-    let settings = backup_target::load_settings();
-    let tenants = repo.list().await.unwrap_or_default();
-    if let Err(e) = backup_target::apply(&settings, &tenants) {
-        return ResponseHelper::json_error(format!(
-            "Deleted, but the daemon could not be updated: {e}"
-        ));
-    }
     crate::events::log_event(format!(
-        "Admin '{}' deleted backup tenant '{}'{}{}",
+        "Admin '{}' deleted backup tenant '{}' ({}){}",
         admin,
         existing.name,
         if delete_data {
-            " and its repository data"
+            "repository data purge requested"
         } else {
-            " (repository data kept)"
+            "repository data kept"
         },
-        data_note
+        warning
+            .as_deref()
+            .map(|w| format!(": {w}"))
+            .unwrap_or_default()
     ));
     match payload(&state, &headers).await {
-        Ok(payload) => ResponseHelper::json_success(payload),
-        Err(e) => ResponseHelper::json_error(format!("Deleted, but: {e}")),
+        Ok(mut payload) => {
+            payload["data_deleted"] = serde_json::json!(data_deleted);
+            if let Some(warning) = warning {
+                payload["warning"] = serde_json::json!(warning);
+            }
+            ResponseHelper::json_success(payload)
+        }
+        Err(error) => ResponseHelper::json_internal_error(format!("Deleted, but: {error}")),
     }
 }
 
@@ -490,7 +742,12 @@ pub async fn handle_backup_tenant_verify(
     let repo = BackupTenantRepository::new(state.db.pool());
     let tenant: BackupTenant = match repo.find(id).await {
         Ok(Some(tenant)) => tenant,
-        Ok(None) => return ResponseHelper::json_error("That tenant no longer exists".to_string()),
+        Ok(None) => {
+            return ResponseHelper::json_error_with_status(
+                axum::http::StatusCode::NOT_FOUND,
+                "That tenant no longer exists".to_string(),
+            )
+        }
         Err(e) => return ResponseHelper::json_error(format!("Failed to read the tenant: {e}")),
     };
     if !crate::restic::ResticService::is_available() {
@@ -534,5 +791,22 @@ pub async fn handle_backup_tenant_verify(
             serde_json::json!({ "verified": true, "message": message }),
         ),
         Err(e) => ResponseHelper::json_error(format!("The repository check failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advertised_host_handles_ports_and_ipv6_literals() {
+        for (value, expected) in [
+            ("nas.lan:8099", "nas.lan"),
+            ("[2001:db8::1]:8099", "2001:db8::1"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(axum::http::header::HOST, value.parse().unwrap());
+            assert_eq!(advertised_host(&headers), expected);
+        }
     }
 }

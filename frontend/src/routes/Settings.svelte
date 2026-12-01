@@ -91,6 +91,8 @@
   import AutoBlockCard from '$lib/components/settings/AutoBlockCard.svelte';
   import PasswordPolicyCard from '$lib/components/settings/PasswordPolicyCard.svelte';
   import ConfigBackupCard from '$lib/components/settings/ConfigBackupCard.svelte';
+  import OffsiteExportCard from '$lib/components/settings/OffsiteExportCard.svelte';
+  import DiagnosticBundleCard from '$lib/components/settings/DiagnosticBundleCard.svelte';
   import ConnectedClientsCard from '$lib/components/settings/ConnectedClientsCard.svelte';
   import DdnsCard from '$lib/components/settings/DdnsCard.svelte';
   import ProxyCard from '$lib/components/settings/ProxyCard.svelte';
@@ -187,6 +189,8 @@
 
   // Local UI state
   let loading = true;
+  /** The settings could not be read: never let Save write the seeded defaults over the real config. */
+  let loadFailed = false;
   let testingEmail = false;
   let checkingUpdate = false;
 
@@ -260,7 +264,7 @@
   }
 
   // AI / Ollama
-  let aiModels: { name: string; modified_at: string; size: number }[] = [];
+  let aiModels: { name: string; modified_at: string; size: number; capabilities?: string[] }[] = [];
   let currentModelDisplay = '';
   let ollamaRunning = false;
   let aiLoading = true;
@@ -268,6 +272,17 @@
   let newModelName = '';
   let aiPullMessage = '';
   let aiPullError = '';
+  /**
+   * The installed models the assistant can actually chat with. The embedding
+   * model the knowledge base needs (`nomic-embed-text`) is served by the same
+   * Ollama daemon and appears in `/chat/models`, but answering a message with
+   * it fails (`400 … does not support chat`) — so it must never be offered as
+   * the active model. An entry with no `capabilities` comes from an older
+   * daemon that does not report them; it is kept (fail open).
+   */
+  $: chatModels = aiModels.filter(
+    (m) => !m.capabilities?.length || m.capabilities.includes('completion')
+  );
   let recommendations: {
     name: string; description: string; min_ram_gb: number;
     min_vram_gb: number | null; requires_gpu: boolean;
@@ -441,10 +456,40 @@
 
   async function loadSettings() {
     loading = true;
+    loadFailed = false;
     try {
       const response = await api.getAllSettings();
+      if (!response.success || !response.data) {
+        // A 401/403 is an *authorisation* answer, not a failed read: a member's
+        // Settings window renders the read-only appliance look from its own
+        // endpoint (`GET /settings/appearance`), which is why E2E 4.9/4.11
+        // require that grid to stay on screen. Only a real read failure blanks
+        // the panel — that is the case where a seed of defaults would hide the
+        // stored configuration and Save would write it back.
+        const status = response.http_status;
+        loadFailed = status !== 401 && status !== 403;
+        notifySettings(response.message || response.error || translate('settings.load_settings_failed'), 'error');
+        loading = false;
+        return;
+      }
       if (response.success && response.data) {
         const data = response.data;
+        // Two groups are only partly in the aggregate: the notification
+        // channels (webhook format + the redacted SMS channel) and the signed
+        // release channel. Seeding them from defaults would make the next
+        // Save overwrite a configured channel with empty values, so read the
+        // group's own endpoint — a failure here keeps the aggregate's values,
+        // never a blank draft.
+        const [notificationDetail, updateDetail] = await Promise.all([
+          api.getNotificationSettings().catch(() => null),
+          api.getUpdateSettings().catch(() => null),
+        ]);
+        const channels =
+          notificationDetail && notificationDetail.success && notificationDetail.data
+            ? notificationDetail.data
+            : null;
+        const updateFields =
+          updateDetail && updateDetail.success && updateDetail.data ? updateDetail.data : null;
         // Seed every main group into the draft store and baseline it. Nothing
         // is persisted here — the sidebar-footer Save button flushes only the
         // groups the user actually changed.
@@ -476,7 +521,7 @@
         };
         draft.update = {
           check_frequency: data.update?.check_frequency || 'weekly',
-          release_manifest: data.update?.release_manifest || ''
+          release_manifest: updateFields?.release_manifest || data.update?.release_manifest || ''
         };
         draft.notifications = {
           email: data.notifications?.email || '',
@@ -485,16 +530,22 @@
           smtp_enabled: data.notifications?.smtp_enabled ?? false,
           webhook_url: data.notifications?.webhook_url || '',
           webhook_enabled: data.notifications?.webhook_enabled ?? false,
-          webhook_format: data.notifications?.webhook_format || 'generic',
+          webhook_format: channels?.webhook_format || data.notifications?.webhook_format || 'generic',
           sms: {
-            enabled: data.notifications?.sms?.enabled ?? false,
-            endpoint: data.notifications?.sms?.endpoint || '',
+            enabled: channels?.sms?.enabled ?? data.notifications?.sms?.enabled ?? false,
+            endpoint: channels?.sms?.endpoint ?? data.notifications?.sms?.endpoint ?? '',
             body_template:
-              data.notifications?.sms?.body_template || '{"to":"%to%","text":"%text%"}',
-            recipient: data.notifications?.sms?.recipient || '',
+              channels?.sms?.body_template ||
+              data.notifications?.sms?.body_template ||
+              '{"to":"%to%","text":"%text%"}',
+            recipient: channels?.sms?.recipient ?? data.notifications?.sms?.recipient ?? '',
+            // The header list has no editor: it is carried through the draft so
+            // a save of another notification field keeps it, instead of
+            // replacing the stored list with an empty one.
+            extra_headers: channels?.sms?.extra_headers ?? data.notifications?.sms?.extra_headers ?? [],
             // The token itself never leaves the server; only its presence does.
             token: '',
-            token_set: data.notifications?.sms?.token_set ?? false
+            token_set: channels?.sms?.token_set ?? data.notifications?.sms?.token_set ?? false
           }
         };
         draft.appearance = {
@@ -528,6 +579,9 @@
       }
     } catch (error) {
       console.error('Failed to load settings:', error);
+      // Same rule as the `!success` branch above: with nothing seeded, the
+      // forms show defaults, and Save would write those over the real config.
+      loadFailed = true;
       notifySettings(translate('settings.load_settings_failed'), 'error');
     }
     loading = false;
@@ -789,6 +843,7 @@
     try {
       const res = await api.setPowerSpindown({ device });
       if (res.success) powerSpindown = powerSpindown.filter((x) => x.device !== device);
+      else notifySettings(res.message || res.error || translate('settings.save_failed'), 'error');
     } finally {
       powerBusy = false;
     }
@@ -797,8 +852,9 @@
   async function applyAllSpindown() {
     powerBusy = true;
     try {
-      await api.applyPowerSpindown();
-      notifySettings(translate('power.applied_ok'));
+      const res = await api.applyPowerSpindown();
+      if (res.success) notifySettings(translate('power.applied_ok'));
+      else notifySettings(res.message || res.error || translate('power.apply_failed'), 'error');
     } finally {
       powerBusy = false;
     }
@@ -1129,6 +1185,11 @@
     <div class="flex-1 min-h-0 flex items-center justify-center gap-3 text-[var(--hv-settings-label)]">
       <div data-testid="settings-spinner" class="set-spinner"></div>
       <span>{$t('settings.loading_settings')}</span>
+    </div>
+  {:else if loadFailed}
+    <div class="flex-1 min-h-0 flex flex-col items-center justify-center gap-3 px-6 text-center" data-testid="settings-load-error">
+      <p class="m-0 text-sm text-[var(--hv-settings-label)]">{$t('settings.load_settings_failed')}</p>
+      <button type="button" class={cn(settingsBtn, settingsBtnPrimary)} onclick={() => void loadSettings()}>{$t('common.retry')}</button>
     </div>
   {:else}
     <!-- The scroll container. Every section label and every card is a DIRECT
@@ -1607,8 +1668,8 @@
             <div class={settingsRowStacked}>
               <label class={settingsRowLabel} for="aiModel">{$t('settings.ai_active_model')}</label>
               <div class="settings-ai-select-row flex items-center gap-2">
-                <select id="aiModel" class={cn(settingsSelect, 'max-w-xs')} bind:value={draft.ai.model} disabled={aiModels.length === 0}>
-                  {#each aiModels as model}<option value={model.name}>{model.name}</option>{/each}
+                <select id="aiModel" class={cn(settingsSelect, 'max-w-xs')} bind:value={draft.ai.model} disabled={chatModels.length === 0}>
+                  {#each chatModels as model}<option value={model.name}>{model.name}</option>{/each}
                 </select>
               </div>
               <p class={settingsRowHint}>{$t('settings.ai_current_model', { model: currentModelDisplay })}</p>
@@ -1865,6 +1926,18 @@
               </div>
             {/if}
 
+            <div class={settingsRow} data-testid="db-backup-synchronous">
+              <span class={settingsRowLabel}>{$t('settings.db_backup_synchronous')}</span>
+              <span class="text-sm font-semibold text-[var(--hv-settings-title)]">
+                {dbBackup?.synchronous ?? '—'}
+              </span>
+            </div>
+            {#if dbBackup?.synchronous === 'NORMAL'}
+              <p class={settingsHint} data-testid="db-backup-synchronous-hint">
+                {$t('settings.db_backup_synchronous_hint')}
+              </p>
+            {/if}
+
             <div class={settingsRow}>
               <label class={settingsRowLabel} for="dbBackupInterval">{$t('settings.db_backup_interval')}</label>
               <select id="dbBackupInterval" class={cn(settingsSelect, 'max-w-[200px]')} bind:value={dbBackupInterval} disabled={dbBackupBusy}>
@@ -1991,6 +2064,12 @@
         <!-- Full configuration backup: one archive that can rebuild the box. -->
         <ConfigBackupCard class="mt-6" />
 
+        <!-- FIAB-04: automatic copy of the database + configuration off-machine. -->
+        <OffsiteExportCard class="mt-3" />
+
+        <!-- FIAB-21: local, redacted diagnostic bundle. -->
+        <DiagnosticBundleCard class="mt-3" />
+
         <!-- Wake-on-LAN: wake a sleeping machine, and the hosts a scheduled
              task can wake before it runs. -->
         <WolCard class="mt-3" />
@@ -2075,7 +2154,7 @@
         <div data-testid="settings-card-title" class={secLabel}></div>
         <div data-testid="settings-card" class={settingsCard}>
           <div class="settings-privacy-feature flex items-start gap-3 py-3 border-b-[1.45px] border-[var(--hv-settings-hairline)]">
-            <span class={cn(settingsIconTile, 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]')}><IconShield size={16} /></span>
+            <span class={cn(settingsIconTile, 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]')}><IconShield size={16} /></span>
             <div><strong class="block text-sm text-[var(--hv-settings-title-strong)]">{$t('settings.privacy_local')}</strong><p class="m-0 text-xs text-[var(--hv-settings-label)]">{$t('settings.privacy_local_desc')}</p></div>
           </div>
           <div class="settings-privacy-feature flex items-start gap-3 py-3 border-b-[1.45px] border-[var(--hv-settings-hairline)]">

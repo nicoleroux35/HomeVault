@@ -128,6 +128,15 @@ pub struct ImportablePool {
 /// Service for scanning and managing ZFS pools and MD RAID arrays.
 pub struct PoolService;
 
+/// What the kernel currently has assembled, as far as "is this array foreign?"
+/// is concerned: the `/sys/block/md*` node names plus the UUIDs
+/// `mdadm --detail --scan` reports.
+#[derive(Debug, Default)]
+struct AssembledMdadm {
+    names: std::collections::HashSet<String>,
+    uuids: std::collections::HashSet<String>,
+}
+
 impl PoolService {
     pub fn scan_pools() -> Result<Vec<PoolInfo>, PoolError> {
         let mut pools = Vec::new();
@@ -155,8 +164,17 @@ impl PoolService {
 
     /// Foreign mdadm arrays. `mdadm --examine --scan` prints one `ARRAY` line
     /// per member device; the UUID identifies the array, so duplicates are
-    /// folded. Arrays whose `/sys/block/mdX` already exists are assembled and
-    /// are **not** importable.
+    /// folded. Arrays that are already assembled are **not** importable.
+    ///
+    /// "Already assembled" cannot be decided from the array *name*:
+    /// HomeVault creates arrays with `mdadm --create --name <name>`, so
+    /// `--examine --scan` (and `--detail --scan`) print the metadata name
+    /// `/dev/md/<name>` while the kernel node is `/dev/md127`. Comparing names
+    /// against `/sys/block` therefore missed every named array and offered a
+    /// live, mounted virtual disk as a "foreign pool" with an Import button.
+    /// The UUID is mdadm's own identity for the array and appears in both
+    /// `--detail --scan` (assembled) and `--examine --scan` (on-disk), so it
+    /// is what decides this.
     fn list_importable_mdadm_pools() -> Vec<ImportablePool> {
         let output = match run_timed(
             Command::new("sudo")
@@ -167,30 +185,60 @@ impl PoolService {
             Ok(o) if o.status.success() => o,
             _ => return Vec::new(),
         };
-        let assembled = Self::assembled_md_names();
-        Self::parse_mdadm_examine_scan(&String::from_utf8_lossy(&output.stdout), &assembled)
+        let assembled = Self::assembled_md_arrays();
+        Self::parse_mdadm_examine_scan(
+            &String::from_utf8_lossy(&output.stdout),
+            &assembled.names,
+            &assembled.uuids,
+        )
     }
 
-    /// `/sys/block/md*` basenames (e.g. `md0`) that the kernel already knows.
-    fn assembled_md_names() -> std::collections::HashSet<String> {
-        let mut set = std::collections::HashSet::new();
-        let Ok(entries) = std::fs::read_dir("/sys/block") else {
-            return set;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("md") {
-                set.insert(name);
+    /// What the kernel currently has assembled: `/sys/block/md*` basenames
+    /// (`md127`…) plus the UUIDs `mdadm --detail --scan` reports for them.
+    fn assembled_md_arrays() -> AssembledMdadm {
+        let mut assembled = AssembledMdadm::default();
+        if let Ok(entries) = std::fs::read_dir("/sys/block") {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("md") {
+                    assembled.names.insert(name);
+                }
             }
         }
-        set
+        // A host without mdadm (or with none assembled) simply answers nothing.
+        if let Ok(output) = run_timed(
+            Command::new("sudo")
+                .arg("mdadm")
+                .args(["--detail", "--scan"]),
+            POOL_QUERY_TIMEOUT,
+        ) {
+            if output.status.success() {
+                assembled.uuids =
+                    Self::parse_assembled_mdadm_uuids(&String::from_utf8_lossy(&output.stdout));
+            }
+        }
+        assembled
+    }
+
+    /// Every `UUID=` value in `mdadm --detail --scan`, lowercased (the
+    /// lowercase form is what mdadm prints in both scans).
+    fn parse_assembled_mdadm_uuids(output: &str) -> std::collections::HashSet<String> {
+        output
+            .lines()
+            .filter_map(|line| {
+                line.split_whitespace()
+                    .find_map(|field| field.strip_prefix("UUID="))
+            })
+            .map(|uuid| uuid.to_ascii_lowercase())
+            .collect()
     }
 
     /// Parse `mdadm --examine --scan` into foreign arrays. The array name is
     /// the `/dev/md/...` path; `devices=` is used when mdadm prints it.
     pub fn parse_mdadm_examine_scan(
         output: &str,
-        assembled: &std::collections::HashSet<String>,
+        assembled_names: &std::collections::HashSet<String>,
+        assembled_uuids: &std::collections::HashSet<String>,
     ) -> Vec<ImportablePool> {
         let mut pools: Vec<ImportablePool> = Vec::new();
         for line in output.lines() {
@@ -214,10 +262,18 @@ impl PoolService {
                         .collect();
                 }
             }
-            // An array is importable only when the kernel has no md device
-            // for it. `mdadm` names them `/dev/md/<name>` or `/dev/md<X>`.
+            // An array is importable only when the kernel has neither an md
+            // device for it nor its UUID assembled. `mdadm` names the device
+            // `/dev/md/<metadata name>` or `/dev/md<X>`, so the name alone
+            // cannot be trusted (see `list_importable_mdadm_pools`).
             let basename = device.rsplit('/').next().unwrap_or(device);
-            if assembled.contains(basename) || assembled.contains(device) {
+            if assembled_names.contains(basename) || assembled_names.contains(device) {
+                continue;
+            }
+            if uuid
+                .as_deref()
+                .is_some_and(|id| assembled_uuids.contains(&id.to_ascii_lowercase()))
+            {
                 continue;
             }
             let key = uuid.clone().unwrap_or_else(|| device.to_string());
@@ -926,6 +982,14 @@ impl PoolService {
                     let size = Self::get_mdadm_size(&name)?;
                     let mount_point = Self::get_mdadm_mount_point(&name);
 
+                    // `mdadm --detail --scan` has no `state=` field for the
+                    // native 1.2 metadata HomeVault writes, so `state` above is
+                    // almost always empty and every healthy array rendered a
+                    // warning triangle with "Unknown". The kernel's own sysfs
+                    // nodes are the truth: `md/degraded` (failed members) and
+                    // `md/array_state`.
+                    let health = Self::get_mdadm_health(&name, &state);
+
                     // Real usage from `df` when the array is mounted; only
                     // fall back to a neutral 0/size split otherwise (the old
                     // hard-coded `size/2` reported a brand-new empty array as
@@ -941,7 +1005,7 @@ impl PoolService {
                         size_bytes: size,
                         used_bytes,
                         available_bytes,
-                        health: state,
+                        health,
                         device_count: devices.len(),
                         mount_point,
                         raid_profile: Self::get_mdadm_raid_profile(&name),
@@ -1150,6 +1214,62 @@ impl PoolService {
             }
         }
         None
+    }
+
+    /// The kernel's own view of an mdadm array, as a health word.
+    ///
+    /// `mdadm --detail --scan` is what `scan_mdadm_pools` reads, and for the
+    /// native 1.2 metadata HomeVault writes it prints **no** `state=` field —
+    /// so the array's health was the empty string and every healthy virtual
+    /// disk showed a warning triangle with "Unknown" in the Storage app. The
+    /// truth is in sysfs: `/sys/block/mdX/md/degraded` (how many members are
+    /// missing) and `.../md/array_state`. `mdadm --detail --scan` names the
+    /// array `/dev/md/<name>` while the node is `/dev/md127`, so the name is
+    /// canonicalised first.
+    fn get_mdadm_health(name: &str, scan_state: &str) -> String {
+        if let Some(node) = Self::md_sysfs_node(name) {
+            let base = format!("/sys/block/{}/md", node);
+            let degraded = std::fs::read_to_string(format!("{}/degraded", base))
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            let array_state = std::fs::read_to_string(format!("{}/array_state", base)).ok();
+            if degraded.is_some() || array_state.is_some() {
+                return Self::mdadm_health_label(array_state.as_deref().unwrap_or(""), degraded);
+            }
+        }
+        // No sysfs entry: keep whatever `--detail --scan` reported, which is
+        // empty for native metadata rather than a fabricated "clean".
+        scan_state.to_string()
+    }
+
+    /// `/dev/md/<name>` (or a `/dev/mdN` node) → the `/sys/block` basename
+    /// (`md127`).
+    fn md_sysfs_node(name: &str) -> Option<String> {
+        let path = if name.starts_with("/dev/") {
+            name.to_string()
+        } else {
+            format!("/dev/md/{}", name)
+        };
+        let real = std::fs::canonicalize(&path).ok()?;
+        Some(real.file_name()?.to_string_lossy().into_owned())
+    }
+
+    /// Pure: kernel state → the health word the API reports.
+    ///
+    /// `clean`/`active` map to `clean` (the redundant, fully-synced state the
+    /// UI shows as healthy), a non-zero `degraded` count wins over everything
+    /// (the array has lost a member), and an unknown token is passed through
+    /// rather than flattened, so a kernel state nobody mapped stays visible.
+    pub fn mdadm_health_label(array_state: &str, degraded: Option<u32>) -> String {
+        let state = array_state.trim().to_ascii_lowercase();
+        if degraded.is_some_and(|n| n > 0) {
+            return "degraded".to_string();
+        }
+        match state.as_str() {
+            "clean" | "active" | "active-idle" | "readonly" | "read-write" => "clean".to_string(),
+            "clear" | "inactive" | "suspended" => "inactive".to_string(),
+            other => other.to_string(),
+        }
     }
 
     /// Extracts the ZFS pool's redundancy profile (mirror/raidzN/stripe)
@@ -2273,18 +2393,80 @@ ARRAY /dev/md/host:0 metadata=1.2 UUID=1111 name=host:0
 ARRAY /dev/md/host:0 metadata=1.2 UUID=1111 devices=/dev/sda1,/dev/sdb1
 ARRAY /dev/md/host:1 metadata=1.2 UUID=2222 name=host:1
 ";
-        let assembled = std::collections::HashSet::new();
-        let pools = PoolService::parse_mdadm_examine_scan(out, &assembled);
+        let empty = std::collections::HashSet::new();
+        let pools = PoolService::parse_mdadm_examine_scan(out, &empty, &empty);
         assert_eq!(pools.len(), 2);
         assert_eq!(pools[0].name, "/dev/md/host:0");
         assert_eq!(pools[0].pool_type, PoolType::Mdadm);
         assert_eq!(pools[0].devices, vec!["/dev/sda1", "/dev/sdb1"]);
 
-        // An array the kernel already assembled is not "foreign".
-        let mut assembled = std::collections::HashSet::new();
-        assembled.insert("host:1".to_string());
-        let pools = PoolService::parse_mdadm_examine_scan(out, &assembled);
+        // An array the kernel already assembled under its metadata name is not
+        // "foreign".
+        let mut names = std::collections::HashSet::new();
+        names.insert("host:1".to_string());
+        let pools = PoolService::parse_mdadm_examine_scan(out, &names, &empty);
         assert_eq!(pools.len(), 1);
+    }
+
+    /// The bug this pins: a live, mounted virtual disk offered as a foreign
+    /// pool. HomeVault names its arrays (`--name hvtest1`), so
+    /// `--examine --scan` prints `/dev/md/hvtest1` while the kernel node is
+    /// `/dev/md127` — the sysfs name never matched and the Storage app showed
+    /// the array under "Pools found on attached disks" with an Import button.
+    #[test]
+    fn test_an_assembled_named_mdadm_array_is_not_importable() {
+        let examine = "\
+ARRAY /dev/md/hvtest1 metadata=1.2 UUID=dfba695a:6d0b3caf:e3be740b:7158244a
+";
+        let detail_scan = "\
+ARRAY /dev/md/hvtest1 metadata=1.2 UUID=dfba695a:6d0b3caf:e3be740b:7158244a
+";
+        let mut names = std::collections::HashSet::new();
+        names.insert("md127".to_string());
+        let uuids = PoolService::parse_assembled_mdadm_uuids(detail_scan);
+        assert!(uuids.contains("dfba695a:6d0b3caf:e3be740b:7158244a"));
+
+        let pools = PoolService::parse_mdadm_examine_scan(examine, &names, &uuids);
+        assert!(
+            pools.is_empty(),
+            "an assembled named array must not be offered for import"
+        );
+    }
+
+    /// The UUID comparison must not depend on the case mdadm happens to print
+    /// (it is lowercase in practice, but the two scans are different code
+    /// paths in mdadm and a case change must not resurrect the bug).
+    #[test]
+    fn test_assembled_mdadm_uuid_matching_is_case_insensitive() {
+        let examine = "ARRAY /dev/md/tank metadata=1.2 UUID=AB12:CD34\n";
+        let assembled = PoolService::parse_assembled_mdadm_uuids(
+            "ARRAY /dev/md/tank metadata=1.2 UUID=ab12:cd34\n",
+        );
+        let empty = std::collections::HashSet::new();
+        let pools = PoolService::parse_mdadm_examine_scan(examine, &empty, &assembled);
+        assert!(pools.is_empty());
+    }
+
+    #[test]
+    fn test_mdadm_health_label_reads_the_kernel_state() {
+        // Healthy: the kernel says clean and nothing is missing.
+        assert_eq!(PoolService::mdadm_health_label("clean\n", Some(0)), "clean");
+        assert_eq!(PoolService::mdadm_health_label("active", Some(0)), "clean");
+        assert_eq!(PoolService::mdadm_health_label("readonly", None), "clean");
+        // A missing member always wins: the array lost redundancy.
+        assert_eq!(
+            PoolService::mdadm_health_label("clean", Some(1)),
+            "degraded"
+        );
+        // A stopped/failed array is visible as such.
+        assert_eq!(
+            PoolService::mdadm_health_label("inactive", Some(0)),
+            "inactive"
+        );
+        assert_eq!(PoolService::mdadm_health_label("clear", None), "inactive");
+        // An unmapped kernel state is passed through, never flattened.
+        assert_eq!(PoolService::mdadm_health_label("resync", Some(0)), "resync");
+        assert_eq!(PoolService::mdadm_health_label("", None), "");
     }
 
     #[test]

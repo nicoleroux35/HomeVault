@@ -400,6 +400,28 @@ pub fn target_for(name: &str) -> PathBuf {
     Path::new(REMOTE_ROOT).join(name)
 }
 
+/// Create a mount point under [`REMOTE_ROOT`] with root's own privileges.
+///
+/// `/mnt` is root-owned, so the service cannot create anything under it when
+/// it runs as the unprivileged `homevault` account (the optional
+/// `HV_SERVICE_USER=homevault` deployment). The scoped `mkdir -p /mnt/*` grant
+/// is the same one pools use, and the installation pre-creates
+/// `/mnt/homevault-remote` so the target directory is the only thing missing.
+/// A plain `create_dir_all` is kept as the fallback for the default root
+/// deployment (or a host that already made the directory writable).
+fn ensure_target_dir(target: &Path) -> Result<(), String> {
+    let direct = std::fs::create_dir_all(target);
+    if direct.is_ok() {
+        return Ok(());
+    }
+    let argv = vec![
+        "mkdir".to_string(),
+        "-p".to_string(),
+        target.to_string_lossy().into_owned(),
+    ];
+    run_sudo(&argv, PROBE_TIMEOUT).map(|_| ())
+}
+
 /// The `mount.cifs`/`mount.nfs` source string.
 pub fn source_string(mount: &RemoteMount) -> String {
     match mount.kind {
@@ -669,8 +691,7 @@ pub fn mount_one(name: &str) -> Result<RemoteMountView, String> {
     let target = target_for(name);
     let mounts_text = read_mounts();
     if !is_mounted(&mounts_text, &target) {
-        std::fs::create_dir_all(&target)
-            .map_err(|e| format!("cannot create {}: {e}", target.display()))?;
+        ensure_target_dir(&target)?;
         let credential = has_credentials(name).then(|| credential_path(name));
         let argv = mount_argv(&mounts[index], &target, credential.as_deref());
         let result = run_sudo(&argv, MOUNT_TIMEOUT);
@@ -1052,6 +1073,25 @@ mod tests {
             umount_argv(target),
             vec!["umount", "/mnt/homevault-remote/photos-nas"]
         );
+    }
+
+    /// The target is derived from the name under the fixed root, never from a
+    /// request path — the invariant the API's `{name}` route depends on.
+    #[test]
+    fn the_target_is_always_a_child_of_the_fixed_root() {
+        for name in ["photos-nas", "a", "media-archive-2026"] {
+            let target = target_for(name);
+            assert_eq!(target, Path::new(REMOTE_ROOT).join(name), "{name}");
+            assert!(
+                target.starts_with(REMOTE_ROOT),
+                "{name} escaped the remote root"
+            );
+            assert_ne!(
+                target,
+                Path::new(REMOTE_ROOT),
+                "the root itself is not a mount point"
+            );
+        }
     }
 
     #[test]

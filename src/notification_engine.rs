@@ -50,6 +50,9 @@ const APP_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// notification.
 struct EngineState {
     open_health_problems: HashSet<String>,
+    /// UPS conditions currently raised (`ups:<name>:<kind>`), so a UPS on
+    /// battery warns once and can warn again after it recovers.
+    open_ups_problems: HashSet<String>,
     last_seen_job_id: HashMap<String, String>,
     /// Catalog apps currently known to have an update pending — so the
     /// notification fires once when an update appears, not every check.
@@ -62,6 +65,7 @@ struct EngineState {
 pub async fn run_notification_loop(state: Arc<AppState>) {
     let engine_state = Arc::new(Mutex::new(EngineState {
         open_health_problems: HashSet::new(),
+        open_ups_problems: HashSet::new(),
         last_seen_job_id: HashMap::new(),
         open_app_updates: HashSet::new(),
         last_app_update_check: None,
@@ -73,6 +77,105 @@ pub async fn run_notification_loop(state: Arc<AppState>) {
         check_health(&state, &engine_state).await;
         check_backup_jobs(&state, &engine_state).await;
         check_app_updates(&state, &engine_state).await;
+        check_ups(&state, &engine_state).await;
+    }
+}
+
+/// UPS conditions that used to have no emitter at all: on battery, low
+/// battery, and an unreachable or alarming UPS. One notification per open
+/// condition (the set is cleared when the condition goes away), so a power cut
+/// does not spam the feed every tick.
+async fn check_ups(state: &Arc<AppState>, engine_state: &Arc<Mutex<EngineState>>) {
+    if !crate::ups::UpsService::is_available() {
+        return;
+    }
+
+    let statuses = match tokio::task::spawn_blocking(crate::ups::UpsService::list_all_status).await
+    {
+        Ok(Ok(list)) => list,
+        Ok(Err(_)) | Err(_) => {
+            // NUT installed but its daemon does not answer: one alert, not
+            // silence, and not one per tick.
+            let mut guard = engine_state.lock().await;
+            let is_new = guard
+                .open_ups_problems
+                .insert("ups:*:unreachable".to_string());
+            if is_new {
+                guard
+                    .open_ups_problems
+                    .retain(|k| k == "ups:*:unreachable" || !k.starts_with("ups:"));
+                drop(guard);
+                notify(
+                    state,
+                    "ups.alerts",
+                    "UPS monitoring unavailable",
+                    "The UPS service is installed but does not answer. Checks stopped.",
+                    "warning",
+                    "system",
+                    "ups",
+                )
+                .await;
+            }
+            return;
+        }
+    };
+
+    let mut current: HashSet<String> = HashSet::new();
+    let mut alerts: Vec<(String, String, String, &'static str)> = Vec::new();
+    for ups in statuses {
+        if ups.is_online {
+            continue;
+        }
+        let key = format!("ups:{}:on_battery", ups.name);
+        current.insert(key.clone());
+        let (title, message, severity) = if ups.is_low_battery {
+            (
+                format!("UPS '{}': battery critically low", ups.name),
+                format!(
+                    "Mains power is lost and the battery is at {:.0}%. The server will shut down when it runs out.",
+                    ups.battery_charge_percent
+                ),
+                "critical",
+            )
+        } else {
+            (
+                format!("UPS '{}': running on battery", ups.name),
+                format!(
+                    "Mains power is lost; the UPS is carrying the load (battery {:.0}%, about {} min left).",
+                    ups.battery_charge_percent, ups.runtime_remaining
+                ),
+                "warning",
+            )
+        };
+        alerts.push((key, title, message, severity));
+    }
+
+    let mut fresh: Vec<(String, String, &'static str)> = Vec::new();
+    {
+        let mut guard = engine_state.lock().await;
+        for (key, title, message, severity) in alerts {
+            if guard.open_ups_problems.insert(key.clone()) {
+                fresh.push((title, message, severity));
+            }
+        }
+        // Keep only conditions that are still true, so a recovered UPS can
+        // alert again on the next outage.
+        guard
+            .open_ups_problems
+            .retain(|k| !k.starts_with("ups:") || current.contains(k) || k == "ups:*:unreachable");
+    }
+
+    for (title, message, severity) in fresh {
+        notify(
+            state,
+            "ups.alerts",
+            &title,
+            &message,
+            severity,
+            "system",
+            "ups",
+        )
+        .await;
     }
 }
 
@@ -245,15 +348,17 @@ async fn check_backup_jobs(state: &Arc<AppState>, engine_state: &Arc<Mutex<Engin
             .insert(repo.id.clone(), latest.id.clone());
         drop(guard);
 
-        let severity = if latest.status == "failed" {
-            "error"
-        } else {
-            "info"
+        // A cancelled run is neither a success nor a failure: reporting it as
+        // "completed" told the operator a backup existed when it did not.
+        let severity = match latest.status.as_str() {
+            "failed" => "error",
+            "cancelled" => "warning",
+            _ => "info",
         };
-        let message = if latest.status == "failed" {
-            format!("Backup '{}' failed", repo.name)
-        } else {
-            format!("Backup '{}' completed", repo.name)
+        let message = match latest.status.as_str() {
+            "failed" => format!("Backup '{}' failed", repo.name),
+            "cancelled" => format!("Backup '{}' was cancelled", repo.name),
+            _ => format!("Backup '{}' completed", repo.name),
         };
         notify(
             state,
@@ -285,6 +390,47 @@ pub(crate) async fn notify(
     category: &str,
     source: &str,
 ) {
+    notify_with_pool(
+        state.db.pool(),
+        event_id,
+        title,
+        message,
+        severity,
+        category,
+        source,
+    )
+    .await;
+}
+
+/// [`notify`] for modules that hold the database pool but not `AppState`
+/// (the antivirus scan, the cache mover, the ransomware watcher, the database
+/// snapshot loop). Same event toggles, threshold and external channels — it
+/// used to be a second, silent path that bypassed all of them.
+/// In-app destination for an event, so the bell row can open the screen that
+/// explains it instead of leaving the operator to find the app by hand.
+fn link_for_event(event_id: &str) -> Option<&'static str> {
+    match event_id {
+        id if id.starts_with("backup.") => Some("app:backup"),
+        id if id.starts_with("health.") => Some("app:health"),
+        "antivirus.scans" | "ups.alerts" | "certificate.issued" | "certificate.renewal_failed" => {
+            Some("app:settings")
+        }
+        "cache.jobs" | "snapshot.schedules" => Some("app:storage"),
+        "tasks.failures" => Some("app:tasks"),
+        "app.updates" => Some("app:docker"),
+        _ => None,
+    }
+}
+
+pub(crate) async fn notify_with_pool(
+    pool: Arc<sqlx::SqlitePool>,
+    event_id: &str,
+    title: &str,
+    message: &str,
+    severity: &str,
+    category: &str,
+    source: &str,
+) {
     let settings_snapshot = NOTIFICATION_SETTINGS.read().clone();
     if !crate::notification_events::is_event_enabled(
         event_id,
@@ -294,9 +440,16 @@ pub(crate) async fn notify(
         return;
     }
 
-    let repo = NotificationRepository::new(state.db.pool());
+    let repo = NotificationRepository::new(pool.clone());
     let notification = match repo
-        .create(title, message, severity, category, source)
+        .create_linked(
+            title,
+            message,
+            severity,
+            category,
+            source,
+            link_for_event(event_id),
+        )
         .await
     {
         Ok(notification) => notification,
@@ -333,8 +486,8 @@ pub(crate) async fn notify(
             severity,
             &notification.id,
         );
-        let pool = state.db.pool();
-        tokio::spawn(async move { crate::web_push::dispatch(pool, payload).await });
+        let push_pool = pool.clone();
+        tokio::spawn(async move { crate::web_push::dispatch(push_pool, payload).await });
     }
 
     if settings.enable_alerts.unwrap_or(false) && settings.smtp_enabled.unwrap_or(false) {
@@ -370,11 +523,17 @@ pub(crate) async fn notify(
     // SMS sits beside email and the webhook, under the same threshold gate: a
     // muted event returned earlier, and a severity below the threshold never
     // reaches any channel.
-    if let Some(sms) = &settings.sms {
-        dispatch_sms(sms, severity, title, message).await;
+    // `enable_alerts` is the master switch for the external channels (the
+    // in-app row and Web Push stay). SMS and the webhook used to fire even
+    // when it was off, contradicting Settings and the guide.
+    let alerts_enabled = settings.enable_alerts.unwrap_or(false);
+    if alerts_enabled {
+        if let Some(sms) = &settings.sms {
+            dispatch_sms(sms, severity, title, message).await;
+        }
     }
 
-    if settings.webhook_enabled.unwrap_or(false) {
+    if alerts_enabled && settings.webhook_enabled.unwrap_or(false) {
         if let Some(url) = &settings.webhook_url {
             // ROADMAP 13.5: re-validate at dispatch. A URL persisted before
             // save-time validation existed (or hand-edited into the file) must

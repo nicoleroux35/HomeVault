@@ -144,8 +144,15 @@ external prop APIs, no call site needed updating.
   `app.css` (`@theme inline` + `:root`), and the generated
   `lib/components/ui/` primitives (see the inventory below). `lib/utils.ts` exports
   `cn()` (clsx + tailwind-merge) and the `WithElementRef` / `WithoutChildren*`
-  type helpers. `tw-animate-css` supplies the `animate-in/out` utilities the
-  dialog/select/tooltip use.
+  type helpers. `cn()` wraps **`extendTailwindMerge`**, not plain `twMerge`:
+  the product's own text scales (`text-c-*` compact chrome, `text-t-*` role
+  ladder, `text-micro`, `text-md`) are registered as the `font-size` group, so
+  a later size no longer swallows an earlier `text-white` as if it were a
+  colour. Without that registration `cn(primaryBtn, …)` dropped `text-white`
+  from every primary button and rendered ink on `--hv-primary` (3.12:1, an axe
+  `color-contrast` failure frozen in the baseline until 2026-11-21; white on
+  the shipped `#2E72C9` is 4.81:1). `tw-animate-css` supplies the
+  `animate-in/out` utilities the dialog/select/tooltip use.
 - **Primitive set (v2 refresh, 2026-11-10):** the missing registry primitives
   were added: `card`, `tabs`, `tooltip`, `dropdown-menu`, `popover`,
   `progress`, `separator`, `sheet`, `scroll-area`, `slider`, `textarea`,
@@ -230,9 +237,13 @@ library):**
   credentials → 2FA flow, modal error handling, recovery-code reset) is
   unchanged. Visuals: the desktop's own canvas gradient
   (`--hv-login-bg-gradient`, an alias of `--hv-desktop-bg`) with two blurred
-  orbs, a live 24 h clock (`hour12: false`), and a 380 px
-  white card with a gradient logo tile, brand title + version + step label,
-  gateway fields, the remember-me `<Toggle>`, the forgot-password link, a primary
+  orbs, a live 24 h clock (`hour12: false`) in the desktop topbar's mono /
+  tabular (`data-numeric`) / semibold voice with a sentence-case callout date,
+  and a 380 px
+  white card with a gradient logo tile, a title-1 brand `<h1>` over a
+  body-size sentence-case step subtitle (standardized spacing from the
+  `--hv-*` scale), gateway fields, the remember-me checkbox (shared primitive
+  inside a 44px `<label>`), the forgot-password link, a primary
   CTA via `<Button>` + `bg-[image:var(--hv-login-btn-grad)]!`, and a footer.
   The 2FA step adds a step-progress indicator, 6 code boxes (44×52 px,
   brand-tinted `--hv-login-accent-soft` filled state), a 30 s TOTP countdown
@@ -250,7 +261,7 @@ library):**
   trailing-`!` modifiers as belt-and-braces and live on the **wrapper** div
   (`textInputClass` / `fieldWrapperClass` constants) — the inner inputs are
   transparent and borderless. **Verified live in a real browser**: form-submit chain, 2FA
-  autofocus + auto-advance, remember-me switch, forgot/recovery flow, tab
+  autofocus + auto-advance, remember-me checkbox, forgot/recovery flow, tab
   order (username → password → toggle → remember → forgot → submit), and
   responsive fit down to 360 px. All `login-*` testids are unchanged, so
   `tests/e2e/login/login.spec.ts` covers the new screen as-is.

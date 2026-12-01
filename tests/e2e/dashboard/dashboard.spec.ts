@@ -119,6 +119,23 @@ function win(page: Page) {
   return page.locator('[data-testid="dashboard-page"]');
 }
 
+/**
+ * Wait for the app-usage card to resolve its own first poll.
+ *
+ * `openDashboard` only waits for the page shell; the card then fetches
+ * `/docker/containers?stats=true` and `server-details` on its own. Counting
+ * its rows before that lands read 0, so the old
+ * `if ((await rows.count()) === 0) test.skip(…)` silently skipped the three
+ * menu tests on a host that *did* have running apps.
+ */
+async function settleUsageCard(page: Page) {
+  const empty = win(page).locator('[data-testid="dashboard-usage-empty"]');
+  const list = win(page).locator('[data-testid="dashboard-usage-list"]');
+  await expect
+    .poll(async () => (await empty.count()) + (await list.count()), { timeout: 25_000 })
+    .toBeGreaterThan(0);
+}
+
 let adminTokens: Tokens;
 
 test.beforeAll(async ({ playwright }) => {
@@ -263,6 +280,7 @@ test.describe('2 — Data cards', () => {
 
   test('2.7 — each running app row shows a stable colour chip and a menu trigger', async ({ page }) => {
     await openDashboard(page, adminTokens);
+    await settleUsageCard(page);
     const rows = win(page).locator('[data-testid="dashboard-usage-row"]');
     if ((await rows.count()) === 0) test.skip(true, 'no running app on this host');
     const first = rows.first();
@@ -300,6 +318,28 @@ test.describe('2 — Data cards', () => {
     // …and never the old fabricated "last test 2 · last checked".
     expect(text).not.toMatch(/last test\s+2\b/i);
     expect(text).not.toMatch(/last checked/i);
+  });
+
+  test('2.11 — a refused app-usage request shows an alert, not the "no app" empty state', async ({
+    page,
+  }) => {
+    // `api.get*` resolves `{ success: false }` on an HTTP refusal, so the card
+    // used to swallow a 500/403 and fall through to its empty state — telling
+    // the admin nothing is running while the endpoint was simply failing.
+    await page.route('**/api/docker/containers?stats=true*', (route) =>
+      route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: false, message: 'Docker refused the stats call' }),
+      }),
+    );
+    await openDashboard(page, adminTokens);
+    const card = win(page).locator('[data-testid="dashboard-usage-card"]');
+    await expect(card.locator('[data-testid="dashboard-usage-error"]')).toBeVisible({ timeout: 25_000 });
+    await expect(card.locator('[data-testid="dashboard-usage-error"]')).toContainText(
+      'Docker refused the stats call',
+    );
+    await expect(card.locator('[data-testid="dashboard-usage-empty"]')).toHaveCount(0);
   });
 
   test('2.10 — the OS card shows no fabricated "UP TO DATE" badge', async ({ page }) => {
@@ -346,6 +386,7 @@ test.describe('3 — Interactions', () => {
 
   test('3.4 — opening an app action menu freezes the list (no reorder under the cursor)', async ({ page }) => {
     await openDashboard(page, adminTokens);
+    await settleUsageCard(page);
     const rows = win(page).locator('[data-testid="dashboard-usage-row"]');
     if ((await rows.count()) === 0) test.skip(true, 'no running app on this host');
     const namesBefore = await rows.locator('div.text-c-base').allInnerTexts();
@@ -363,6 +404,7 @@ test.describe('3 — Interactions', () => {
 
   test('3.5 — the menu offers restart, stop and uninstall, and never fires on open', async ({ page }) => {
     await openDashboard(page, adminTokens);
+    await settleUsageCard(page);
     const rows = win(page).locator('[data-testid="dashboard-usage-row"]');
     if ((await rows.count()) === 0) test.skip(true, 'no running app on this host');
     let mutated = false;
@@ -407,6 +449,77 @@ test.describe('3 — Interactions', () => {
       document.dispatchEvent(new Event('visibilitychange'));
     });
     await expect.poll(() => polls, { timeout: 8000 }).toBeGreaterThan(0);
+  });
+
+  test('3.7 — Escape and a click elsewhere close the app menu and resume polling', async ({ page }) => {
+    // A `role="menu"` that only its trigger can close leaves the user with a
+    // stuck menu — and an open menu pauses the poll, so the card silently
+    // stopped updating until the same trigger was clicked a second time.
+    await openDashboard(page, adminTokens);
+    await settleUsageCard(page);
+    const rows = win(page).locator('[data-testid="dashboard-usage-row"]');
+    if ((await rows.count()) === 0) test.skip(true, 'no running app on this host');
+    const menu = win(page).locator('[data-testid="dashboard-usage-menu"]');
+    const trigger = rows.first().locator('[data-testid="dashboard-usage-menu-btn"]');
+
+    // Opening moves focus into the menu (WAI-ARIA menu-button pattern).
+    await trigger.click();
+    await expect(menu).toBeVisible();
+    await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    await expect(menu.locator('[role="menuitem"]').first()).toBeFocused();
+
+    // ArrowDown / ArrowUp walk the items.
+    await page.keyboard.press('ArrowDown');
+    await expect(menu.locator('[role="menuitem"]').nth(1)).toBeFocused();
+    await page.keyboard.press('ArrowUp');
+    await expect(menu.locator('[role="menuitem"]').first()).toBeFocused();
+
+    // Escape closes it and returns focus to the trigger.
+    await page.keyboard.press('Escape');
+    await expect(menu).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+
+    // A press anywhere else closes it too.
+    await trigger.click();
+    await expect(menu).toBeVisible();
+    await win(page).locator('[data-testid="dashboard-gauge-score"]').click();
+    await expect(menu).toHaveCount(0);
+
+    // …and the poll the open menu froze resumes within one interval.
+    let polls = 0;
+    page.on('request', (r) => {
+      if (r.url().includes('/api/dashboard/server-details')) polls++;
+    });
+    await expect.poll(() => polls, { timeout: 15_000 }).toBeGreaterThan(0);
+  });
+
+  test('3.8 — a refused app action says so in the card, not only in the console', async ({ page }) => {
+    // `api.put` resolves with `{ success: false, error }` on an HTTP refusal
+    // (it only throws on a transport error), so an action that merely awaited
+    // it never set `actionError`: a restart on a container that had just been
+    // removed did nothing visible at all.
+    await openDashboard(page, adminTokens);
+    await settleUsageCard(page);
+    const rows = win(page).locator('[data-testid="dashboard-usage-row"]');
+    if ((await rows.count()) === 0) test.skip(true, 'no running app on this host');
+
+    await page.route('**/api/docker/containers/*/restart', (route) =>
+      route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: false, error: 'Docker refused the restart' }),
+      }),
+    );
+    await rows.first().locator('[data-testid="dashboard-usage-menu-btn"]').click();
+    await expect(win(page).locator('[data-testid="dashboard-usage-menu"]')).toBeVisible();
+    await win(page).locator('[data-testid="dashboard-usage-menu"] [role="menuitem"]').first().click();
+
+    const alert = win(page).locator('[data-testid="dashboard-usage-card"] [role="alert"]');
+    await expect(alert).toBeVisible();
+    await expect(alert).toContainText('Docker refused the restart');
+    // The menu is gone and nothing was mutated.
+    await expect(win(page).locator('[data-testid="dashboard-usage-menu"]')).toHaveCount(0);
   });
 });
 
@@ -734,6 +847,27 @@ test.describe('11 — Edge cases', () => {
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     }
     await expect(win(page).locator('[data-testid="dashboard-stats-grid"]')).toBeVisible();
+  });
+
+  test('11.4 — a failing server-details call surfaces an alert instead of silent zeros', async ({
+    page,
+  }) => {
+    // The old code only set its error in a `catch`, which never fires: the API
+    // client resolves `{ success: false }`. A 500 therefore rendered 0 % CPU,
+    // 0 % RAM and "—" everywhere as if the host had reported those numbers.
+    await page.route('**/api/dashboard/server-details*', (route) =>
+      route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: false, message: 'The probe timed out' }),
+      }),
+    );
+    await openDashboard(page, adminTokens);
+    const alert = win(page).locator('[data-testid="dashboard-error"]');
+    await expect(alert).toBeVisible({ timeout: 25_000 });
+    await expect(alert).toContainText('The probe timed out');
+    // Never a raw i18n key.
+    await expect(alert).not.toContainText(/dashboard\./);
   });
 
   test('11.3 — leaving and returning to the Dashboard restarts polling cleanly', async ({ page }) => {

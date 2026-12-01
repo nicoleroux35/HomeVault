@@ -514,3 +514,108 @@ async fn test_pause_and_resume_toggle_the_saved_policy() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["apply"]["applied"], json!(false));
 }
+
+// ---------------------------------------------------------------------------
+// Honest status (2026-11-27)
+// ---------------------------------------------------------------------------
+
+/// `shaping` must describe the kernel, not the policy.
+///
+/// Live defect: an interface that vanished between selection and save made the
+/// apply fail while the payload still answered `shaping: true` — the card
+/// claimed shaping was active right next to "The policy could not be applied".
+/// The test uses an interface that cannot exist, so no `tc` command succeeds
+/// and nothing on the test host is touched.
+#[tokio::test]
+async fn test_state_reports_the_kernel_not_the_policy() {
+    let h = setup().await;
+    let (mut router, admin, _) = signed_in(&h).await;
+
+    // A policy the app wants to shape, on an interface that does not exist.
+    let wanted = json!({
+        "enabled": true,
+        "interface": "hvtestnone0",
+        "paused": false,
+        "services": [{"service": "smb", "rate_kbps": 1000}],
+        "schedule": []
+    });
+    let (status, body) = send(
+        &mut router,
+        Method::PUT,
+        "/api/network/traffic-control",
+        Some(&admin),
+        Some(wanted),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["data"]["state"]["wanted"], true,
+        "the policy still wants shaping: {body}"
+    );
+    assert_eq!(
+        body["data"]["state"]["shaping"], false,
+        "no queue exists on that interface, so shaping must be false: {body}"
+    );
+    assert_eq!(
+        body["data"]["state"]["reason_code"], "apply_failed",
+        "the screen needs a reason it can localise: {body}"
+    );
+
+    // And a plain read reports the same thing, without re-applying.
+    let (_, body) = send(
+        &mut router,
+        Method::GET,
+        "/api/network/traffic-control",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(body["data"]["state"]["shaping"], false, "{body}");
+    assert_eq!(body["data"]["state"]["wanted"], true, "{body}");
+}
+
+/// The interface picker puts the default-route interface first.
+///
+/// Live defect: a Docker host lists one `veth*` per container, and the real
+/// uplink came last — an admin had to scroll past eight container peers to
+/// find the interface the NAS sends through.
+#[tokio::test]
+async fn test_interface_list_starts_with_the_default_route_interface() {
+    let h = setup().await;
+    let (mut router, admin, _) = signed_in(&h).await;
+    let (_, body) = send(
+        &mut router,
+        Method::GET,
+        "/api/network/traffic-control",
+        Some(&admin),
+        None,
+    )
+    .await;
+
+    let listed: Vec<String> = body["data"]["interfaces"]
+        .as_array()
+        .expect("interfaces array")
+        .iter()
+        .map(|i| i["name"].as_str().unwrap_or_default().to_string())
+        .collect();
+    let primary = homevault::network::default_route_interface();
+    if let Some(primary) = primary {
+        assert_eq!(
+            listed.first().map(String::as_str),
+            Some(primary.as_str()),
+            "the default-route interface must be offered first: {listed:?}"
+        );
+    }
+    // Whatever the host, a container peer never precedes an addressable one.
+    let first_addressed = listed
+        .iter()
+        .position(|n| !n.starts_with("veth") && n != "lo")
+        .unwrap_or(0);
+    let last_veth = listed.iter().rposition(|n| n.starts_with("veth"));
+    if let Some(last_veth) = last_veth {
+        assert!(
+            first_addressed <= last_veth || listed[first_addressed].starts_with("veth"),
+            "container peers must sort after the real interfaces: {listed:?}"
+        );
+    }
+}

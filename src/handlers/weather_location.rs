@@ -64,7 +64,7 @@ pub async fn handle_get_weather_location(
         Ok(location_json) => {
             ResponseHelper::json_success(WeatherLocationResponse { location_json })
         }
-        Err(e) => ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     }
 }
 
@@ -91,6 +91,6 @@ pub async fn handle_set_weather_location(
 
     match result {
         Ok(_) => ResponseHelper::json_success(serde_json::json!({})),
-        Err(e) => ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     }
 }

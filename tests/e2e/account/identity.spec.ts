@@ -331,6 +331,24 @@ test.describe('2 — Rescue e-mail', () => {
     expect(res.ok()).toBeFalsy();
     expect((await rescueState(sharedCtx, readOnly)).configured).toBe(false);
   });
+
+  test('2.6 — a delivery failure is one actionable sentence, not the mailer internals', async ({
+    page,
+  }) => {
+    await gotoAccount(page, readOnly);
+    await acc(page).locator('[data-testid="rescue-email"]').fill('readonly@example.com');
+    await acc(page).locator('[data-testid="rescue-send"]').click();
+
+    const err = acc(page).locator('[data-testid="rescue-err"]');
+    await expect(err).toBeVisible({ timeout: 15_000 });
+    // The backend's transport text ("Send error: msmtp not found: No such file
+    // or directory (os error 2)") names a binary and a kernel errno: it stays
+    // in the server log. The card says what to do next, in the UI language.
+    await expect(err).not.toContainText(/os error|msmtp|No such file/i);
+    await expect(err).toContainText(/e-?mail/i);
+    // A failed send is not a pending code: the code field must not appear.
+    await expect(acc(page).locator('[data-testid="rescue-pending"]')).toHaveCount(0);
+  });
 });
 
 // ===========================================================================

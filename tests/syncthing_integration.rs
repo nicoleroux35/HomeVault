@@ -247,7 +247,12 @@ async fn send(
 
 fn denied(body: &Value, fragment: &str) {
     assert_eq!(body["success"], false, "expected denied, got {body}");
-    let err = body["error"].as_str().unwrap_or_default();
+    // `message` is the canonical envelope field (docs/guides/errors.md); a few
+    // older handlers still answer `error`, and the UI reads both in that order.
+    let err = body["message"]
+        .as_str()
+        .or_else(|| body["error"].as_str())
+        .unwrap_or_default();
     assert!(
         err.contains(fragment),
         "error {err:?} should contain {fragment:?}"
@@ -369,6 +374,57 @@ async fn test_pause_resume_scan_reject_missing_field_with_422() {
     }
 }
 
+/// A missing daemon is the same answer on **every** command endpoint.
+///
+/// `scan` and `config` already answered `503` ("Syncthing is not installed or
+/// not running on this server") while `pause` and `resume` still answered
+/// `200 {success:false}`, so a caller could not tell "install Syncthing" from
+/// "this request was wrong" for two of the four — the VPN screen's own
+/// "no unexplained 4xx/5xx" gate and the mobile client both read the status.
+#[tokio::test]
+async fn test_pause_resume_scan_agree_on_a_missing_daemon() {
+    let (state, _tmp, _g) = setup_state().await;
+    create_test_user(&state, "admin1", "Password123!", 2).await;
+    let mut router = syncthing_router(state);
+    let token = login(&mut router, "admin1", "Password123!").await;
+
+    // The assertion only makes sense when *no* daemon is listening at all.
+    // `/status` cannot answer that question: it reports `available:false` as
+    // soon as its authenticated ping fails, which is also what a perfectly
+    // reachable daemon does when its API key is wrong or unreadable (a real
+    // Syncthing answers `403 CSRF Error`, one of these tests' own cases). So
+    // probe the port directly — anything listening there means a daemon exists
+    // and the 503 path is genuinely unreachable from this host.
+    let daemon_listening = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], 8384)),
+        std::time::Duration::from_millis(500),
+    )
+    .is_ok();
+    if daemon_listening {
+        eprintln!("skipping: something is listening on 127.0.0.1:8384");
+        return;
+    }
+
+    for (uri, body) in [
+        ("/api/syncthing/pause", json!({"device": "AAAA-BBBB"})),
+        ("/api/syncthing/resume", json!({"device": "AAAA-BBBB"})),
+        ("/api/syncthing/scan", json!({"folder": "default"})),
+    ] {
+        let (status, resp) = send(&mut router, Method::POST, uri, Some(&token), Some(body)).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{uri} must name the missing daemon, not answer a bare success:false: {resp}"
+        );
+        assert_eq!(resp["success"], json!(false), "{uri}");
+        let message = resp["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("not installed or not running"),
+            "{uri}: {resp}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. The API key read from config.xml (ROADMAP 18.2)
 // ---------------------------------------------------------------------------
@@ -415,7 +471,13 @@ async fn test_malformed_api_key_is_a_named_error_not_a_panic() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "module convention: 200 + envelope");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a key that cannot be sent is a refusal, not a 200 envelope: the \
+         2026-11-20 error-matrix pass moved `json_error` to 400 repo-wide, and \
+         the Syncthing screen keys off the message, not the status"
+    );
     denied(&body, "not a valid HTTP header value");
     denied(&body, "Syncthing API key");
 

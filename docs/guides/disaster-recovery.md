@@ -14,6 +14,7 @@ of the secrets table.
 | **Replication** | a second copy of each dataset, on another disk or another machine | nothing, if the destination is a different machine | [Replication](./replication.md) |
 | **Backup destination** | `restic` repositories another machine pushed here | nothing, until the quota revokes that machine | [Backup destination](./backup-target.md) |
 | **Restic backups** | files, deduplicated and encrypted, on whatever repository you configured | nothing, if the repository is off-box | [Backups (restic)](./backup-restic.md) |
+| **Off-machine export** | the database, settings and generated configuration, pushed to a remote restic repository on a schedule | nothing about user files | Settings → System → Off-machine backup (this guide) |
 
 The rule that matters: **a copy on the same disk is not a backup.** Snapshots
 answer "I deleted the wrong folder"; replication and restic answer "the pool is
@@ -97,6 +98,30 @@ This reduces the blast radius; it does not replace an **off-machine** copy. A
 system-disk loss still needs a configuration archive plus a data backup that
 are not on the failed machine — that is the bare-metal rebuild below.
 
+
+## Off-machine export (FIAB-04, 2026-11-19)
+
+The configuration backup above is **manual** unless you export it somewhere
+else. Settings → System → **Off-machine backup** closes that gap: every N hours
+it builds the same archive as *Full configuration backup* (without credentials),
+pushes it to a **remote** restic repository, and records the last result.
+
+- The destination must be remote (`rest:`, `sftp:`, `s3:`, `rclone:`, …). A
+  local path is refused, because it would not survive the system disk.
+- The schedule is explicit (`1`–`168` hours); **Export now** runs one
+  immediately.
+- The card shows the last successful export, the destination, and a warning
+  when the only copy is still local, when the last run failed, or when the
+  export is overdue. Once the export is enabled, the scheduler raises one
+  notification per day while it fails or is overdue; a disabled export is
+  reported on the card, not as a daily notification.
+- To restore, use the archive like any other restic snapshot
+  (`restic snapshots`, `restic restore`) or download the archive through the
+  configuration-backup card and follow Scenario 4.
+
+The copy is only as good as the remote repository's own protection: keep its
+password somewhere else than the appliance, and verify it with `restic check`.
+
 ## Scenario 4 — bare-metal rebuild on new hardware
 
 1. **Install HomeVault** on the new machine (`installer/install.sh`, or the
@@ -154,6 +179,31 @@ API: `GET/POST /api/settings/backup/restore-drill` (admin; optional
 This proves the **local recovery chain**. It does not prove that the data
 volumes themselves are on a surviving medium — that is the restic/replication
 check, and the quarterly rehearsal below.
+
+### Offline drill (fresh install, no session)
+
+On a bare-metal rebuild the Settings route is not reachable yet: there is a
+fresh install and no admin session. The same drill runs from the command line
+against the data directory a restore would use:
+
+```bash
+# against the live data directory (read-only, writes nothing)
+sudo homevault --restore-drill --data-dir /var/lib/homevault
+# encrypted configuration archive: passphrase from the environment, never argv
+sudo HV_BACKUP_PASSPHRASE=… homevault --restore-drill --data-dir /var/lib/homevault
+```
+
+It prints the same JSON report, exits `0` only when the report says
+`"ready": true`, and opens the database **read-only**, so it can run before
+`homevault.service` is started. `scripts/bare-metal-restore.sh` wraps it and
+prints the scenario-4 checklist with the verdict and elapsed time, which is the
+number the RTO grid needs. `--plan` prints the binary and paths without running
+the drill.
+
+The CLI also covers the case where the data directory was copied from the
+failed machine and is read-only for the service account: only the report is
+written to stdout, never to the data directory.
+
 
 ## Rehearsing it
 

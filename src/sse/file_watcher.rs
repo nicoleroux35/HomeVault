@@ -51,6 +51,33 @@ pub struct FileChangeEvent {
     pub paths: Vec<String>,
 }
 
+/// Whether an event changes an entry shown by a non-recursive directory watch.
+///
+/// `notify` watches one directory, so its events name that directory's direct
+/// children. A plain `starts_with` prefix is too broad: every absolute path
+/// starts with `/`, so a client browsing the root received mutations from all
+/// other watched directories and re-listed `/` continuously. Compare path
+/// components through `Path::parent()` instead.
+pub fn event_is_relevant(change: &FileChangeEvent, watch_root: &Path) -> bool {
+    change.paths.iter().any(|path| {
+        let path = Path::new(path);
+        path == watch_root || path.parent() == Some(watch_root)
+    })
+}
+
+/// The mutation kinds that can change a directory listing. Read/open events
+/// are deliberately excluded: listing a directory opens it, so relaying those
+/// events makes the SSE refresh trigger another listing indefinitely.
+fn change_kind(kind: EventKind) -> Option<&'static str> {
+    match kind {
+        EventKind::Create(_) => Some("create"),
+        EventKind::Modify(_) => Some("modify"),
+        EventKind::Remove(_) => Some("remove"),
+        EventKind::Access(_) => None,
+        _ => None,
+    }
+}
+
 /// Global broadcast channel every `/api/explorer/watch` SSE connection
 /// subscribes to.
 pub static FILE_CHANGE_BUS: LazyLock<broadcast::Sender<FileChangeEvent>> =
@@ -143,19 +170,18 @@ impl WatcherState {
                 tokio::spawn(async move {
                     while let Some(result) = rx.recv().await {
                         if let Ok(event) = result {
-                            let kind = match event.kind {
-                                EventKind::Create(_) => "create".into(),
-                                EventKind::Modify(_) => "modify".into(),
-                                EventKind::Remove(_) => "remove".into(),
-                                EventKind::Access(_) => "access".into(),
-                                _ => "other".into(),
+                            let Some(kind) = change_kind(event.kind) else {
+                                continue;
                             };
                             let paths: Vec<String> = event
                                 .paths
                                 .iter()
                                 .map(|p| p.to_string_lossy().into_owned())
                                 .collect();
-                            let _ = bus.send(FileChangeEvent { kind, paths });
+                            let _ = bus.send(FileChangeEvent {
+                                kind: kind.into(),
+                                paths,
+                            });
                         }
                     }
                 });
@@ -251,5 +277,68 @@ mod tests {
         assert_eq!(consume_ticket("not-a-real-ticket", "/etc"), None);
         assert_eq!(consume_ticket("", "/etc"), None);
         assert!(!issue_ticket("dave", "/tmp").is_empty());
+    }
+
+    fn change(paths: &[&str]) -> FileChangeEvent {
+        FileChangeEvent {
+            kind: "create".into(),
+            paths: paths.iter().map(|path| (*path).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn read_open_events_never_become_listing_change_events() {
+        use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind};
+        assert_eq!(
+            change_kind(EventKind::Access(AccessKind::Open(AccessMode::Read))),
+            None
+        );
+        assert_eq!(
+            change_kind(EventKind::Access(AccessKind::Close(AccessMode::Read))),
+            None
+        );
+        assert_eq!(change_kind(EventKind::Any), None);
+        assert_eq!(
+            change_kind(EventKind::Create(CreateKind::Any)),
+            Some("create")
+        );
+        assert_eq!(
+            change_kind(EventKind::Modify(ModifyKind::Any)),
+            Some("modify")
+        );
+        assert_eq!(
+            change_kind(EventKind::Remove(RemoveKind::Any)),
+            Some("remove")
+        );
+    }
+
+    #[test]
+    fn non_recursive_watch_accepts_only_direct_children() {
+        let root = Path::new("/tmp/work");
+        assert!(event_is_relevant(&change(&["/tmp/work/new.txt"]), root));
+        assert!(event_is_relevant(&change(&["/tmp/work/subdir"]), root));
+        assert!(!event_is_relevant(
+            &change(&["/tmp/work/subdir/deep.txt"]),
+            root
+        ));
+        assert!(!event_is_relevant(
+            &change(&["/tmp/workshop/new.txt"]),
+            root
+        ));
+    }
+
+    #[test]
+    fn root_watch_does_not_receive_every_descendant_mutation() {
+        let root = Path::new("/");
+        assert!(event_is_relevant(&change(&["/tmp"]), root));
+        assert!(event_is_relevant(&change(&["/mnt"]), root));
+        assert!(!event_is_relevant(&change(&["/tmp/work/new.txt"]), root));
+        assert!(!event_is_relevant(&change(&["/home/user/new.txt"]), root));
+    }
+
+    #[test]
+    fn watch_root_itself_is_relevant() {
+        let root = Path::new("/tmp/work");
+        assert!(event_is_relevant(&change(&["/tmp/work"]), root));
     }
 }

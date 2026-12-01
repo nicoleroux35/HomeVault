@@ -39,8 +39,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -188,6 +188,26 @@ pub fn repo_path_for(root: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(root.join(name))
 }
 
+/// Validate the one directory a tenant is allowed to purge. The stored path
+/// must be exactly the derived direct child, and an existing symlink must not
+/// resolve outside the repository root.
+pub fn validate_repo_data_path(root: &Path, name: &str, stored: &str) -> Result<PathBuf, String> {
+    let expected = repo_path_for(root, name)?;
+    if Path::new(stored) != expected {
+        return Err("the stored repository path is not this tenant's directory".to_string());
+    }
+    match std::fs::canonicalize(root) {
+        Ok(canonical_root) => match std::fs::canonicalize(&expected) {
+            Ok(canonical) if canonical.parent() == Some(canonical_root.as_path()) => Ok(expected),
+            Ok(_) => Err("the repository path resolves outside the destination root".to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(expected),
+            Err(error) => Err(format!("cannot validate the repository path: {error}")),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(expected),
+        Err(error) => Err(format!("cannot validate the destination root: {error}")),
+    }
+}
+
 /// Validate a quota in bytes (`0` = unlimited), with a sane ceiling (1 PiB).
 pub fn validate_quota(bytes: i64) -> Result<(), String> {
     if bytes < 0 {
@@ -321,23 +341,33 @@ pub fn quota_percent(used: u64, quota: i64) -> Option<u8> {
 
 /// Total size of every regular file under `root`, without following symlinks.
 ///
-/// A missing directory is `0` (a tenant with no repository yet).
-pub fn dir_size(root: &Path) -> u64 {
-    let mut total = 0u64;
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return 0;
-    };
-    for entry in entries.flatten() {
-        let Ok(metadata) = entry.metadata() else {
-            continue;
+/// A missing directory is `0` (a tenant with no repository yet). Every other
+/// read failure is returned: treating an unreadable repository as empty would
+/// restore HTTP access to a tenant that may still be over quota.
+pub fn dir_size(root: &Path) -> Result<u64, String> {
+    fn walk(root: &Path, total: &mut u64) -> Result<(), String> {
+        let entries = match std::fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("cannot read {}: {error}", root.display())),
         };
-        if metadata.is_file() {
-            total = total.saturating_add(metadata.len());
-        } else if metadata.is_dir() {
-            total = total.saturating_add(dir_size(&entry.path()));
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| format!("cannot read {}: {error}", root.display()))?;
+            let metadata = std::fs::symlink_metadata(entry.path())
+                .map_err(|error| format!("cannot inspect {}: {error}", entry.path().display()))?;
+            if metadata.is_file() {
+                *total = total.saturating_add(metadata.len());
+            } else if metadata.is_dir() {
+                walk(&entry.path(), total)?;
+            }
         }
+        Ok(())
     }
-    total
+
+    let mut total = 0;
+    walk(root, &mut total)?;
+    Ok(total)
 }
 
 // ---------------------------------------------------------------------------
@@ -356,11 +386,8 @@ pub struct VerifyOutcome {
 impl VerifyOutcome {
     fn summary(&self) -> String {
         match &self.restored {
-            Some(path) => format!(
-                "repository readable: {} snapshot(s), restored {path}",
-                self.snapshots
-            ),
-            None => format!("repository readable: {} snapshot(s)", self.snapshots),
+            Some(path) => format!("repository readable: latest snapshot restored {path}"),
+            None => "repository readable: latest snapshot is present".to_string(),
         }
     }
 }
@@ -379,19 +406,34 @@ pub fn verify_repository(repository: &str, password: &str) -> Result<VerifyOutco
     if !crate::restic::ResticService::is_available() {
         return Err("restic is not installed on this host".to_string());
     }
+    let deadline = Instant::now() + VERIFY_TIMEOUT;
+    let budget = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| "repository verification exceeded its ten-minute ceiling".to_string())
+    };
+
     let mut list = Command::new("restic");
-    list.args(["-r", repository, "snapshots", "--json", "--no-lock"]);
+    list.args([
+        "-r",
+        repository,
+        "snapshots",
+        "--json",
+        "--latest",
+        "1",
+        "--no-lock",
+    ]);
     restic_env(&mut list, password);
-    let listed = run_timed(&mut list, VERIFY_TIMEOUT)
-        .map_err(|e| format!("restic snapshots failed: {e}"))?;
+    let listed =
+        run_timed(&mut list, budget()?).map_err(|e| format!("restic snapshots failed: {e}"))?;
     if !listed.status.success() {
         return Err(format!(
             "the repository could not be read: {}",
             String::from_utf8_lossy(&listed.stderr).trim()
         ));
     }
-    let snapshots_text = String::from_utf8_lossy(&listed.stdout);
-    let snapshots = parse_snapshot_count(&snapshots_text);
+    let snapshots = parse_snapshot_count(&String::from_utf8_lossy(&listed.stdout))?;
 
     let mut check = Command::new("restic");
     check.args([
@@ -401,9 +443,10 @@ pub fn verify_repository(repository: &str, password: &str) -> Result<VerifyOutco
         "--read-data-subset=1%",
         "--no-lock",
     ]);
+    check.stdout(Stdio::null());
     restic_env(&mut check, password);
     let checked =
-        run_timed(&mut check, VERIFY_TIMEOUT).map_err(|e| format!("restic check failed: {e}"))?;
+        run_timed(&mut check, budget()?).map_err(|e| format!("restic check failed: {e}"))?;
     if !checked.status.success() {
         return Err(format!(
             "the repository failed its integrity check: {}",
@@ -411,8 +454,6 @@ pub fn verify_repository(repository: &str, password: &str) -> Result<VerifyOutco
         ));
     }
     if snapshots == 0 {
-        // An empty repository is readable, which is what "no backups yet"
-        // looks like; it is not an error, but it is reported as such.
         let outcome = VerifyOutcome {
             snapshots: 0,
             restored: None,
@@ -428,31 +469,33 @@ pub fn verify_repository(repository: &str, password: &str) -> Result<VerifyOutco
     ls.args(["-r", repository, "ls", "--json", "--no-lock", "latest"]);
     restic_env(&mut ls, password);
     let listed_files =
-        run_timed(&mut ls, VERIFY_TIMEOUT).map_err(|e| format!("restic ls failed: {e}"))?;
+        run_timed(&mut ls, budget()?).map_err(|e| format!("restic ls failed: {e}"))?;
+    if !listed_files.status.success() {
+        return Err(format!(
+            "the repository listing failed: {}",
+            String::from_utf8_lossy(&listed_files.stderr).trim()
+        ));
+    }
+    let paths = parse_file_paths(&String::from_utf8_lossy(&listed_files.stdout));
     let mut restored = None;
-    if listed_files.status.success() {
-        let paths = parse_file_paths(&String::from_utf8_lossy(&listed_files.stdout));
-        if let Some(path) = pick_restore_candidate(&paths) {
-            let mut dump = Command::new("restic");
-            dump.args(["-r", repository, "dump", "--no-lock", "latest", &path]);
-            restic_env(&mut dump, password);
-            match run_timed(&mut dump, VERIFY_TIMEOUT) {
-                Ok(output) if output.status.success() && !output.stdout.is_empty() => {
-                    // Re-hash the bytes the restore produced. restic's own
-                    // content addressing is checked above; this proves the
-                    // file is readable end to end.
-                    let digest = Sha256::digest(&output.stdout);
-                    if digest.iter().all(|b| *b == 0) {
-                        return Err("the restored file hashed to zero bytes".to_string());
-                    }
-                    restored = Some(path);
-                }
-                Ok(_) => {
-                    return Err(format!("the restore of '{path}' produced no data"));
-                }
-                Err(e) => return Err(format!("the restore of '{path}' failed: {e}")),
-            }
+    if let Some(path) = pick_restore_candidate(&paths) {
+        let mut dump = Command::new("restic");
+        dump.args(["-r", repository, "dump", "--no-lock", "latest", &path]);
+        // The check proves restic can read the blob. Sending the file to
+        // /dev/null avoids allocating a multi-gigabyte backup in HomeVault.
+        dump.stdout(Stdio::null());
+        restic_env(&mut dump, password);
+        let dumped = run_timed(&mut dump, budget()?)
+            .map_err(|e| format!("the restore of '{path}' failed: {e}"))?;
+        if !dumped.status.success() {
+            return Err(format!(
+                "the restore of '{path}' failed: {}",
+                String::from_utf8_lossy(&dumped.stderr).trim()
+            ));
         }
+        // A successful zero-byte dump is valid: empty files are real backup
+        // content and must not make verification fail.
+        restored = Some(path);
     }
     let mut outcome = VerifyOutcome {
         snapshots,
@@ -464,10 +507,10 @@ pub fn verify_repository(repository: &str, password: &str) -> Result<VerifyOutco
 }
 
 /// Number of entries in `restic snapshots --json` output.
-pub fn parse_snapshot_count(output: &str) -> u64 {
+pub fn parse_snapshot_count(output: &str) -> Result<u64, String> {
     serde_json::from_str::<Vec<serde_json::Value>>(output)
         .map(|snapshots| snapshots.len() as u64)
-        .unwrap_or(0)
+        .map_err(|error| format!("restic returned malformed snapshot JSON: {error}"))
 }
 
 /// File paths in `restic ls --json latest` output (`type == "file"`).
@@ -501,14 +544,24 @@ pub fn pick_restore_candidate(paths: &[String]) -> Option<String> {
 // Host application
 // ---------------------------------------------------------------------------
 
-fn write_generated(path: &Path, content: &str, mode: u32) -> Result<(), String> {
+fn write_generated(path: &Path, content: &str, mode: u32) -> Result<bool, String> {
     let text = path.to_string_lossy().to_string();
-    match std::fs::write(path, content) {
+    if std::fs::read_to_string(path).ok().as_deref() == Some(content) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+                warn!("backup target: could not set mode {mode:o} on {text}: {e}");
+            }
+        }
+        return Ok(false);
+    }
+    match crate::storage::atomic::AtomicWriter::write(path, content) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+        Err(error) if error.is_permission_denied() => {
             crate::shares::write_file_as_root(&text, content).map_err(|e| e.to_string())?;
         }
-        Err(e) => return Err(format!("cannot write {text}: {e}")),
+        Err(error) => return Err(format!("cannot write {text}: {error}")),
     }
     #[cfg(unix)]
     {
@@ -517,17 +570,75 @@ fn write_generated(path: &Path, content: &str, mode: u32) -> Result<(), String> 
             warn!("backup target: could not set mode {mode:o} on {text}: {e}");
         }
     }
-    Ok(())
+    Ok(true)
+}
+
+fn rest_server_binary() -> PathBuf {
+    let installed = PathBuf::from("/usr/local/bin/rest-server");
+    if installed.is_file() {
+        return installed;
+    }
+    if let Ok(output) = run_timed(
+        Command::new("which").arg("rest-server"),
+        crate::restic::RESTIC_PROBE_TIMEOUT,
+    ) {
+        if output.status.success() {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !path.is_empty() {
+                return PathBuf::from(path);
+            }
+        }
+    }
+    installed
+}
+
+/// In the optional non-root deployment, run the network daemon as the same
+/// unprivileged account as HomeVault. Root deployments keep the proven root
+/// default. Without this, rest-server creates 0700/0600 repository files that
+/// the non-root service cannot measure, verify or purge.
+fn service_identity() -> Option<(String, String)> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let uid = status.lines().find_map(|line| {
+        line.strip_prefix("Uid:")?
+            .split_whitespace()
+            .next()?
+            .parse::<u32>()
+            .ok()
+    })?;
+    if uid == 0 {
+        return None;
+    }
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    let account = passwd.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split(':').collect();
+        (fields.len() >= 4 && fields[2].parse::<u32>().ok() == Some(uid))
+            .then_some((fields[0].to_string(), fields[3].to_string()))
+    })?;
+    let group = std::fs::read_to_string("/etc/group")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let fields: Vec<&str> = line.split(':').collect();
+                (fields.len() >= 3 && fields[2] == account.1).then_some(fields[0].to_string())
+            })
+        })
+        .unwrap_or_else(|| account.1.clone());
+    Some((account.0, group))
 }
 
 /// The systemd unit of the destination role.
 pub fn render_unit(settings: &BackupTargetSettings) -> String {
+    let identity = service_identity()
+        .map(|(user, group)| format!("User={user}\nGroup={group}\n"))
+        .unwrap_or_default();
     format!(
-        "[Unit]\nDescription=HomeVault backup destination (append-only restic repositories)\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/rest-server --path {root} --listen {listen}:{port} --htpasswd-file {auth} --append-only --private-repos\nRestart=on-failure\nRestartSec=5\nNoNewPrivileges=true\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths={root}\n\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=HomeVault backup destination (append-only restic repositories)\nAfter=network.target\nStartLimitBurst=20\nStartLimitIntervalSec=60\n\n[Service]\nType=simple\n{identity}ExecStart={binary} --path {root} --listen {listen}:{port} --htpasswd-file {auth} --append-only --private-repos\nRestart=on-failure\nRestartSec=5\nNoNewPrivileges=true\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths={root}\n\n[Install]\nWantedBy=multi-user.target\n",
         root = repos_root().display(),
         listen = settings.listen,
         port = settings.port,
         auth = auth_path().display(),
+        identity = identity,
+        binary = rest_server_binary().display(),
     )
 }
 
@@ -549,9 +660,19 @@ pub fn save_settings(
         .map_err(|e| format!("cannot create the config dir: {e}"))?;
     std::fs::create_dir_all(repos_root())
         .map_err(|e| format!("cannot create the repository root: {e}"))?;
+    let previous = load_settings();
+    if let Err(error) = apply(settings, tenants) {
+        let _ = apply(&previous, tenants);
+        return Err(error);
+    }
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    write_generated(&settings_path(), &json, 0o600)?;
-    apply(settings, tenants)
+    if let Err(error) = write_generated(&settings_path(), &json, 0o600) {
+        let _ = apply(&previous, tenants);
+        return Err(format!(
+            "cannot persist the backup destination settings: {error}"
+        ));
+    }
+    Ok(())
 }
 
 /// Regenerate the auth file and unit, then bring the daemon in line with
@@ -560,23 +681,28 @@ pub fn apply(settings: &BackupTargetSettings, tenants: &[BackupTenant]) -> Resul
     validate_settings(settings)?;
     std::fs::create_dir_all(config_dir())
         .map_err(|e| format!("cannot create the config dir: {e}"))?;
-    write_generated(&auth_path(), &render_htpasswd(tenants), 0o600)?;
+    let auth_changed = write_generated(&auth_path(), &render_htpasswd(tenants), 0o600)?;
     if overridden() {
         return Ok(());
     }
     let unit_file = format!("/etc/systemd/system/{REST_SERVICE}.service");
-    write_generated(Path::new(&unit_file), &render_unit(settings), 0o644)?;
-    systemctl(&["daemon-reload"])?;
+    let unit_changed = write_generated(Path::new(&unit_file), &render_unit(settings), 0o644)?;
+    if unit_changed {
+        systemctl(&["daemon-reload"])?;
+    }
     if settings.enabled {
         systemctl(&["enable", REST_SERVICE])?;
         if service_active() {
-            systemctl(&["restart", REST_SERVICE])?;
+            if auth_changed || unit_changed {
+                systemctl(&["restart", REST_SERVICE])?;
+            }
         } else {
             systemctl(&["start", REST_SERVICE])?;
         }
+        wait_until_ready(settings)?;
     } else {
-        let _ = systemctl(&["stop", REST_SERVICE]);
-        let _ = systemctl(&["disable", REST_SERVICE]);
+        systemctl(&["stop", REST_SERVICE])?;
+        systemctl(&["disable", REST_SERVICE])?;
     }
     Ok(())
 }
@@ -607,9 +733,33 @@ pub fn service_active() -> bool {
     .unwrap_or(false)
 }
 
+fn wait_until_ready(settings: &BackupTargetSettings) -> Result<(), String> {
+    let host = match settings.listen.as_str() {
+        "0.0.0.0" => "127.0.0.1".to_string(),
+        "::" => "::1".to_string(),
+        other => other.to_string(),
+    };
+    let address = format!("{host}:{}", settings.port)
+        .parse::<std::net::SocketAddr>()
+        .map_err(|e| format!("invalid destination listen address: {e}"))?;
+    for _ in 0..50 {
+        if service_active()
+            && std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(100))
+                .is_ok()
+        {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err(format!(
+        "rest-server did not become ready on {}:{}",
+        host, settings.port
+    ))
+}
+
 /// Whether rest-server is installed (the role degrades to "not available").
 pub fn rest_server_available() -> bool {
-    crate::dependencies::binary_available("rest-server", "/usr/local/bin/rest-server")
+    rest_server_binary().is_file()
 }
 
 /// The `rest:` repository URL a source should point restic at.
@@ -618,6 +768,11 @@ pub fn repository_url(settings: &BackupTargetSettings, host: &str, tenant: &str)
         host.to_string()
     } else {
         settings.listen.clone()
+    };
+    let listen = if listen.contains(':') && !listen.starts_with('[') {
+        format!("[{listen}]")
+    } else {
+        listen.to_string()
     };
     format!("rest:http://{listen}:{}/{tenant}/", settings.port)
 }
@@ -655,10 +810,10 @@ pub fn tenant_json(
 }
 
 /// Per-tenant sizes, keyed by tenant id (the API and the watchdog share it).
-pub fn tenant_usage(tenants: &[BackupTenant]) -> BTreeMap<i64, u64> {
+pub fn tenant_usage(tenants: &[BackupTenant]) -> Result<BTreeMap<i64, u64>, String> {
     tenants
         .iter()
-        .map(|tenant| (tenant.id, dir_size(Path::new(&tenant.repo_path))))
+        .map(|tenant| Ok((tenant.id, dir_size(Path::new(&tenant.repo_path))?)))
         .collect()
 }
 
@@ -714,6 +869,26 @@ mod tests {
         assert!(repo_path_for(root, "/etc").is_err());
     }
 
+    #[test]
+    fn purge_paths_must_be_the_exact_direct_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let expected = repo_path_for(tmp.path(), "family").unwrap();
+        std::fs::create_dir_all(&expected).unwrap();
+        assert_eq!(
+            validate_repo_data_path(tmp.path(), "family", &expected.to_string_lossy()).unwrap(),
+            expected
+        );
+        assert!(validate_repo_data_path(
+            tmp.path(),
+            "family",
+            &tmp.path().join("sibling").to_string_lossy()
+        )
+        .is_err());
+        assert!(
+            validate_repo_data_path(tmp.path(), "family", &tmp.path().to_string_lossy()).is_err()
+        );
+    }
+
     // -----------------------------------------------------------------
     // Tokens
     // -----------------------------------------------------------------
@@ -767,12 +942,15 @@ mod tests {
         std::fs::write(tmp.path().join("a"), b"12345").unwrap();
         std::fs::create_dir_all(tmp.path().join("sub")).unwrap();
         std::fs::write(tmp.path().join("sub").join("b"), b"1234567").unwrap();
-        assert_eq!(dir_size(tmp.path()), 12);
+        assert_eq!(dir_size(tmp.path()).unwrap(), 12);
         // A symlink is not followed and contributes nothing.
         std::os::unix::fs::symlink("/etc/passwd", tmp.path().join("link")).unwrap();
-        assert_eq!(dir_size(tmp.path()), 12);
+        assert_eq!(dir_size(tmp.path()).unwrap(), 12);
         // A missing directory is empty, not an error.
-        assert_eq!(dir_size(&tmp.path().join("missing")), 0);
+        assert_eq!(dir_size(&tmp.path().join("missing")).unwrap(), 0);
+        // A path that exists but is not a directory is a measurement failure,
+        // never an empty repository.
+        assert!(dir_size(&tmp.path().join("a")).is_err());
     }
 
     #[test]
@@ -826,6 +1004,14 @@ mod tests {
             repository_url(&loopback, "nas2.lan", "family"),
             format!("rest:http://127.0.0.1:{DEFAULT_PORT}/family/")
         );
+        let ipv6 = BackupTargetSettings {
+            listen: "::1".to_string(),
+            ..BackupTargetSettings::default()
+        };
+        assert_eq!(
+            repository_url(&ipv6, "nas2.lan", "family"),
+            format!("rest:http://[::1]:{DEFAULT_PORT}/family/")
+        );
     }
 
     #[test]
@@ -849,9 +1035,12 @@ mod tests {
 
     #[test]
     fn restic_json_output_is_parsed_without_panicking() {
-        assert_eq!(parse_snapshot_count("[]"), 0);
-        assert_eq!(parse_snapshot_count(r#"[{"id":"a"},{"id":"b"}]"#), 2);
-        assert_eq!(parse_snapshot_count("not json"), 0);
+        assert_eq!(parse_snapshot_count("[]").unwrap(), 0);
+        assert_eq!(
+            parse_snapshot_count(r#"[{"id":"a"},{"id":"b"}]"#).unwrap(),
+            2
+        );
+        assert!(parse_snapshot_count("not json").is_err());
 
         let ls = "{\"name\":\"data\",\"type\":\"dir\",\"path\":\"/data\"}\n\
                   {\"name\":\"a.txt\",\"type\":\"file\",\"path\":\"/data/a.txt\"}\n\
@@ -877,6 +1066,7 @@ mod tests {
         assert!(unit.contains("--private-repos"), "{unit}");
         assert!(unit.contains("--htpasswd-file"), "{unit}");
         assert!(unit.contains("NoNewPrivileges=true"), "{unit}");
+        assert!(unit.contains("StartLimitBurst=20"), "{unit}");
         assert!(
             unit.contains(&format!("--listen 0.0.0.0:{DEFAULT_PORT}")),
             "{unit}"

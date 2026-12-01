@@ -441,9 +441,19 @@ impl FanControlService {
             .map_err(|e| format!("failed to set PWM duty: {}", e))
     }
 
-    /// Apply fan configuration
-    pub async fn apply_config(config: &FanConfig) -> Result<(), String> {
+    /// Apply fan configuration.
+    ///
+    /// Returns the channels the configuration was applied to. An empty result
+    /// is not a success: it means this host exposes no *writable* `pwmN` file
+    /// (a laptop's firmware-only fan, a `pwmN_enable` with no companion
+    /// `pwmN`, or a kernel driver that refuses writes), and the caller must say
+    /// so rather than answer `{"applied": true}`. That silent success is the
+    /// defect this signature fixes: the endpoint used to report success on a
+    /// machine — this one — where `hwmon3` exposes only `pwm1_enable`, so the
+    /// fan never changed and the card still said it had been applied.
+    pub async fn apply_config(config: &FanConfig) -> Result<Vec<String>, String> {
         let channels = Self::detect_channels().await?;
+        let mut applied = Vec::new();
 
         for channel in &channels {
             // Determine profile for this channel
@@ -489,22 +499,29 @@ impl FanControlService {
                     }
                 }
             }
+
+            applied.push(channel.id.clone());
         }
 
-        Ok(())
+        Ok(applied)
     }
 
-    /// Restore all channels to automatic mode
-    pub async fn restore_auto() -> Result<(), String> {
+    /// Restore all channels to automatic mode.
+    ///
+    /// Returns the channels that were handed back, so an empty list can be
+    /// reported as "nothing to restore" instead of a hollow success.
+    pub async fn restore_auto() -> Result<Vec<String>, String> {
         let channels = Self::detect_channels().await?;
+        let mut restored = Vec::new();
 
         for channel in &channels {
             if channel.supports_auto {
-                let _ = Self::set_pwm_mode(channel, 2).await;
+                Self::set_pwm_mode(channel, 2).await?;
+                restored.push(channel.id.clone());
             }
         }
 
-        Ok(())
+        Ok(restored)
     }
 
     /// Check if system is a laptop (should not control fans)

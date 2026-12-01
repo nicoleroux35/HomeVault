@@ -318,7 +318,10 @@ pub async fn handle_replication_preview(
             "bandwidth_note": replication::bandwidth_note(&job),
             "resumable": true,
         })),
-        Err(e) => ResponseHelper::json_error(format!("The job cannot run: {e}")),
+        Err(e) => ResponseHelper::json_error(format!(
+            "The job cannot run: {}",
+            crate::utils::process::describe_failure(&e.to_string())
+        )),
     }
 }
 
@@ -345,6 +348,13 @@ pub async fn handle_replication_run_now(
             "This host has no ZFS, so a ZFS job cannot run".to_string(),
         );
     }
+    if matches!(job.backend_kind(), Some(ReplicationBackend::Btrfs))
+        && !crate::dependencies::binary_available("btrfs", "/usr/bin/btrfs")
+    {
+        return ResponseHelper::json_error(
+            "This host has no Btrfs, so a Btrfs job cannot run".to_string(),
+        );
+    }
     if matches!(job.destination(), Some(DestinationKind::Ssh))
         && !crate::dependencies::binary_available("ssh", "/usr/bin/ssh")
     {
@@ -361,6 +371,9 @@ pub async fn handle_replication_run_now(
             "snapshot": outcome.snapshot,
             "message": outcome.message,
         })),
-        Err(e) => ResponseHelper::json_error(format!("The replication failed: {e}")),
+        Err(e) => ResponseHelper::json_error(format!(
+            "The replication failed: {}",
+            crate::utils::process::describe_failure(&e.to_string())
+        )),
     }
 }

@@ -105,8 +105,22 @@ pub async fn handle_config_update(
 
     // Apply first, save second: a config the host refused must not become the
     // one a restart would re-apply.
-    if let Err(e) = FanControlService::apply_config(&config).await {
-        return ResponseHelper::json_internal_error(e);
+    let applied = match FanControlService::apply_config(&config).await {
+        Ok(applied) => applied,
+        Err(e) => return ResponseHelper::json_internal_error(e),
+    };
+
+    if applied.is_empty() {
+        // This host exposes no writable `pwmN` file (firmware-only fan, a
+        // `pwmN_enable` with no companion `pwmN`, or a driver that refuses
+        // writes). Reporting `applied: true` here is exactly the bug the card
+        // used to hide: nothing changed, and the admin was told it had. Nothing
+        // is saved either, so a reboot cannot re-apply a profile the host never
+        // accepted.
+        return ResponseHelper::json_error_with_status(
+            axum::http::StatusCode::PRECONDITION_FAILED,
+            "This machine exposes no writable fan channel, so no profile can be applied — its fans are controlled by the firmware or the kernel driver. Nothing was saved.".to_string(),
+        );
     }
 
     if let Err(e) = save_config(&config).await {
@@ -114,10 +128,12 @@ pub async fn handle_config_update(
     }
 
     crate::events::log_event(format!(
-        "Admin '{}' applied the {:?} fan profile",
-        admin, config.profile
+        "Admin '{}' applied the {:?} fan profile to {} channel(s)",
+        admin,
+        config.profile,
+        applied.len()
     ));
-    ResponseHelper::json_success(serde_json::json!({ "applied": true }))
+    ResponseHelper::json_success(serde_json::json!({ "applied": true, "channels": applied }))
 }
 
 /// POST /api/system/fans/restore-auto
@@ -134,9 +150,10 @@ pub async fn handle_restore_auto(
         return ResponseHelper::json_error("Fan control is disabled on laptops".to_string());
     }
 
-    if let Err(e) = FanControlService::restore_auto().await {
-        return ResponseHelper::json_internal_error(e);
-    }
+    let restored = match FanControlService::restore_auto().await {
+        Ok(restored) => restored,
+        Err(e) => return ResponseHelper::json_internal_error(e),
+    };
 
     // The saved profile must follow the host: leaving "Performance" on disk
     // after handing control back to the firmware would re-apply it on reboot.
@@ -147,8 +164,12 @@ pub async fn handle_restore_auto(
         return fail(e);
     }
 
-    crate::events::log_event(format!("Admin '{}' restored automatic fan control", admin));
-    ResponseHelper::json_success(serde_json::json!({ "restored": true }))
+    crate::events::log_event(format!(
+        "Admin '{}' restored automatic fan control on {} channel(s)",
+        admin,
+        restored.len()
+    ));
+    ResponseHelper::json_success(serde_json::json!({ "restored": true, "channels": restored }))
 }
 
 // Response types

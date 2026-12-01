@@ -67,6 +67,7 @@
     name: '',
     address: '',
     username: '',
+    password_hash: '',
     master: false
   });
 
@@ -141,7 +142,12 @@
 
   function addClient() {
     if (!config) return;
-    if (!newClient.name || !newClient.address || !newClient.username) {
+    if (
+      !newClient.name ||
+      !newClient.address ||
+      !newClient.username ||
+      !newClient.password_hash
+    ) {
       notice = { kind: 'error', text: $t('settings.ups_server_clients_hint') };
       return;
     }
@@ -150,15 +156,19 @@
       name: newClient.name,
       address: newClient.address,
       username: newClient.username,
-      // The server seals the password itself (`Argon2`), so the client never
-      // sends one. The field stays in the wire type because the response
-      // carries a hash.
-      password_hash: '',
+      // `upsd` checks this verbatim; the file that holds it is 0640 root:nut.
+      password_hash: newClient.password_hash,
       master: newClient.master ?? false
     };
 
     config.allowed_clients = [...config.allowed_clients, client];
-    newClient = { name: '', address: '', username: '', master: false };
+    newClient = {
+      name: '',
+      address: '',
+      username: '',
+      password_hash: '',
+      master: false
+    };
     showAddClient = false;
   }
 
@@ -351,6 +361,20 @@
                 placeholder="monitor"
                 data-testid="ups-new-username"
               />
+            </div>
+            <div class={settingsRow}>
+              <label class={settingsRowLabel} for="ups-new-password">
+                {$t('settings.ups_server_client_password')}
+              </label>
+              <input
+                id="ups-new-password"
+                type="password"
+                class={settingsInput}
+                bind:value={newClient.password_hash}
+                autocomplete="new-password"
+                data-testid="ups-new-password"
+              />
+              <p class={settingsRowHint}>{$t('settings.ups_server_client_password_hint')}</p>
             </div>
             <div class={settingsRow}>
               <span class={settingsRowLabel} id="ups-new-master-label">

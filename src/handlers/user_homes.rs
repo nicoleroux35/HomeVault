@@ -186,6 +186,32 @@ pub(crate) async fn apply_home_folder(
     let repo = UserHomeRepository::new(state.db.pool());
 
     if enabled {
+        // Validate the picked directory **first**: it is the security gate, and
+        // an invalid path must be refused for what it is even when the account
+        // or the host is not ready (the account guard below would otherwise
+        // mask it with an unrelated message).
+        let picked = custom_path.map(str::trim).filter(|p| !p.is_empty());
+        let picked_validated = match picked {
+            Some(raw) => Some(validate_custom_home_path(raw)?),
+            None => None,
+        };
+
+        // A home folder belongs to a Linux account: it is chowned to the
+        // account's uid and quota-limited per uid. An appliance provisioning
+        // host identities (`HV_HOST_SYNC=1`, the systemd unit) already created
+        // it with the account; a bare dev process did not, and the `id -u`
+        // lookup below then failed — which the create handler only logged
+        // before answering "User created successfully".
+        if crate::host_accounts::host_sync_enabled() {
+            crate::host_accounts::HostAccountService::ensure_linux_account(username)
+                .await
+                .map_err(|e| format!("the Linux account could not be provisioned: {e}"))?;
+        } else if !crate::host_accounts::HostAccountService::exists(username).await {
+            return Err(format!(
+                "'{username}' has no Linux account on this host (host account sync is off), so a home folder cannot be created for it"
+            ));
+        }
+
         // Verify the disk/partition exists
         let partitions = DiskService::list_partitions()
             .await
@@ -196,13 +222,11 @@ pub(crate) async fn apply_home_folder(
         // directory `disk` is stored as NULL — that is the signal the frontend
         // uses to reopen it as a custom folder rather than a disk selection;
         // the quota still runs against the resolved containing `partition`.
-        let picked = custom_path.map(str::trim).filter(|p| !p.is_empty());
         let (home_path, partition, disk_label): (
             String,
             crate::disk::PartitionInfo,
             Option<String>,
-        ) = if let Some(raw) = picked {
-            let home_path = validate_custom_home_path(raw)?;
+        ) = if let Some(home_path) = picked_validated {
             let partition = containing_partition(&home_path, &partitions)
                 .cloned()
                 .ok_or_else(|| {
@@ -544,6 +568,23 @@ fn is_writable_home_filesystem(filesystem: &str) -> bool {
     !matches!(filesystem, "squashfs" | "iso9660" | "erofs")
 }
 
+/// A mount point that can host a home folder: writable filesystem **and** not
+/// inside a system directory.
+///
+/// The filesystem filter alone offered `/boot/efi` (vfat) as a home disk, but
+/// the derived path `<mount>/users/<name>` is refused by
+/// [`validate_custom_home_path`] (`FORBIDDEN_HOME_ROOTS`), so the choice could
+/// never be saved. A picker must not offer a target the server rejects.
+fn is_home_disk_candidate(mount_point: &str, filesystem: &str) -> bool {
+    if !is_writable_home_filesystem(filesystem) {
+        return false;
+    }
+    let mount = mount_point.trim_end_matches('/');
+    FORBIDDEN_HOME_ROOTS
+        .iter()
+        .all(|root| mount != *root && !mount.starts_with(&format!("{}/", root)))
+}
+
 /// Lists all mounted partitions that can be used as user home disks.
 #[axum_macros::debug_handler]
 pub async fn handle_available_home_disks(
@@ -558,7 +599,7 @@ pub async fn handle_available_home_disks(
         Ok(partitions) => {
             let disks: Vec<AvailableHomeDisksResponse> = partitions
                 .into_iter()
-                .filter(|p| is_writable_home_filesystem(&p.filesystem))
+                .filter(|p| is_home_disk_candidate(&p.mount_point, &p.filesystem))
                 .map(|p| AvailableHomeDisksResponse {
                     device: p.device,
                     mount_point: p.mount_point,
@@ -595,6 +636,23 @@ mod tests {
                 "{fs} must never be offered as a home disk"
             );
         }
+    }
+
+    #[test]
+    fn test_home_disk_candidate_skips_system_mounts() {
+        // The picker offered `/boot/efi`, but `<mount>/users/<name>` there is
+        // refused by `validate_custom_home_path`, so the choice could never be
+        // saved.
+        assert!(!is_home_disk_candidate("/boot/efi", "vfat"));
+        assert!(!is_home_disk_candidate("/boot", "ext4"));
+        assert!(!is_home_disk_candidate("/var/lib", "ext4"));
+        // Read-only media stays refused for its filesystem, too.
+        assert!(!is_home_disk_candidate("/media/usb", "squashfs"));
+        // A real data mount, the root filesystem and a trailing slash all stay
+        // offered.
+        assert!(is_home_disk_candidate("/media/nicolas/500GB", "ext4"));
+        assert!(is_home_disk_candidate("/", "ext4"));
+        assert!(is_home_disk_candidate("/srv/data/", "xfs"));
     }
 
     #[test]

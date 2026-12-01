@@ -19,6 +19,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { IconCircleX } from '$lib/icons/lucide';
+  import { translate } from '$lib/stores/i18n';
 
   /** Function that returns a promise resolving to the component module to lazily load */
   export let componentLoader: () => Promise<any>;
@@ -36,7 +37,7 @@
       loading = false;
     } catch (err) {
       console.error('Failed to load component:', err);
-      error = 'Failed to load component';
+      error = translate('common.load_component_failed');
       loading = false;
     }
   });
@@ -45,13 +46,13 @@
 {#if loading}
   <div class="lazy-loading">
     <div class="loading-spinner"></div>
-    <p>Loading {windowTitle}...</p>
+    <p>{translate('common.loading_component', { name: windowTitle })}</p>
   </div>
 {:else if error}
   <div class="lazy-error">
     <IconCircleX size={48} strokeWidth={1.8} />
     <p>{error}</p>
-    <button onclick={() => window.location.reload()}>Reload</button>
+    <button onclick={() => window.location.reload()}>{translate('common.reload')}</button>
   </div>
 {:else if Component}
   <svelte:component this={Component} />

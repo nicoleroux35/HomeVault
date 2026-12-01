@@ -70,17 +70,22 @@
 
   async function load() {
     loading = true;
-    const res = await api.listIsoMounts();
-    if (res.success && res.data) {
-      available = !!res.data.available;
-      mounts = res.data.mounts ?? [];
-    } else {
-      notice = {
-        kind: 'error',
-        text: res.message || res.error || $t('explorer.iso_mount_load_failed')
-      };
+    try {
+      const res = await api.listIsoMounts();
+      if (res.success && res.data) {
+        available = !!res.data.available;
+        mounts = res.data.mounts ?? [];
+      } else {
+        notice = {
+          kind: 'error',
+          text: res.message || res.error || $t('explorer.iso_mount_load_failed')
+        };
+      }
+    } catch {
+      notice = { kind: 'error', text: $t('explorer.iso_mount_load_failed') };
+    } finally {
+      loading = false;
     }
-    loading = false;
   }
 
   async function mountSelected() {

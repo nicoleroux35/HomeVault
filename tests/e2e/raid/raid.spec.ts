@@ -344,6 +344,29 @@ test.describe('2 — Form fields', () => {
     await expect(name).toHaveAttribute('type', 'text');
     await expect(name).toHaveAttribute('placeholder', /.+/);
   });
+
+  test('2.5 — an in-use disk explains itself in the interface language', async ({ page }) => {
+    // The server's `reason` is English prose ("it has 1 child device
+    // (partitions, LUKS, LVM…)") and the row printed it verbatim inside a
+    // French, German or Spanish screen (2026-11-22). A host with no in-use
+    // disk simply has nothing to assert here.
+    await gotoRaid(page, adminTokens, 'fr');
+    await toStep2(page);
+    const inUse = win(page).locator('[data-testid="raid-disk-row"][aria-disabled="true"]');
+    if ((await inUse.count()) === 0) {
+      test.skip(true, 'no in-use disk on this host — nothing to check');
+    }
+    const text = (await inUse.first().innerText()).replace(/\s+/g, ' ');
+    // The English sentences the API emits must never reach a French screen…
+    expect(
+      /it has \d+ child device|it hosts the system|it is mounted at|it carries|it is a member of|it is not reported as free/i.test(
+        text,
+      ),
+      `the in-use reason is still English: ${text}`,
+    ).toBe(false);
+    // …and the reason itself is present, in French.
+    expect(text).toMatch(/périphérique|système|monté|signature|membre|libre/i);
+  });
 });
 
 // ===========================================================================

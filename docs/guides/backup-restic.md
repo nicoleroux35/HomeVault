@@ -21,12 +21,23 @@ single **self-contained** file — restoring one needs neither `-wal` nor `-shm`
 | Service | `src/db_backup.rs` (`DbBackupService`) |
 | Handlers | `src/handlers/db_backup.rs` |
 | Settings | `data/db_backup.json` (`interval_hours`, `retain`) |
+| Durability | `PRAGMA synchronous` is `NORMAL` by default; `HOMEVAULT_SQLITE_FULL_SYNC=1` selects `FULL` (slower writes, last commit survives a power cut). Settings → System → Database snapshots shows the active mode (FIAB-23) |
 
 | Endpoint | Auth | Notes |
 |----------|------|-------|
 | `GET /settings/backup/db` | admin | settings + every snapshot on disk + total size + `last_error` |
 | `PUT /settings/backup/db` | admin | update the interval / retention (applies the new retention immediately) |
 | `POST /settings/backup/db/now` | admin | take a snapshot now |
+
+### Off-machine export (FIAB-04)
+
+Settings → System → **Off-machine backup** builds the full configuration archive
+(database + settings + generated configs, without credentials) and pushes it to
+a remote restic repository every N hours. The destination must be remote; a
+local path is refused. The card reports the last export, the destination and a
+warning while the only copy is local; the scheduler raises one notification per
+day in that state. This is the copy that survives the system disk.
+
 
 Behaviour:
 
@@ -124,7 +135,7 @@ retention in `src/storage/backup_retention_repo.rs`. Wrapper in `src/restic.rs`.
 | Endpoint | Auth | Notes |
 |----------|------|-------|
 | `GET /restic/available`, `/restic/version` | auth | |
-| `GET /restic/repos` | auth | `?include_password=` → admin only when true |
+| `GET /restic/repos` | auth | repository passwords are always redacted; the legacy `include_password` flag cannot enable disclosure |
 | `POST /restic/repos` | admin | create + `restic init` |
 | `GET/PUT/DELETE /restic/repos/{id}` | auth/admin | |
 | `GET /restic/repos/{id}/snapshots\|stats\|jobs` | auth | |
@@ -170,7 +181,19 @@ Both now return immediately:
 - `DELETE /api/progress/{job_id}` really stops the process: the child is
   registered in `ResticService`'s run registry and the cancel hook sends
   **SIGINT** (restic then releases its repository lock), with SIGKILL after 10 s
-  as a watchdog. The job ends `cancelled`, not `failed`.
+  as a watchdog. Cancellation uses the published pid rather than the mutex held
+  by `wait()`, and a cancellation received before spawn prevents the child from
+  launching. The job ends `cancelled`, not `failed`; the floating island exposes
+  the cancel action and settles from SSE or the status endpoint.
+- **The child gets SIGINT back on entry (2026-11-28).** A process started from a
+  non-interactive shell (`nohup`, a systemd unit, `cmd &`) inherits `SIGINT` as
+  `SIG_IGN`, and children keep that disposition across `exec` — so restic never
+  saw the cancel signal and only the 10 s SIGKILL watchdog ended the run, which
+  also skipped restic's lock release. `Tracked::spawn` now resets the handler to
+  `SIG_DFL` through `pre_exec`, so cancellation stays immediate however the
+  service was started. Guard:
+  `restic::tests::test_cancellation_reaches_a_child_while_wait_holds_the_mutex`
+  (it fails when the suite runs in the background, i.e. with `SIGINT` ignored).
 - **One run per repository.** `RepoRunLock` refuses a second backup/restore on
   the same repo with "A backup or restore is already running on this
   repository" instead of letting restic answer "repository is already locked"
@@ -215,8 +238,9 @@ is derived from the repository id — a client-provided path is never used, and
 The call is idempotent: a live mount for the same repository is returned
 unchanged.
 
-- **Read-only is verified, not assumed.** `restic mount` is read-only by
-  design and its `/proc/mounts` entry carries `ro,nosuid,nodev`; the service
+- **Read-only is verified, not assumed.** `restic mount --no-lock` is read-only
+  by design and does not prevent backups/restores while the browser is open;
+  its `/proc/mounts` entry carries `ro,nosuid,nodev`; the service
   parses that entry and tears the mount down if any of the three is missing.
   A mount is only advertised by `GET /restic/mounts` when `/proc/mounts`
   confirms it **and** all three options are present.
@@ -251,15 +275,76 @@ pack. A failure also raises the existing `backup.jobs` notification through the
 scheduled-task failure path. The manual `POST /restic/check` remains available
 for an immediate full or metadata check.
 
+**Manual check.** The manual check records the same three columns when it
+finishes, so the card's **Last check** badge and the **Verify integrity** tile
+leave *Never checked* as soon as the admin clicks it, not only after the next
+scheduled run. A run that is cancelled or fails to start records nothing and
+keeps the previous verdict, because it produced none; the failure reason the
+check reported travels in `last_check_error`.
+
+**A busy repository is not a broken one.** Opening a repository lists its
+snapshots, and that listing holds the restic lock for a moment; pressing
+**Verify integrity** in the same breath used to answer *"Repository check found
+issues: repository is already locked by PID …"* and, through FIAB-14, overwrite
+the previous verdict with a failure. `restic check` now passes
+`--retry-lock=30s`, so an appliance-side read releases the lock and the check
+proceeds. If a long operation (a running backup) still holds it, the API answers
+`The repository is busy: another restic operation is running. Try again in a
+moment.` (`400`, localized by the frontend) and **neither** check records a
+verdict; the scheduled task retries with backoff and leaves the columns alone
+when every attempt was refused for the same reason.
+
+### Reads never take the repository lock (2026-11-30)
+
+A backup takes a **shared** lock, so a listing can run beside it. The lock that
+actually breaks a read is the **exclusive** one taken by
+`forget --prune`/`check`, and HomeVault starts a retention prune *itself* right
+after every successful backup (`restic_scheduler::apply_retention`). While that
+prune runs, a plain `restic snapshots`, `stats`, `diff` or `find` exits with:
+
+```
+unable to create lock in backend: repository is already locked exclusively by PID …
+```
+
+Measured on restic 0.19.1 against a repository with a retention policy: opening
+it, sizing it or pressing **Verify integrity** during its own retention pass
+answered `400`, and — because the snapshot pane cleared itself on a failed read —
+rendered **"No Snapshots — run your first backup"**. A busy repository looked
+like a repository whose backups had vanished.
+
+Two changes, one on each side:
+
+- `ResticService` passes `--no-lock` on every **pure read** (`snapshots`,
+  `stats`, `stats --mode restore-size`, `diff`, `find`); the listing also passes
+  `--retry-lock=20s` so a lock held for another reason is waited out.
+  `--no-lock` is the same mechanism `restic mount` already relies on, and it is
+  safe for these commands for the same reason: they only read the index and pack
+  metadata, `prune` only deletes packs no remaining snapshot references, and a
+  snapshot is written under a temporary name and renamed. The mutating commands
+  keep their lock. Pinned by
+  `restic::tests::test_every_read_only_command_skips_the_repository_lock`.
+- The snapshot and job panes keep the previous rows on a failed read and render
+  the server's reason with a **Retry** instead of an empty state
+  (`restic.snapshots_failed`, `restic.jobs_failed`, `restic.retry`, ×4 locales;
+  `alert` role, so a screen reader announces it). E2E:
+  `backup.spec.ts` §16.1.
+
 ### Retention: count, age and size
 
 The scheduler applies the repository's policy (or the default `apply_to_all`
 policy) after each successful run:
 
-1. `max_count` → `--keep-last`, `max_age_days` → `--keep-within <n>d`;
-2. `max_size_gb` → measured with `restic stats`, then a `--keep-last` derived
+1. `max_age_days` → `forget --keep-within <n>d` first;
+2. `max_count` → a second `forget --keep-last` applies the count cap to the
+   snapshots that remain. Restic combines keep rules in one command as a union,
+   so sending both at once did not enforce the documented caps;
+3. `max_size_gb` → measured with `restic stats`, then a `--keep-last` derived
    from the average snapshot size (`plan_keep_last_for_size`), followed by
    `forget --prune`.
+
+Pruning runs once at the final data-moving step. Forget/prune no longer use the
+120-second metadata timeout: a healthy large repository can take much longer,
+and killing it mid-prune is not a successful retention pass.
 
 `max_size_gb` used to be stored, returned by the API and **never applied**. The
 size pass never keeps 0 snapshots and never deletes the newest one: a single
@@ -268,16 +353,20 @@ snapshot over the cap is left alone (with a log line) rather than wiped.
 ### Pre-backup filesystem snapshots
 
 `snapshot_create_before_backup` mounts a ZFS/Btrfs snapshot at
-`/tmp/restic-snap-<name>` and backs that up. A failed mount now **aborts the
-run**: it used to be ignored, so the backup silently captured an empty mount
-point, reported success and deleted the snapshot — the user believed their data
-was safe. `SnapshotMount` (RAII) unmounts and removes the directory on every
-exit path.
+`/tmp/restic-snap-<name>` and backs that up. ZFS dataset names such as
+`tank/data` are accepted and must belong to the selected pool; Btrfs uses the
+snapshot under `<mount>/.snapshots/<name>`, never a bind mount of the live
+subvolume. A failed mount now **aborts the run**: it used to be ignored, so the
+backup silently captured an empty mount point, reported success and deleted the
+snapshot — the user believed their data was safe. `SnapshotMount` (RAII)
+unmounts and removes the directory on every exit path.
 
 ## Frontend
 
 - `frontend/src/routes/Restic.svelte` (full i18n coverage; date locale follows UI
-  language, not hardcoded `en-US`).
+  language, not hardcoded `en-US`). The repository detail view can edit stored
+  sources, filters and connection details; leaving the password blank preserves
+  it, and a changed location/password is verified before persistence.
 - `frontend/src/lib/services/api.ts`: all `restic*` methods including schedules,
   retention policies, repository browse mounts
   (`resticMountRepo`/`resticMounts`/`resticUnmount`), `resticReminders` and
@@ -290,7 +379,9 @@ exit path.
   "Unmount" button. Without FUSE the card says so (`restic-fuse-missing`)
   instead of showing a button that would answer `503`.
 - **Split-view restore dialog** — choosing a snapshot opens a two-pane restore
-  view (snapshot tree on one side, destination on the other). Before the user
+  view (snapshot tree on one side, destination on the other). Restic's verbose
+  restore messages provide live per-file feedback instead of a frozen 5 % bar.
+  Before the user
   commits, a **debounced pre-flight** calls `GET /restic/restore-plan` and shows
   the required vs. available space, warning when the snapshot will not fit.
 - **Floating progress island** — backups/restores are tracked by a module-level
@@ -312,9 +403,11 @@ exit path.
   server's own `message`/`error`. The empty `else {}` branches this replaced made
   a refused click look like a click that did nothing.
 - Every one of the 29 `restic.rs` handlers requires a session (a past bug accepted
-  any non-empty token, and `?include_password=true` leaked every repo password
-  in plaintext). Read = `require_auth`; mutations (incl. `include_password`) =
-  `require_admin`; `check` is `require_auth` but `read_data: true` is admin.
+  any non-empty token). Read = `require_auth`; mutations = `require_admin`;
+  `check` is `require_auth` but `read_data: true` is admin. Repository passwords
+  are AES-GCM sealed at rest with repository-scoped AAD, legacy plaintext rows
+  are sealed on read, and no API response returns the plaintext password. The
+  legacy `include_password` query flag is accepted but cannot enable disclosure.
 - **No blocking restic call on a Tokio worker.** Every handler goes through
   `ResticService::run_restic_op` (`spawn_blocking`, optional timeout:
   `RESTIC_QUERY_TIMEOUT` for metadata, `RESTIC_INIT_TIMEOUT` for `init`, none for
@@ -338,6 +431,13 @@ exit path.
   (`/api/activity` reads the same `PROGRESS_MANAGER` registry). The floating
   progress island reads the same store, so a run is visible both in the taskbar
   and over the desktop.
+- **A pure read never takes the repository lock.** `snapshots`, `stats`,
+  `stats --mode restore-size`, `diff` and `find` pass `--no-lock`, so the screen
+  keeps working while the automatic retention prune holds the exclusive lock; a
+  refused read is reported with a Retry and is never rendered as an empty
+  repository. New read commands must follow the same rule
+  (`read_only_lock_args()` in `src/restic.rs`), and a mutating command must never
+  gain it.
 - **The restore pre-flight never blocks the restore.** `GET /restic/restore-plan`
   is advisory: if `restic` or `df` cannot be read, the dialog shows "unknown"
   rather than refusing — the real restore still runs and reports its own error.

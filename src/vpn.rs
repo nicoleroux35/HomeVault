@@ -813,7 +813,15 @@ pub fn openvpn_available() -> bool {
         .unwrap_or(false)
 }
 
-/// List all OpenVPN connections
+/// List all OpenVPN connections HomeVault owns.
+///
+/// Only daemons running a profile **this app wrote** count: a connection is
+/// addressed by its bare name everywhere else (`stop`/`delete` build
+/// `/etc/openvpn/<name>.ovpn`), so a daemon started from a config somewhere
+/// else on the host — `/etc/openvpn/client/…`, an administrator's own
+/// `/root/vpn.conf` — would appear as a HomeVault connection that no action
+/// can ever stop or delete. The filter is the same directory
+/// `save_openvpn_config` writes to.
 pub fn list_openvpn_connections() -> Vec<VpnConnection> {
     let mut connections = Vec::new();
 
@@ -849,13 +857,22 @@ pub fn list_openvpn_connections() -> Vec<VpnConnection> {
     connections
 }
 
+/// The connection name of an OpenVPN command line, when (and only when) the
+/// profile it runs is one HomeVault manages: `/etc/openvpn/<name>.ovpn`.
+///
+/// A profile in a subdirectory or elsewhere on the host is deliberately not
+/// reported — see `list_openvpn_connections`' doc comment.
 fn extract_openvpn_config_name(line: &str) -> Option<String> {
-    // Look for --config parameter or .ovpn file
     for part in line.split_whitespace() {
-        if part.ends_with(".ovpn") || part.ends_with(".conf") {
-            if let Some(name) = Path::new(part).file_stem() {
-                return name.to_str().map(|s| s.to_string());
-            }
+        if !(part.ends_with(".ovpn") || part.ends_with(".conf")) {
+            continue;
+        }
+        let path = Path::new(part);
+        if path.parent() != Some(Path::new(OPENVPN_CONFIG_DIR)) {
+            continue;
+        }
+        if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
+            return Some(name.to_string());
         }
     }
     None
@@ -887,14 +904,34 @@ fn saved_config_names(config_dir: &str, extension: &str, active: &[VpnConnection
     names
 }
 
+/// The pids of the OpenVPN daemons started for `config_path`.
+///
+/// The pattern begins with `--config`, and `pgrep` parses a pattern that
+/// starts with `-` as an option list: `pgrep -f "--config /etc/openvpn/x.ovpn"`
+/// answers `unrecognized option` and exits 2. Reading that non-zero status as
+/// "no process" made every probe answer "not running" — so a second start
+/// bind-fought the first one (no 409) and the start rollback left the failed
+/// daemon alive. The `--` separator ends option parsing; it is what makes the
+/// pattern a pattern again.
+fn openvpn_pids_for_config(config_path: &str) -> Vec<String> {
+    let mut cmd = Command::new("pgrep");
+    cmd.args(["-f", "--", &format!("--config {config_path}")]);
+    let output = match run_command(&mut cmd, VPN_PROBE_TIMEOUT) {
+        Ok(output) if output.status.success() => output,
+        _ => return Vec::new(),
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|pid| !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()))
+        .map(str::to_string)
+        .collect()
+}
+
 /// True when an OpenVPN daemon is already running for `config_path` (a
 /// second start would bind-fight the first one).
 pub(crate) fn is_openvpn_running_for_config(config_path: &str) -> bool {
-    let mut cmd = Command::new("pgrep");
-    cmd.args(["-f", &format!("--config {config_path}")]);
-    run_command(&mut cmd, VPN_PROBE_TIMEOUT)
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    !openvpn_pids_for_config(config_path).is_empty()
 }
 
 /// Credential file for a connection's `--auth-user-pass`. Lives in the
@@ -1042,28 +1079,19 @@ fn openvpn_log_error_summary(line: &str) -> String {
 /// Stop an OpenVPN connection — killing the daemon and removing its log and
 /// credential files.
 pub fn stop_openvpn_connection(name: &str) -> Result<(), String> {
-    // Find OpenVPN process with this config
+    // Find every OpenVPN process running this config. `openvpn_pids_for_config`
+    // owns the `pgrep` invocation: without its `--` separator the pattern is
+    // parsed as options and the list silently comes back empty.
     let config_path = format!("{}/{}.ovpn", OPENVPN_CONFIG_DIR, name);
-    let mut cmd = Command::new("pgrep");
-    cmd.args(["-f", &format!("--config {config_path}")]);
-    let output = run_command(&mut cmd, VPN_PROBE_TIMEOUT).map_err(|e| e.to_string())?;
-
-    if output.status.success() {
-        let pids = String::from_utf8_lossy(&output.stdout);
-        for pid in pids.lines() {
-            let pid = pid.trim();
-            // Validate PID is numeric to prevent command injection
-            if !pid.chars().all(|c| c.is_ascii_digit()) || pid.is_empty() {
-                continue;
-            }
-            // The openvpn process runs as root, so the unprivileged
-            // homevault service must delegate the kill to sudo. The signal is
-            // explicit (`-TERM`) because the sudoers grant is pinned to it —
-            // see `configure_sudoers()`.
-            let mut cmd = Command::new("sudo");
-            cmd.args(["kill", "-TERM", pid]);
-            let _ = run_command(&mut cmd, VPN_WRITE_TIMEOUT);
-        }
+    for pid in openvpn_pids_for_config(&config_path) {
+        // The openvpn process runs as root, so the unprivileged
+        // homevault service must delegate the kill to sudo. The signal is
+        // explicit (`-TERM`) because the sudoers grant is pinned to it —
+        // see `configure_sudoers()`. The pid is validated numeric inside
+        // `openvpn_pids_for_config`, before it reaches this argv.
+        let mut cmd = Command::new("sudo");
+        cmd.args(["kill", "-TERM", &pid]);
+        let _ = run_command(&mut cmd, VPN_WRITE_TIMEOUT);
     }
 
     // Best-effort cleanup of this connection's own files. The .auth file
@@ -2264,7 +2292,7 @@ mod tests {
 
     #[test]
     fn test_extract_openvpn_config_name_ovpn_extension() {
-        let line = "openvpn --config /etc/openvpn/client/office.ovpn --daemon";
+        let line = "openvpn --config /etc/openvpn/office.ovpn --daemon";
         assert_eq!(
             extract_openvpn_config_name(line),
             Some("office".to_string())
@@ -2286,6 +2314,36 @@ mod tests {
     #[test]
     fn test_extract_openvpn_config_name_empty_line() {
         assert_eq!(extract_openvpn_config_name(""), None);
+    }
+
+    /// A daemon is only a HomeVault connection when its profile is one
+    /// HomeVault wrote (`/etc/openvpn/<name>.ovpn`). Anything else — a
+    /// distro `client/` subdirectory, an administrator's own file — cannot be
+    /// stopped or deleted by name, so listing it would show a row whose every
+    /// action targets a profile that does not exist.
+    #[test]
+    fn test_extract_openvpn_config_name_ignores_profiles_homevault_did_not_write() {
+        // Subdirectory (the packaged `openvpn@server` layout).
+        assert_eq!(
+            extract_openvpn_config_name("openvpn --config /etc/openvpn/client/home.conf"),
+            None
+        );
+        // Anywhere else on the host.
+        assert_eq!(
+            extract_openvpn_config_name("openvpn --config /tmp/hv-bench/provider.ovpn"),
+            None
+        );
+        assert_eq!(
+            extract_openvpn_config_name("openvpn --config /root/my-vpn.ovpn --daemon"),
+            None
+        );
+        // The managed location still resolves.
+        assert_eq!(
+            extract_openvpn_config_name(
+                "openvpn --config /etc/openvpn/office.ovpn --cd /etc/openvpn --daemon"
+            ),
+            Some("office".to_string())
+        );
     }
 
     // -- build_client_config ------------------------------------------------
@@ -2721,6 +2779,49 @@ cipher AES-256-GCM\nauth-user-pass\nverb 3\n";
     fn test_openvpn_log_error_summary_plain_message() {
         assert_eq!(openvpn_log_error_summary("bare message"), "bare message");
         assert_eq!(openvpn_log_error_summary(""), "");
+    }
+
+    // -- pgrep pattern safety (2026-11-26) -------------------------------
+
+    /// `pgrep -f "--config /etc/openvpn/x.ovpn"` is parsed as an *option*
+    /// because the pattern starts with `-`: pgrep answers
+    /// `unrecognized option '--config'` and exits 2. Read as "no process",
+    /// that silently disabled both the 409 "already running" guard and the
+    /// failed-start rollback, leaving a half-connected daemon behind a start
+    /// the API had already reported as failed (observed live on OpenVPN
+    /// 2.6.19).
+    ///
+    /// The assertion is on the invocation itself: the `--` separator is what
+    /// turns the pattern back into a pattern, and it must precede it.
+    #[test]
+    fn test_openvpn_config_pattern_is_guarded_by_a_double_dash() {
+        let src = include_str!("vpn.rs");
+        let production = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            production.contains(r#"cmd.args(["-f", "--", &format!("--config {config_path}")])"#),
+            "the `pgrep -f` pattern starts with `--config`; without the `--` separator pgrep treats it as an option and reports nothing"
+        );
+        // One invocation only: every caller must go through the helper, so a
+        // second copy cannot drift back to the unguarded shape.
+        assert_eq!(
+            production.matches(r#"Command::new("pgrep")"#).count(),
+            2,
+            "OpenVPN config probes must use `openvpn_pids_for_config`; the only other pgrep is the `-a openvpn` listing"
+        );
+    }
+
+    /// The helper keeps only numeric pids: those are what reach `sudo kill`,
+    /// so a stray line in `pgrep`'s output can never become an argv fragment.
+    #[test]
+    fn test_openvpn_pids_for_config_returns_numeric_pids_only() {
+        // A config path that matches nothing must answer an empty list, not a
+        // pattern interpreted as options (the pre-fix failure mode).
+        assert!(openvpn_pids_for_config("/etc/openvpn/does-not-exist-4f7a2b.ovpn").is_empty());
+        // Every pid the helper yields is numeric by construction; assert the
+        // shape of a known live match instead of spawning one.
+        for pid in openvpn_pids_for_config("/nonexistent") {
+            assert!(pid.chars().all(|c| c.is_ascii_digit()), "{pid}");
+        }
     }
 
     // -- subprocess deadlines (ROADMAP X.2) -----------------------------

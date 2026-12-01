@@ -25,7 +25,7 @@
   import { formatDistanceToNow } from 'date-fns';
   import { fr, de, es, enUS } from 'date-fns/locale';
   import { toast } from 'svelte-sonner';
-  import { IconCheck, IconX } from '$lib/icons/lucide';
+  import { IconCheck, IconX, IconArrowRight } from '$lib/icons/lucide';
   import { Icon } from '$lib/components/theme';
   import NotificationBellIcon from '$lib/components/shared/NotificationBellIcon.svelte';
   import { t, languageStore } from '$lib/stores/i18n';
@@ -46,6 +46,8 @@
    * instead of guessing. Wired to Desktop.svelte's 30s poll loader.
    */
   export let onRefresh: () => Promise<void> | void = () => {};
+  /** Closes the panel (the caller owns the topbar state). */
+  export let onClose: () => void = () => {};
 
   /**
    * Persistent-centre filters. The panel is not just a toast list — it keeps
@@ -145,12 +147,26 @@
     }
   }
 
+  /** Opens the screen a notification points at (`app:<id>`) and closes the
+   *  panel. Marking it read first keeps the badge truthful after the jump. */
+  function handleOpen(notification: Notification) {
+    if (!notification.link) return;
+    if (!notification.read) handleMarkAsRead(notification.id);
+    const id = notification.link.startsWith('app:')
+      ? notification.link.slice(4)
+      : notification.link;
+    window.dispatchEvent(new CustomEvent('hv-open-app', { detail: { id } }));
+    onClose();
+  }
+
   /** Loads the next older page and appends it below the current window. */
   async function handleLoadOlder() {
     const state = get(notificationsStore);
     if (state.loadingOlder || !state.hasMore) return;
     notificationsStore.setLoadingOlder(true);
-    const res = await api.getNotifications(50, state.offset + state.notifications.length);
+    // `offset` is the first row of the loaded window; `notifications.length`
+    // grows by 50 per page but also by live pushes, so adding it skipped rows.
+    const res = await api.getNotifications(50, state.offset + 50);
     if (res.success && res.data) {
       notificationsStore.appendFromServer(res.data);
     } else {
@@ -242,6 +258,17 @@
               </div>
             </div>
             <div class="notification-actions">
+              {#if notification.link}
+                <button
+                  class="icon-btn hv-ic"
+                  onclick={() => handleOpen(notification)}
+                  title={$t('notifications.open')}
+                  aria-label={$t('notifications.open')}
+                  data-testid="notification-open"
+                >
+                  <IconArrowRight size={18} strokeWidth={1.8} />
+                </button>
+              {/if}
               {#if !notification.read}
                 <button
                   class="icon-btn hv-ic"
@@ -399,7 +426,7 @@
   .severity-chip.active {
     background: var(--hv-primary);
     border-color: var(--hv-primary);
-    color: var(--hv-on-primary, #fff);
+    color: var(--hv-on-primary);
   }
 
   .severity-chip:focus-visible {

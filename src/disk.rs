@@ -34,6 +34,14 @@ pub enum DiskError {
     Io(#[from] std::io::Error),
     #[error("Parse error: {0}")]
     Parse(String),
+    /// The request is well-formed but the appliance refuses it on
+    /// technological grounds: a device that is not free, a level mdadm cannot
+    /// reach, a device count below the level's floor. Displayed **verbatim** —
+    /// a refusal is not a parse failure, and prefixing "Parse error:" to
+    /// "RAID 6 needs at least 4 member disks" told the person the wrong thing
+    /// about their own request.
+    #[error("{0}")]
+    InvalidRequest(String),
     #[error("Command '{command}' failed: {stderr}")]
     CommandFailed { command: String, stderr: String },
     /// A privileged tool outlived its deadline. Distinct from
@@ -274,6 +282,23 @@ pub fn raid_level_change_refusal(from: &str, to: &str, member_count: usize) -> O
         return Some(reason);
     }
 
+    // mdadm's RAID 1 → RAID 5 conversion is only implemented for a **two**
+    // device array (`mdadm: Can only convert a 2-device array to RAID5`), and
+    // it keeps two devices: the result is a 2-disk RAID 5, which has no parity
+    // until a third member is added. Every other member count is refused *by
+    // mdadm*, so advertising it (as the plan used to, for any array of 3+)
+    // made the UI offer an action that always failed with the tool's own
+    // error. Verified live against mdadm 4.3.
+    if (from, to) == ("raid1", "raid5") {
+        if member_count != 2 {
+            return Some(format!(
+                "mdadm only converts a 2-disk RAID 1 to RAID 5 in place; this array has {} member disks — create a RAID 5 virtual disk with at least 3 disks instead",
+                member_count
+            ));
+        }
+        return None;
+    }
+
     if to == "raid10" && !member_count.is_multiple_of(2) {
         return Some(format!(
             "RAID 10 needs an even number of member disks; this array has {}",
@@ -454,7 +479,7 @@ fn degraded_budget_error(level: &str) -> DiskError {
             level, budget
         )
     };
-    DiskError::Parse(message)
+    DiskError::InvalidRequest(message)
 }
 
 /// How many mdadm "member slots" a request implies: the real members plus the
@@ -1625,7 +1650,7 @@ impl DiskService {
         // Validate RAID level
         let valid_levels = ["raid0", "raid1", "raid5", "raid6", "raid10"];
         if !valid_levels.contains(&req.level.as_str()) {
-            return Err(DiskError::Parse(format!(
+            return Err(DiskError::InvalidRequest(format!(
                 "Invalid RAID level: {}",
                 req.level
             )));
@@ -1657,7 +1682,7 @@ impl DiskService {
             } else {
                 String::new()
             };
-            return Err(DiskError::Parse(format!(
+            return Err(DiskError::InvalidRequest(format!(
                 "RAID {} requires at least {} devices{}",
                 req.level, min_devices, hint
             )));
@@ -1669,7 +1694,7 @@ impl DiskService {
 
         // RAID 10 is a stripe of mirror pairs — a clean pair split is required.
         if req.level == "raid10" && !member_count.is_multiple_of(2) {
-            return Err(DiskError::Parse(
+            return Err(DiskError::InvalidRequest(
                 "RAID 10 requires an even number of member slots".to_string(),
             ));
         }
@@ -1677,7 +1702,7 @@ impl DiskService {
         // Spares only make sense on levels with redundancy, and mdadm wants
         // the resolved device paths.
         if !req.spares.is_empty() && req.level == "raid0" {
-            return Err(DiskError::Parse(
+            return Err(DiskError::InvalidRequest(
                 "A RAID 0 array has no redundancy — hot spares are not supported".to_string(),
             ));
         }
@@ -1706,7 +1731,7 @@ impl DiskService {
 
         // Validate name
         if req.name.is_empty() || req.name.len() > 32 {
-            return Err(DiskError::Parse(
+            return Err(DiskError::InvalidRequest(
                 "RAID name must be 1-32 characters".to_string(),
             ));
         }
@@ -1715,7 +1740,7 @@ impl DiskService {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
-            return Err(DiskError::Parse(
+            return Err(DiskError::InvalidRequest(
                 "RAID name can only contain alphanumeric, dash and underscore characters"
                     .to_string(),
             ));
@@ -1724,7 +1749,7 @@ impl DiskService {
         // Validate filesystem
         let valid_filesystems = ["ext4", "xfs", "btrfs"];
         if !valid_filesystems.contains(&filesystem) {
-            return Err(DiskError::Parse(format!(
+            return Err(DiskError::InvalidRequest(format!(
                 "Invalid filesystem: {}. Supported for mdadm: ext4, xfs, btrfs",
                 filesystem
             )));
@@ -2639,6 +2664,16 @@ impl DiskService {
             )));
         }
 
+        // Read the member list **before** anything is stopped or unmounted:
+        // `mdadm --detail` only answers while the array exists. This used to
+        // run after `mdadm --stop`, where it always came back empty, so the
+        // `--zero-superblock` loop below never ran — the virtual disk vanished
+        // from Storage while its member disks still carried the array's
+        // superblock, and the RAID wizard then refused them ("it carries an
+        // mdadm RAID superblock"). Destroy was not actually destructive on the
+        // disks it claimed to free.
+        let devices = Self::get_raid_devices_for_wipe(&device).await;
+
         // Unmount first — `mdadm --stop` fails with "device busy" while the
         // array is still mounted (it now always is, since create_raid mounts it).
         // `sudo umount`, not a bare `umount`: a bare one silently fails as a
@@ -2703,7 +2738,10 @@ impl DiskService {
                 && !stderr.contains("not found")
                 && !stderr.contains("inactive")
             {
-                return Err(DiskError::Parse(format!("Failed to stop RAID: {}", stderr)));
+                return Err(DiskError::InvalidRequest(format!(
+                    "Failed to stop RAID: {}",
+                    stderr
+                )));
             }
         }
 
@@ -2723,9 +2761,6 @@ impl DiskService {
             MOUNT_TIMEOUT,
         )
         .await;
-
-        // Get device list before zeroing (in case we need cleanup)
-        let devices = Self::get_raid_devices_for_wipe(name).await;
 
         // Zero superblock on all devices
         for device_path in devices {
@@ -3062,7 +3097,7 @@ impl DiskService {
 
             let facts = Self::gather_device_facts(&device_path, system_disk.as_deref()).await;
             if Self::facts_indicate_in_use(&facts) {
-                return Err(DiskError::Parse(format!(
+                return Err(DiskError::InvalidRequest(format!(
                     "Device {} is not available — {}",
                     device_path,
                     Self::in_use_reason(&facts)
@@ -3289,7 +3324,7 @@ impl DiskService {
         }
 
         if is_degraded {
-            return Err(DiskError::Parse(
+            return Err(DiskError::InvalidRequest(
                 "This array is degraded and missing a device. Select a replacement disk to rebuild it.".to_string(),
             ));
         }
@@ -3354,7 +3389,7 @@ impl DiskService {
         };
 
         if !matches!(level.as_str(), "raid1" | "raid5" | "raid6") {
-            return Err(DiskError::Parse(format!(
+            return Err(DiskError::InvalidRequest(format!(
                 "{} arrays cannot be grown by adding a disk (only raid1/5/6 are supported)",
                 level
             )));
@@ -3484,13 +3519,13 @@ impl DiskService {
         backup_confirmed: bool,
     ) -> Result<RaidLevelChange, DiskError> {
         if !backup_confirmed {
-            return Err(DiskError::Parse(
+            return Err(DiskError::InvalidRequest(
                 "Back up the array before changing its RAID level, then confirm the backup exists"
                     .to_string(),
             ));
         }
         if !is_known_raid_level(target_level) {
-            return Err(DiskError::Parse(format!(
+            return Err(DiskError::InvalidRequest(format!(
                 "Unknown RAID level '{}': supported targets are {}",
                 target_level,
                 MDAADM_RAID_LEVELS.join(", ")
@@ -3499,7 +3534,7 @@ impl DiskService {
 
         let plan = Self::raid_level_plan(name).await?;
         if plan.reshape_in_progress {
-            return Err(DiskError::Parse(
+            return Err(DiskError::InvalidRequest(
                 "A reshape is already running on this array — wait for it to finish before changing the level"
                     .to_string(),
             ));
@@ -3507,7 +3542,7 @@ impl DiskService {
         if let Some(reason) =
             raid_level_change_refusal(&plan.current_level, target_level, plan.member_count)
         {
-            return Err(DiskError::Parse(reason));
+            return Err(DiskError::InvalidRequest(reason));
         }
 
         let device = if name.starts_with("/dev/") {
@@ -3593,6 +3628,18 @@ impl DiskService {
 
         let stdout = match output {
             Ok(o) => {
+                // `bounded_owned` returns the output even when the command
+                // failed (missing binary, unopenable device). Claiming
+                // `available: true` there made the Storage screen offer tests
+                // that could only fail.
+                if !o.status.success() {
+                    return SmartCapabilities {
+                        available: false,
+                        supports_short_test: false,
+                        supports_long_test: false,
+                        supports_conveyance_test: false,
+                    };
+                }
                 let s = String::from_utf8_lossy(&o.stdout).to_string();
                 if s.contains("SMART support is: Unavailable") {
                     return SmartCapabilities {
@@ -3839,7 +3886,7 @@ impl DiskService {
     ///   - raid10 on mdadm/ZFS requires an even member count
     pub fn validate_virtual_disk_request(req: &VirtualDiskRequest) -> Result<(), DiskError> {
         if req.name.is_empty() || req.name.len() > 32 {
-            return Err(DiskError::Parse(
+            return Err(DiskError::InvalidRequest(
                 "Virtual disk name must be 1-32 characters".to_string(),
             ));
         }
@@ -3848,7 +3895,7 @@ impl DiskService {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
-            return Err(DiskError::Parse(
+            return Err(DiskError::InvalidRequest(
                 "Virtual disk name can only contain alphanumeric, dash and underscore characters"
                     .to_string(),
             ));
@@ -3856,7 +3903,7 @@ impl DiskService {
 
         let valid_levels = ["raid0", "raid1", "raid5", "raid6", "raid10", "raidz3"];
         if !valid_levels.contains(&req.level.as_str()) {
-            return Err(DiskError::Parse(format!(
+            return Err(DiskError::InvalidRequest(format!(
                 "Invalid RAID level: {}",
                 req.level
             )));
@@ -3865,7 +3912,7 @@ impl DiskService {
         match req.filesystem.as_str() {
             "ext4" | "xfs" | "btrfs" | "zfs" => {}
             other => {
-                return Err(DiskError::Parse(format!(
+                return Err(DiskError::InvalidRequest(format!(
                     "Invalid filesystem: {}. Supported: ext4, xfs, btrfs, zfs",
                     other
                 )));
@@ -3875,14 +3922,14 @@ impl DiskService {
         // RAID-Z3 is a ZFS vdev layout, not an mdadm/Btrfs level. Refuse it
         // before the device-count floor so the message names the real problem.
         if req.level == "raidz3" && req.filesystem != "zfs" {
-            return Err(DiskError::Parse(
+            return Err(DiskError::InvalidRequest(
                 "RAID Z3 is a ZFS layout — choose the ZFS filesystem".to_string(),
             ));
         }
 
         let min = min_devices_for_level(&req.level);
         if req.members.is_empty() {
-            return Err(DiskError::Parse(
+            return Err(DiskError::InvalidRequest(
                 "At least one member device is required".to_string(),
             ));
         }
@@ -3899,7 +3946,7 @@ impl DiskService {
         // device-count floor on purpose: they are the sharper diagnostics, and
         // a 3-member raid10 must say "pairs", not "needs 4 devices".
         if req.filesystem == "zfs" && req.level == "raid10" && !slots_total.is_multiple_of(2) {
-            return Err(DiskError::Parse(
+            return Err(DiskError::InvalidRequest(
                 "A ZFS raid10 pool needs pairs of devices (even count)".to_string(),
             ));
         }
@@ -3907,7 +3954,7 @@ impl DiskService {
             && req.level == "raid10"
             && !slots_total.is_multiple_of(2)
         {
-            return Err(DiskError::Parse(
+            return Err(DiskError::InvalidRequest(
                 "RAID 10 requires an even number of members".to_string(),
             ));
         }
@@ -3917,7 +3964,7 @@ impl DiskService {
             // create has no equivalent (zpool would need a placeholder it
             // cannot carry), so that stays refused.
             if req.allow_missing {
-                return Err(DiskError::Parse(
+                return Err(DiskError::InvalidRequest(
                     "Native ZFS storage doesn't support missing-device creates — add every disk now"
                         .to_string(),
                 ));
@@ -3927,7 +3974,7 @@ impl DiskService {
             // full member of the filesystem or nothing. Say so and name the
             // alternatives instead of silently dropping the request.
             if !req.spares.is_empty() || req.allow_missing {
-                return Err(DiskError::Parse(
+                return Err(DiskError::InvalidRequest(
                     "Native Btrfs has no hot-spare or missing-device concept — \
                      add the disk to the filesystem later, or keep it as a separate spare disk/pool"
                         .to_string(),
@@ -3936,13 +3983,13 @@ impl DiskService {
         }
 
         if !req.spares.is_empty() && req.level == "raid0" {
-            return Err(DiskError::Parse(
+            return Err(DiskError::InvalidRequest(
                 "A RAID 0 array has no redundancy — hot spares are not supported".to_string(),
             ));
         } else if req.allow_missing {
             let slots = slots_total - req.members.len();
             if slots == 0 {
-                return Err(DiskError::Parse(
+                return Err(DiskError::InvalidRequest(
                     "The array already meets its minimum — nothing to create degraded".to_string(),
                 ));
             }
@@ -3950,12 +3997,12 @@ impl DiskService {
                 return Err(degraded_budget_error(&req.level));
             }
             if slots_total > min {
-                return Err(DiskError::Parse(
+                return Err(DiskError::InvalidRequest(
                     "A degraded create needs exactly the level minimum".to_string(),
                 ));
             }
         } else if req.members.len() < min {
-            return Err(DiskError::Parse(format!(
+            return Err(DiskError::InvalidRequest(format!(
                 "RAID {} requires at least {} devices (spares don't count)",
                 req.level, min
             )));
@@ -4130,7 +4177,9 @@ mod tests {
     async fn test_create_raid_invalid_level() {
         let req = mdreq("hvtest", "raid99", vec!["/dev/null", "/dev/null"], "ext4");
         let err = DiskService::create_raid(&req, None).await.unwrap_err();
-        assert!(matches!(err, DiskError::Parse(ref m) if m.contains("Invalid RAID level")));
+        assert!(
+            matches!(err, DiskError::InvalidRequest(ref m) if m.contains("Invalid RAID level"))
+        );
     }
 
     #[tokio::test]
@@ -4138,7 +4187,9 @@ mod tests {
         // raid5 needs at least 3 devices.
         let req = mdreq("hvtest", "raid5", vec!["/dev/null", "/dev/null"], "ext4");
         let err = DiskService::create_raid(&req, None).await.unwrap_err();
-        assert!(matches!(err, DiskError::Parse(ref m) if m.contains("at least 3 devices")));
+        assert!(
+            matches!(err, DiskError::InvalidRequest(ref m) if m.contains("at least 3 devices"))
+        );
     }
 
     #[tokio::test]
@@ -4158,7 +4209,7 @@ mod tests {
         let req = mdreq("bad name!", "raid1", vec!["/dev/null", "/dev/null"], "ext4");
         let err = DiskService::create_raid(&req, None).await.unwrap_err();
         assert!(
-            matches!(err, DiskError::Parse(ref m) if m.contains("1-32 characters") || m.contains("alphanumeric"))
+            matches!(err, DiskError::InvalidRequest(ref m) if m.contains("1-32 characters") || m.contains("alphanumeric"))
         );
     }
 
@@ -4171,7 +4222,7 @@ mod tests {
             "ext4",
         );
         let err = DiskService::create_raid(&req, None).await.unwrap_err();
-        assert!(matches!(err, DiskError::Parse(ref m) if m.contains("1-32 characters")));
+        assert!(matches!(err, DiskError::InvalidRequest(ref m) if m.contains("1-32 characters")));
     }
 
     #[tokio::test]
@@ -4183,7 +4234,9 @@ mod tests {
             "fat32",
         );
         let err = DiskService::create_raid(&req, None).await.unwrap_err();
-        assert!(matches!(err, DiskError::Parse(ref m) if m.contains("Invalid filesystem")));
+        assert!(
+            matches!(err, DiskError::InvalidRequest(ref m) if m.contains("Invalid filesystem"))
+        );
     }
 
     #[test]
@@ -4343,7 +4396,9 @@ mod tests {
     fn test_validate_rejects_an_unknown_filesystem() {
         let req = vreq("storage", "raid5", &["/dev/sdb", "/dev/sdc"], "ntfs");
         let err = DiskService::validate_virtual_disk_request(&req).unwrap_err();
-        assert!(matches!(err, DiskError::Parse(ref m) if m.contains("Invalid filesystem")));
+        assert!(
+            matches!(err, DiskError::InvalidRequest(ref m) if m.contains("Invalid filesystem"))
+        );
     }
 
     #[test]
@@ -4352,7 +4407,9 @@ mod tests {
         let mut req = vreq("storage", "raid5", &["/dev/sdb", "/dev/sdc"], "ext4");
         req.spares = vec!["/dev/sdd".to_string()];
         let err = DiskService::validate_virtual_disk_request(&req).unwrap_err();
-        assert!(matches!(err, DiskError::Parse(ref m) if m.contains("spares don't count")));
+        assert!(
+            matches!(err, DiskError::InvalidRequest(ref m) if m.contains("spares don't count"))
+        );
     }
 
     #[test]
@@ -4386,7 +4443,7 @@ mod tests {
         );
         req.allow_missing = true;
         let err = DiskService::validate_virtual_disk_request(&req).unwrap_err();
-        assert!(matches!(err, DiskError::Parse(ref m) if m.contains("missing-device")));
+        assert!(matches!(err, DiskError::InvalidRequest(ref m) if m.contains("missing-device")));
 
         // Btrfs has no hot-spare role: refuse with the alternative named.
         let mut req = vreq(
@@ -4398,7 +4455,7 @@ mod tests {
         req.spares = vec!["/dev/sdf".to_string()];
         let err = DiskService::validate_virtual_disk_request(&req).unwrap_err();
         assert!(
-            matches!(err, DiskError::Parse(ref m) if m.contains("Btrfs") && m.contains("spare"))
+            matches!(err, DiskError::InvalidRequest(ref m) if m.contains("Btrfs") && m.contains("spare"))
         );
 
         let mut req = vreq(
@@ -4409,7 +4466,7 @@ mod tests {
         );
         req.allow_missing = true;
         let err = DiskService::validate_virtual_disk_request(&req).unwrap_err();
-        assert!(matches!(err, DiskError::Parse(ref m) if m.contains("missing-device")));
+        assert!(matches!(err, DiskError::InvalidRequest(ref m) if m.contains("missing-device")));
     }
 
     #[test]
@@ -4422,7 +4479,7 @@ mod tests {
             "ext4",
         );
         let err = DiskService::validate_virtual_disk_request(&req).unwrap_err();
-        assert!(matches!(err, DiskError::Parse(ref m) if m.contains("ZFS layout")));
+        assert!(matches!(err, DiskError::InvalidRequest(ref m) if m.contains("ZFS layout")));
 
         // raidz3 needs three parity disks plus one data disk.
         let req = vreq(
@@ -4432,7 +4489,7 @@ mod tests {
             "zfs",
         );
         let err = DiskService::validate_virtual_disk_request(&req).unwrap_err();
-        assert!(matches!(err, DiskError::Parse(ref m) if m.contains("at least 4")));
+        assert!(matches!(err, DiskError::InvalidRequest(ref m) if m.contains("at least 4")));
 
         // Spares don't count toward that minimum either.
         let mut req = vreq(
@@ -4443,7 +4500,9 @@ mod tests {
         );
         req.spares = vec!["/dev/sde".to_string()];
         let err = DiskService::validate_virtual_disk_request(&req).unwrap_err();
-        assert!(matches!(err, DiskError::Parse(ref m) if m.contains("spares don't count")));
+        assert!(
+            matches!(err, DiskError::InvalidRequest(ref m) if m.contains("spares don't count"))
+        );
     }
 
     #[test]
@@ -4453,7 +4512,7 @@ mod tests {
             req.spares = vec!["/dev/sdd".to_string()];
             let err = DiskService::validate_virtual_disk_request(&req).unwrap_err();
             assert!(
-                matches!(err, DiskError::Parse(ref m) if m.contains("hot spares")),
+                matches!(err, DiskError::InvalidRequest(ref m) if m.contains("hot spares")),
                 "{filesystem}: {err}"
             );
         }
@@ -4470,14 +4529,16 @@ mod tests {
         let mut req = vreq("hv", "raid5", &["/dev/sdb"], "ext4");
         req.allow_missing = true;
         let err = DiskService::validate_virtual_disk_request(&req).unwrap_err();
-        assert!(matches!(err, DiskError::Parse(ref m) if m.contains("cannot start degraded")));
+        assert!(
+            matches!(err, DiskError::InvalidRequest(ref m) if m.contains("cannot start degraded"))
+        );
     }
 
     #[test]
     fn test_validate_rejects_uneven_raid10_layouts() {
         let req = vreq("hv", "raid10", &["/dev/sdb", "/dev/sdc", "/dev/sdd"], "zfs");
         let err = DiskService::validate_virtual_disk_request(&req).unwrap_err();
-        assert!(matches!(err, DiskError::Parse(ref m) if m.contains("pairs of devices")));
+        assert!(matches!(err, DiskError::InvalidRequest(ref m) if m.contains("pairs of devices")));
 
         let req = vreq(
             "hv",
@@ -4486,7 +4547,7 @@ mod tests {
             "ext4",
         );
         let err = DiskService::validate_virtual_disk_request(&req).unwrap_err();
-        assert!(matches!(err, DiskError::Parse(ref m) if m.contains("even number")));
+        assert!(matches!(err, DiskError::InvalidRequest(ref m) if m.contains("even number")));
     }
 
     // -- friendly_tool_error + SubProgress -----------------------------------
@@ -5520,7 +5581,9 @@ recommended polling time: \t (   5) minutes.
     #[test]
     fn test_raid_level_migration_matrix_is_the_documented_subset() {
         // mdadm GROW MODE documents 1↔5, 5↔6, 0/4/5 and 0↔10. RAID4 is not
-        // offered by the wizard, so exactly these five pairs remain.
+        // offered by the wizard, so exactly these five pairs remain — but
+        // 1→5 is only possible on a **two-device** array (see
+        // `test_raid_level_change_refuses_a_raid1_to_raid5_the_tool_cannot_do`).
         for (from, to) in [
             ("raid0", "raid5"),
             ("raid1", "raid5"),
@@ -5528,8 +5591,13 @@ recommended polling time: \t (   5) minutes.
             ("raid6", "raid5"),
             ("raid0", "raid10"),
         ] {
+            let members = if (from, to) == ("raid1", "raid5") {
+                2
+            } else {
+                6
+            };
             assert!(
-                raid_level_change_refusal(from, to, 6).is_none(),
+                raid_level_change_refusal(from, to, members).is_none(),
                 "{from} -> {to} must be allowed"
             );
         }
@@ -5554,12 +5622,13 @@ recommended polling time: \t (   5) minutes.
 
     #[test]
     fn test_raid_level_change_requires_the_target_minimum_disks() {
-        // raid1 → raid5 is a supported conversion, but only once a third
-        // member exists: mdadm cannot invent the parity disk.
-        let too_small = raid_level_change_refusal("raid1", "raid5", 2).unwrap();
-        assert!(too_small.contains("at least 3"), "{too_small}");
-        assert!(too_small.contains("add a disk first"), "{too_small}");
-        assert!(raid_level_change_refusal("raid1", "raid5", 3).is_none());
+        // raid1 → raid5 is a supported conversion, but only on the two-device
+        // shape mdadm implements.
+        let wrong_shape = raid_level_change_refusal("raid1", "raid5", 3).unwrap();
+        assert!(wrong_shape.contains("2-disk RAID 1"), "{wrong_shape}");
+        assert!(wrong_shape.contains("at least 3 disks"), "{wrong_shape}");
+        assert!(raid_level_change_refusal("raid1", "raid5", 4).is_some());
+        assert!(raid_level_change_refusal("raid1", "raid5", 2).is_none());
 
         // raid5 → raid6 needs a fourth member.
         let four = raid_level_change_refusal("raid5", "raid6", 3).unwrap();
@@ -5571,13 +5640,35 @@ recommended polling time: \t (   5) minutes.
         assert!(odd.contains("even number"), "{odd}");
     }
 
+    /// Live-verified against mdadm 4.3 (`mdadm: Can only convert a 2-device
+    /// array to RAID5`): the plan used to offer RAID 1 → RAID 5 for an array of
+    /// three or more members, and the action then failed with mdadm's own
+    /// error *after* the admin had ticked the "I have a backup" box.
+    #[test]
+    fn test_raid_level_change_refuses_a_raid1_to_raid5_the_tool_cannot_do() {
+        let refused = raid_level_change_refusal("raid1", "raid5", 3)
+            .expect("a three-member RAID 1 cannot be converted in place");
+        assert!(
+            refused.contains("mdadm only converts a 2-disk RAID 1"),
+            "{refused}"
+        );
+        // The two-device shape is the one mdadm implements, and the result
+        // keeps two devices (no parity until a third is added).
+        assert!(raid_level_change_refusal("raid1", "raid5", 2).is_none());
+    }
+
     #[test]
     fn test_raid_level_options_mark_every_level_and_explain_refusals() {
-        let options = raid_level_options("raid1", 3);
+        let options = raid_level_options("raid1", 2);
         assert_eq!(options.len(), MDAADM_RAID_LEVELS.len());
         let raid5 = options.iter().find(|o| o.level == "raid5").unwrap();
         assert!(raid5.allowed);
         assert!(raid5.reason.is_none());
+        // Three members is *not* convertible: mdadm refuses it.
+        let three = raid_level_options("raid1", 3);
+        let raid5 = three.iter().find(|o| o.level == "raid5").unwrap();
+        assert!(!raid5.allowed);
+        assert!(raid5.reason.as_deref().unwrap().contains("2-disk"));
         let current = options.iter().find(|o| o.level == "raid1").unwrap();
         assert!(!current.allowed);
         assert!(current.reason.as_deref().unwrap().contains("already"));

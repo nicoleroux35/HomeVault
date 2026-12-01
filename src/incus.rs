@@ -97,7 +97,10 @@ pub enum IncusError {
     Operation(String),
     #[error("I/O error talking to Incus: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Incus returned HTTP {0}: {1}")]
+    // The HTTP code stays available to callers through `status_code()`; the
+    // person only needs Incus' reason. The old text ("Incus returned HTTP 500:
+    // …") reached a French drawer verbatim on 2026-11-21.
+    #[error("{1}")]
     Http(u16, String),
     #[error("could not parse the Incus response: {0}")]
     Serde(#[from] serde_json::Error),

@@ -39,6 +39,7 @@
   import { Button } from '$lib/components/theme';
   import { PageLayout, SectionCard } from '$lib/components/app';
   import { IconUsb } from '$lib/icons/lucide';
+  import { localizeServerMessage } from '$lib/utils/serverMessages';
 
   let profiles = $state<UsbCopyProfile[]>([]);
   let devices = $state<RemovableDevice[]>([]);
@@ -46,6 +47,9 @@
   let busy = $state(false);
   let error = $state('');
   let notice = $state<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  /** Validation message shown inside the profile dialog (a page-level notice
+   *  sits behind the modal and was invisible when the save was refused). */
+  let dialogError = $state('');
 
   let showProfileDialog = $state(false);
   let editingProfile = $state<Partial<UsbCopyProfile> | null>(null);
@@ -89,6 +93,7 @@
     };
     isEditing = false;
     notice = null;
+    dialogError = '';
     showProfileDialog = true;
   }
 
@@ -96,12 +101,21 @@
     editingProfile = { ...profile };
     isEditing = true;
     notice = null;
+    dialogError = '';
     showProfileDialog = true;
   }
 
   async function saveProfile() {
-    if (!editingProfile || !editingProfile.name || !editingProfile.device_uuid) {
-      notice = { kind: 'error', text: $t('settings.usb_copy_save_failed') };
+    dialogError = '';
+    if (!editingProfile?.name?.trim()) {
+      dialogError = $t('settings.usb_copy_name_required');
+      return;
+    }
+    // A rule is bound to one device UUID, chosen from the plugged-in devices:
+    // with none attached the select has no option, so say why saving cannot
+    // work instead of leaving the button silently inert.
+    if (!editingProfile.device_uuid) {
+      dialogError = $t('settings.usb_copy_device_required');
       return;
     }
 
@@ -117,10 +131,10 @@
       closeDialog();
       notice = { kind: 'ok', text: $t('settings.usb_copy_saved') };
     } catch (e) {
-      notice = {
-        kind: 'error',
-        text: e instanceof Error ? e.message : $t('settings.usb_copy_save_failed')
-      };
+      // The page-level notice sits behind the modal overlay. Keep the reason
+      // next to the form so a refused save is visible and the dialog stays open.
+      dialogError =
+        e instanceof Error ? e.message : $t('settings.usb_copy_save_failed');
     } finally {
       busy = false;
     }
@@ -161,6 +175,7 @@
 
   function closeDialog() {
     showProfileDialog = false;
+    dialogError = '';
     editingProfile = null;
     isEditing = false;
   }
@@ -266,6 +281,25 @@
                     <dd>{formatDate(profile.last_run)}</dd>
                   </div>
                 </dl>
+
+                {#if profile.last_status && typeof profile.last_status === 'object' && 'Success' in profile.last_status}
+                  <div class="usb-alert usb-alert-ok" role="status" data-testid={`usb-status-${profile.id}`}>
+                    {$t('settings.usb_copy_status_success', {
+                      files: String(profile.last_status.Success.files_copied),
+                      bytes: formatBytes(profile.last_status.Success.bytes_copied),
+                    })}
+                  </div>
+                {:else if profile.last_status && typeof profile.last_status === 'object' && 'Failed' in profile.last_status}
+                  <div class="usb-alert usb-alert-error" role="alert" data-testid={`usb-status-${profile.id}`}>
+                    {$t('settings.usb_copy_status_failed', {
+                      error: localizeServerMessage(profile.last_status.Failed.error),
+                    })}
+                  </div>
+                {:else if profile.last_status === 'Cancelled'}
+                  <p class="usb-hint" data-testid={`usb-status-${profile.id}`}>
+                    {$t('settings.usb_copy_status_cancelled')}
+                  </p>
+                {/if}
 
                 <div class="usb-actions">
                   <Button
@@ -461,8 +495,24 @@
         <label for="usb-enabled">{$t('settings.usb_copy_enabled')}</label>
       </div>
 
+      {#if devices.length === 0}
+        <p class="usb-hint" data-testid="usb-device-missing">
+          {$t('settings.usb_copy_device_required')}
+        </p>
+      {/if}
+      {#if dialogError}
+        <div class="usb-alert usb-alert-error" role="alert" data-testid="usb-dialog-error">
+          {dialogError}
+        </div>
+      {/if}
+
       <div class="usb-actions">
-        <Button variant="primary" onclick={saveProfile} disabled={busy} data-testid="usb-save">
+        <Button
+          variant="primary"
+          onclick={saveProfile}
+          disabled={busy || !editingProfile.name?.trim() || !editingProfile.device_uuid}
+          data-testid="usb-save"
+        >
           {$t('common.save')}
         </Button>
         <Button variant="ghost" onclick={closeDialog}>{$t('common.cancel')}</Button>

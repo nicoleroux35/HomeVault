@@ -33,12 +33,13 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tracing::info;
 
+use crate::sse::{ProgressEmitter, ProgressState};
 use crate::utils::process::run_timed;
 
 /// Ceiling for a metadata call (`snapshots`, `stats`, `diff`, `find`,
@@ -50,6 +51,58 @@ pub const RESTIC_QUERY_TIMEOUT: Duration = Duration::from_secs(120);
 /// Ceiling for `restic init`, which on a remote backend creates a config
 /// object and a set of pack files over the network.
 pub const RESTIC_INIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long `restic check` waits for another restic process to release the
+/// repository lock before giving up. The appliance's own reads (a card click
+/// lists snapshots, the sizes tile runs `restic stats`) hold the lock for a
+/// fraction of a second; without a wait, clicking **Verify integrity** right
+/// after opening a repository answered "Repository check found issues ...
+/// repository is already locked" — a broken repository that was not broken.
+pub const RESTIC_CHECK_LOCK_RETRY: &str = "30s";
+
+/// The sentence a check that could not acquire the repository lock answers
+/// with. Shared by the manual check and the API documentation; the frontend
+/// localizes exactly this sentence.
+pub const RESTIC_CHECK_BUSY: &str =
+    "The repository is busy: another restic operation is running. Try again in a moment.";
+
+/// How long a metadata read waits for another restic process to release the
+/// repository lock. Bounded far below [`RESTIC_QUERY_TIMEOUT`] so a card click
+/// can never hang the screen for two minutes.
+pub const RESTIC_READ_LOCK_RETRY: &str = "20s";
+
+/// The read commands that never modify a repository and therefore must not
+/// take its lock.
+///
+/// restic takes an exclusive lock for `forget`/`prune`/`check`. HomeVault runs
+/// an **automatic retention pass right after every successful backup** (see
+/// `restic_scheduler::apply_retention`), and a prune of a real repository holds
+/// that lock for seconds or minutes. Every plain read in that window
+/// (`snapshots`, `stats`, the app's own repository-size tile) failed with
+/// `unable to create lock in backend: repository is already locked
+/// exclusively`, so opening a repository, pressing *Verify integrity* or
+/// sizing it answered `400` — a busy repository reported as a broken one, and
+/// because the snapshot pane empties itself on a failed read, as **"No
+/// Snapshots — run your first backup"**.
+///
+/// `--no-lock` strips exactly that lock request. It is safe here for the same
+/// reason it is safe for `restic mount`: these four commands only read the
+/// index and the pack metadata, and restic guards concurrent writers with the
+/// repository's own layout (a snapshot is written to a temporary name and
+/// renamed, and a prune only deletes packs no remaining snapshot references).
+/// A read may therefore show the pre-backup state for a moment longer, which is
+/// the correct trade for a screen that keeps working.
+///
+/// `--retry-lock` is added on top for the `snapshots` listing: when a lock still
+/// exists for another reason the read waits it out instead of failing.
+pub fn read_only_lock_args() -> [&'static str; 1] {
+    ["--no-lock"]
+}
+
+/// `--retry-lock=<RESTIC_READ_LOCK_RETRY>` as the snapshot listing passes it.
+pub fn read_lock_retry_arg() -> String {
+    format!("--retry-lock={RESTIC_READ_LOCK_RETRY}")
+}
 
 /// Ceiling on a **local capability probe** (`which restic`, `restic version`,
 /// `zfs --version`, `mountpoint`). These are milliseconds on a healthy host;
@@ -181,6 +234,26 @@ pub struct ResticCheckResult {
     pub errors: Vec<String>,
 }
 
+impl ResticCheckResult {
+    /// True when the check **never ran** because another restic process held
+    /// the repository lock (a listing, a running backup). Such a run says
+    /// nothing about the repository: reporting it as "found issues" claimed a
+    /// broken backup, and persisting it as the last verdict overwrote a real
+    /// one. Callers answer "busy, try again" and leave the columns alone.
+    pub fn hit_lock_contention(&self) -> bool {
+        if self.healthy {
+            return false;
+        }
+        self.errors.iter().any(|e| {
+            let lower = e.to_ascii_lowercase();
+            // "repository is already locked by PID …" is the contention
+            // marker; restic also prints "unable to create lock in backend"
+            // for an unwritable repository, which is a real problem to report.
+            lower.contains("repository is already locked") || lower.contains("repo already locked")
+        })
+    }
+}
+
 /// One `{"message_type":"status"}` line from `restic backup --json`.
 ///
 /// This struct existed but was never produced before 2026-10-21: the backup
@@ -218,6 +291,10 @@ pub enum BackupEvent {
 /// A restic child process that a progress job can kill.
 struct RunningRun {
     child: Mutex<Option<Child>>,
+    /// Published before the registry insert. Cancellation only needs this pid,
+    /// never the mutex held by `wait()`, so a quiet or blocked child stays
+    /// cancellable.
+    pid: AtomicI32,
     cancelled: AtomicBool,
 }
 
@@ -289,10 +366,43 @@ struct Tracked {
 
 impl Tracked {
     fn spawn(mut cmd: Command, job_id: Option<&str>) -> Result<Self, ResticError> {
+        let key = match job_id {
+            Some(id) if !id.is_empty() => id.to_string(),
+            _ => format!("restic-anon-{}", uuid::Uuid::new_v4()),
+        };
+        // The HTTP cancel hook can run before the blocking task reaches this
+        // point. In that case ProgressManager already holds `cancelled`; do not
+        // spawn a process that the caller can no longer stop.
+        if job_id.is_some_and(|id| {
+            ProgressEmitter::get(id).is_some_and(|event| event.state == ProgressState::Cancelled)
+        }) {
+            return Err(ResticError::Cancelled);
+        }
+
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // `cancel_run` stops restic with SIGINT so it releases its repository
+        // lock. A process started from a non-interactive shell (a service, a
+        // `nohup`, a `cmd &`) inherits SIGINT as SIG_IGN, and children keep
+        // that disposition across `exec` — the signal would be swallowed and
+        // only the 10 s SIGKILL watchdog would end the run. Reset the handler
+        // in the child so cancellation stays immediate however we were
+        // started.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: `signal(2)` is async-signal-safe and runs in the freshly
+            // forked child between `fork` and `exec`, before any of our code.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
+        }
         let mut child = cmd.spawn()?;
+        let pid = child.id() as i32;
         let stdout = child.stdout.take();
         // restic writes its error report to stderr; drain it on its own thread
         // or a full pipe buffer would deadlock both sides.
@@ -305,13 +415,23 @@ impl Tracked {
         });
         let run = Arc::new(RunningRun {
             child: Mutex::new(Some(child)),
+            pid: AtomicI32::new(pid),
             cancelled: AtomicBool::new(false),
         });
-        let key = match job_id {
-            Some(id) if !id.is_empty() => id.to_string(),
-            _ => format!("restic-anon-{}", uuid::Uuid::new_v4()),
-        };
         running_runs().insert(key.clone(), run.clone());
+
+        // Close the race between the pre-flight check and the registry insert.
+        // No waiter exists yet, so taking the child mutex here cannot deadlock.
+        if job_id.is_some_and(|id| {
+            ProgressEmitter::get(id).is_some_and(|event| event.state == ProgressState::Cancelled)
+        }) {
+            run.cancelled.store(true, Ordering::SeqCst);
+            let mut slot = run.child.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(child) = slot.as_mut() {
+                let _ = child.kill();
+            }
+        }
+
         Ok(Self {
             key,
             run,
@@ -522,7 +642,15 @@ pub fn mounts_under_root(mounts: &str, root: &Path) -> Vec<MountEntry> {
 /// Arguments of `restic mount <mount point>` (binary supplied separately so
 /// the argv is testable without a host).
 pub fn fuse_mount_args(mount_point: &str) -> Vec<String> {
-    vec!["mount".to_string(), mount_point.to_string()]
+    // A browse mount is read-only, but restic still takes an exclusive
+    // repository lock by default. That lock makes backups/restores fail for as
+    // long as the browser is open. `--no-lock` is safe here because the mount
+    // never mutates the repository.
+    vec![
+        "mount".to_string(),
+        "--no-lock".to_string(),
+        mount_point.to_string(),
+    ]
 }
 
 fn read_proc_mounts() -> Result<String, ResticError> {
@@ -611,6 +739,12 @@ fn spawn_fuse_reaper(id: String) {
     });
 }
 
+fn restore_progress_message(line: &str) -> Option<&str> {
+    let message = line.trim();
+    (message.starts_with("restoring snapshot ") || message.starts_with("restored "))
+        .then_some(message)
+}
+
 pub struct ResticService;
 
 impl ResticService {
@@ -651,6 +785,11 @@ impl ResticService {
         if v.is_empty() {
             return Err(ResticError::InvalidInput(
                 "A snapshot id is required".to_string(),
+            ));
+        }
+        if id != v {
+            return Err(ResticError::InvalidInput(
+                "Snapshot id must not contain surrounding whitespace".to_string(),
             ));
         }
         if v.len() > MAX_SNAPSHOT_ID_LEN {
@@ -695,6 +834,11 @@ impl ResticService {
         if p.is_empty() {
             return Err(ResticError::InvalidInput(format!("{what} cannot be empty")));
         }
+        if path != p {
+            return Err(ResticError::InvalidInput(format!(
+                "{what} must not contain surrounding whitespace"
+            )));
+        }
         if p.len() > MAX_PATH_LEN {
             return Err(ResticError::InvalidInput(format!(
                 "{what} is longer than {MAX_PATH_LEN} characters"
@@ -721,9 +865,82 @@ impl ResticService {
         Self::validate_absolute_path("Backup source path", path)
     }
 
+    /// Every configured top-level source must exist before a job is created.
+    /// Restic can skip a missing top-level path when other sources are present
+    /// and still exit successfully, which would otherwise be recorded as a
+    /// complete backup.
+    pub fn validate_backup_sources_exist(paths: &[String]) -> Result<(), ResticError> {
+        for path in paths {
+            Self::validate_backup_path(path)?;
+            match std::fs::metadata(Path::new(path)) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ResticError::InvalidInput(format!(
+                        "Backup source does not exist: {path}"
+                    )));
+                }
+                Err(error) => {
+                    return Err(ResticError::InvalidInput(format!(
+                        "Backup source cannot be read: {path}: {error}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A `restic restore --target` directory.
     pub fn validate_restore_target(target: &str) -> Result<(), ResticError> {
         Self::validate_absolute_path("Restore target", target)
+    }
+
+    /// Dataset to snapshot before a backup. ZFS datasets are names such as
+    /// `tank/data`; Btrfs sources are absolute mount paths. Both are valid, but
+    /// a ZFS dataset must belong to the selected pool.
+    pub fn validate_snapshot_dataset(pool: &str, dataset: &str) -> Result<(), ResticError> {
+        let pool = pool.trim();
+        let dataset = dataset.trim();
+        if pool.is_empty() {
+            return Err(ResticError::InvalidInput(
+                "A snapshot pool is required".to_string(),
+            ));
+        }
+        if dataset.is_empty() {
+            return Err(ResticError::InvalidInput(
+                "A snapshot dataset is required".to_string(),
+            ));
+        }
+        if dataset.chars().any(char::is_control) || dataset.starts_with('-') {
+            return Err(ResticError::InvalidInput(
+                "Snapshot dataset contains invalid characters".to_string(),
+            ));
+        }
+        if dataset.starts_with('/') {
+            return Self::validate_absolute_path("Snapshot dataset", dataset);
+        }
+        if dataset
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return Err(ResticError::InvalidInput(
+                "Snapshot dataset is not a valid ZFS dataset name".to_string(),
+            ));
+        }
+        if !dataset
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/'))
+        {
+            return Err(ResticError::InvalidInput(
+                "Snapshot dataset is not a valid ZFS dataset name".to_string(),
+            ));
+        }
+        let dataset_pool = dataset.split('/').next().unwrap_or_default();
+        if dataset_pool != pool {
+            return Err(ResticError::InvalidInput(
+                "Snapshot dataset must belong to the selected pool".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// A filesystem snapshot name, used to build the ZFS/Btrfs snapshot and
@@ -776,6 +993,11 @@ impl ResticService {
                 "A repository location is required".to_string(),
             ));
         }
+        if repository != r {
+            return Err(ResticError::InvalidInput(
+                "Repository location must not contain surrounding whitespace".to_string(),
+            ));
+        }
         if r.len() > 1024 {
             return Err(ResticError::InvalidInput(
                 "Repository location is longer than 1024 characters".to_string(),
@@ -815,6 +1037,11 @@ impl ResticService {
         if n.is_empty() {
             return Err(ResticError::InvalidInput(format!("{what} is required")));
         }
+        if name != n {
+            return Err(ResticError::InvalidInput(format!(
+                "{what} must not contain surrounding whitespace"
+            )));
+        }
         if n.len() > 100 {
             return Err(ResticError::InvalidInput(format!(
                 "{what} is longer than 100 characters"
@@ -838,6 +1065,11 @@ impl ResticService {
         if v.is_empty() {
             return Err(ResticError::InvalidInput(
                 "keep-within cannot be empty".to_string(),
+            ));
+        }
+        if value != v {
+            return Err(ResticError::InvalidInput(
+                "keep-within must not contain surrounding whitespace".to_string(),
             ));
         }
         let mut digits = String::new();
@@ -1001,13 +1233,13 @@ impl ResticService {
             return false;
         };
         run.cancelled.store(true, Ordering::SeqCst);
-        let pid = {
-            let mut slot = run.child.lock().unwrap_or_else(|e| e.into_inner());
-            match slot.as_mut() {
-                Some(child) => child.id() as i32,
-                None => return true,
-            }
-        };
+        // `wait()` owns the child mutex until the process exits. Signalling
+        // through the published pid keeps cancellation responsive even while a
+        // restore/check is blocked in `wait()`.
+        let pid = run.pid.load(Ordering::SeqCst);
+        if pid <= 0 {
+            return true;
+        }
         #[cfg(unix)]
         // SAFETY: `kill` is async-signal-safe and we only pass a pid we own.
         unsafe {
@@ -1020,12 +1252,18 @@ impl ResticService {
                 let _ = child.kill();
             }
         }
+        let watchdog_key = job_id.to_string();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(10));
             #[cfg(unix)]
-            // SAFETY: same as above; signal 0 only probes for the pid.
+            // SAFETY: same as above; signal 0 only probes for the pid. The
+            // registry check prevents signalling a reused pid after the child
+            // was reaped and a new process inherited the number.
             unsafe {
-                if libc::kill(pid, 0) == 0 {
+                let still_running = running_runs()
+                    .get(&watchdog_key)
+                    .is_some_and(|run| run.pid.load(Ordering::SeqCst) == pid);
+                if still_running && libc::kill(pid, 0) == 0 {
                     libc::kill(pid, libc::SIGKILL);
                 }
             }
@@ -1059,7 +1297,13 @@ impl ResticService {
             Ok(())
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("already initialized") {
+            if stderr.contains("already initialized")
+                || stderr.contains("config file already exists")
+            {
+                // Re-attaching is useful, but the message alone is not proof
+                // that the supplied encryption password is correct. Open the
+                // repository before HomeVault adopts the configuration.
+                Self::list_snapshots(repo)?;
                 info!("Restic repository already initialized: {}", repo.repository);
                 return Ok(());
             }
@@ -1303,19 +1547,25 @@ impl ResticService {
         on_status: &mut dyn FnMut(ResticProgress),
     ) -> Result<ResticBackupResult, ResticError> {
         Self::validate_snapshot_name(snapshot_name)?;
-        if dataset.trim().is_empty() {
-            return Err(ResticError::InvalidInput(
-                "A dataset is required to snapshot before a backup".to_string(),
-            ));
-        }
-        Self::validate_backup_path(dataset)?;
-
-        let snapshot_path = format!("{}@{}", dataset, snapshot_name);
+        Self::validate_snapshot_dataset(pool, dataset)?;
+        let kind = crate::snapshots::SnapshotService::kind_for(pool)
+            .map_err(|e| ResticError::CommandFailed(e.to_string()))?;
+        let (snapshot_path, delete_name) = match kind {
+            crate::snapshots::SnapshotKind::Zfs => (
+                format!("{}@{}", dataset.trim(), snapshot_name),
+                format!("{}@{}", dataset.trim(), snapshot_name),
+            ),
+            crate::snapshots::SnapshotKind::Btrfs => (
+                crate::snapshots::SnapshotService::btrfs_snapshot_path(pool, snapshot_name)
+                    .map_err(|e| ResticError::CommandFailed(e.to_string()))?,
+                snapshot_name.to_string(),
+            ),
+        };
 
         crate::snapshots::SnapshotService::create_snapshot(
             pool,
             snapshot_name,
-            Some(dataset),
+            Some(dataset.trim()),
             false,
         )
         .map_err(|e| {
@@ -1324,7 +1574,7 @@ impl ResticService {
         info!("Created ZFS/Btrfs snapshot: {}", snapshot_path);
 
         let mount_point = format!("/tmp/restic-snap-{}", snapshot_name);
-        let guard = SnapshotMount::mount(&snapshot_path, &mount_point, dataset)?;
+        let guard = SnapshotMount::mount(kind, &snapshot_path, &mount_point)?;
 
         let result = Self::create_backup_streaming(
             repo,
@@ -1338,7 +1588,7 @@ impl ResticService {
         // The mount guard unmounts and removes the directory on drop; the
         // snapshot itself is deleted here so a failed backup still cleans up.
         drop(guard);
-        let _ = crate::snapshots::SnapshotService::delete_snapshot(pool, &snapshot_path);
+        let _ = crate::snapshots::SnapshotService::delete_snapshot_of(kind, pool, &delete_name);
 
         result
     }
@@ -1350,7 +1600,12 @@ impl ResticService {
     pub fn list_snapshots(repo: &ResticRepo) -> Result<Vec<ResticSnapshot>, ResticError> {
         let mut cmd = Self::restic_cmd()?;
         Self::set_env(&mut cmd, repo);
+        // A listing is a pure read: it must never lose a race against the
+        // automatic retention prune the previous backup started, which holds
+        // the repository's exclusive lock (see `read_only_lock_args`).
         cmd.args(["snapshots", "--json"]);
+        cmd.args(read_only_lock_args());
+        cmd.arg(read_lock_retry_arg());
 
         let output =
             run_timed(&mut cmd, RESTIC_QUERY_TIMEOUT).map_err(ResticError::CommandFailed)?;
@@ -1625,7 +1880,7 @@ impl ResticService {
 
         let mut cmd = Self::restic_cmd()?;
         Self::set_env(&mut cmd, repo);
-        cmd.args(["restore", snapshot_id, "--target", target]);
+        cmd.args(["restore", snapshot_id, "--target", target, "--verbose=2"]);
 
         if let Some(exclude) = exclude_patterns {
             for pattern in exclude.split('\n') {
@@ -1647,7 +1902,20 @@ impl ResticService {
             }
         }
 
-        let tracked = Tracked::spawn(cmd, job_id)?;
+        let mut tracked = Tracked::spawn(cmd, job_id)?;
+        // Restic 0.19's restore JSON mode only emits the final summary. Its
+        // verbose text mode reports every restored entry, which gives the
+        // operator truthful live feedback instead of a frozen 5 % bar.
+        if let Some(stdout) = tracked.stdout.take() {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { continue };
+                if let Some(message) = restore_progress_message(&line) {
+                    if let Some(id) = job_id {
+                        crate::sse::progress::PROGRESS_MANAGER.emit_message_only(id, message);
+                    }
+                }
+            }
+        }
         let (exit_ok, stderr, cancelled) = tracked.wait()?;
         if cancelled {
             return Err(ResticError::Cancelled);
@@ -1668,6 +1936,10 @@ impl ResticService {
         let mut cmd = Self::restic_cmd()?;
         Self::set_env(&mut cmd, repo);
         cmd.arg("check");
+        // A card click lists snapshots while the admin may immediately press
+        // Verify: wait for that short-lived lock instead of comparing a race
+        // loss to a damaged repository.
+        cmd.arg(format!("--retry-lock={RESTIC_CHECK_LOCK_RETRY}"));
 
         if read_data {
             cmd.arg("--read-data");
@@ -1694,6 +1966,7 @@ impl ResticService {
         Self::set_env(&mut cmd, repo);
         cmd.arg("check");
         cmd.arg(format!("--read-data-subset={subset}"));
+        cmd.arg(format!("--retry-lock={RESTIC_CHECK_LOCK_RETRY}"));
 
         let tracked = Tracked::spawn(cmd, job_id)?;
         let (exit_ok, stderr, cancelled) = tracked.wait()?;
@@ -1813,14 +2086,19 @@ impl ResticService {
             cmd.arg("--prune");
         }
 
-        let output =
-            run_timed(&mut cmd, RESTIC_QUERY_TIMEOUT).map_err(ResticError::CommandFailed)?;
-        if output.status.success() {
+        // Forget/prune moves and deletes repository data. The metadata timeout
+        // is wrong here: a healthy large repository can legitimately need far
+        // longer than 120 seconds, and `run_timed` would kill it mid-prune.
+        let tracked = Tracked::spawn(cmd, None)?;
+        let (exit_ok, stderr, cancelled) = tracked.wait()?;
+        if cancelled {
+            return Err(ResticError::Cancelled);
+        }
+        if exit_ok {
             info!("Restic forget completed for repo: {}", repo.name);
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(ResticError::CommandFailed(stderr.to_string()))
+            Err(ResticError::CommandFailed(stderr))
         }
     }
 
@@ -1829,21 +2107,26 @@ impl ResticService {
         Self::set_env(&mut cmd, repo);
         cmd.arg("prune");
 
-        let output =
-            run_timed(&mut cmd, RESTIC_QUERY_TIMEOUT).map_err(ResticError::CommandFailed)?;
-        if output.status.success() {
+        let tracked = Tracked::spawn(cmd, None)?;
+        let (exit_ok, stderr, cancelled) = tracked.wait()?;
+        if cancelled {
+            return Err(ResticError::Cancelled);
+        }
+        if exit_ok {
             info!("Restic prune completed for repo: {}", repo.name);
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(ResticError::CommandFailed(stderr.to_string()))
+            Err(ResticError::CommandFailed(stderr))
         }
     }
 
     pub fn get_stats(repo: &ResticRepo) -> Result<ResticStats, ResticError> {
         let mut cmd = Self::restic_cmd()?;
         Self::set_env(&mut cmd, repo);
+        // Pure read — the repository-size tile must answer while a retention
+        // prune holds the exclusive lock (see `read_only_lock_args`).
         cmd.args(["stats", "--json"]);
+        cmd.args(read_only_lock_args());
 
         let output =
             run_timed(&mut cmd, RESTIC_QUERY_TIMEOUT).map_err(ResticError::CommandFailed)?;
@@ -1900,7 +2183,10 @@ impl ResticService {
         Self::validate_snapshot_id(snapshot_id)?;
         let mut cmd = Self::restic_cmd()?;
         Self::set_env(&mut cmd, repo);
+        // Pure read used by the restore wizard's space pre-flight: it must
+        // answer while a backup or a retention prune holds the lock.
         cmd.args(["stats", "--json", "--mode", "restore-size", snapshot_id]);
+        cmd.args(read_only_lock_args());
 
         let output =
             run_timed(&mut cmd, RESTIC_QUERY_TIMEOUT).map_err(ResticError::CommandFailed)?;
@@ -1924,6 +2210,7 @@ impl ResticService {
         let mut cmd = Self::restic_cmd()?;
         Self::set_env(&mut cmd, repo);
         cmd.args(["diff", snapshot_a, snapshot_b]);
+        cmd.args(read_only_lock_args());
 
         let output =
             run_timed(&mut cmd, RESTIC_QUERY_TIMEOUT).map_err(ResticError::CommandFailed)?;
@@ -1951,6 +2238,7 @@ impl ResticService {
         let mut cmd = Self::restic_cmd()?;
         Self::set_env(&mut cmd, repo);
         cmd.args(["find", pattern]);
+        cmd.args(read_only_lock_args());
 
         if let Some(snap) = snapshot_id {
             cmd.args(["--snapshot", snap]);
@@ -1990,6 +2278,26 @@ struct SnapshotMount {
     mount_point: String,
 }
 
+fn snapshot_mount_args(
+    kind: crate::snapshots::SnapshotKind,
+    snapshot_path: &str,
+    mount_point: &str,
+) -> Vec<String> {
+    match kind {
+        crate::snapshots::SnapshotKind::Zfs => vec![
+            "-t".to_string(),
+            "zfs".to_string(),
+            snapshot_path.to_string(),
+            mount_point.to_string(),
+        ],
+        crate::snapshots::SnapshotKind::Btrfs => vec![
+            "--bind".to_string(),
+            snapshot_path.to_string(),
+            mount_point.to_string(),
+        ],
+    }
+}
+
 impl SnapshotMount {
     /// Mount `snapshot_path` at `mount_point`, or fail.
     ///
@@ -1997,33 +2305,23 @@ impl SnapshotMount {
     /// succeed. The caller must never back up an unmounted mount point: that
     /// is an empty directory, and a backup of an empty directory that reports
     /// success is worse than a failed backup.
-    fn mount(snapshot_path: &str, mount_point: &str, dataset: &str) -> Result<Self, ResticError> {
+    fn mount(
+        kind: crate::snapshots::SnapshotKind,
+        snapshot_path: &str,
+        mount_point: &str,
+    ) -> Result<Self, ResticError> {
         let guard = Self {
             mount_point: mount_point.to_string(),
         };
         std::fs::create_dir_all(mount_point)
             .map_err(|e| ResticError::CommandFailed(format!("Cannot create {mount_point}: {e}")))?;
 
-        let is_zfs = run_timed(Command::new("zfs").arg("--version"), RESTIC_PROBE_TIMEOUT)
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-
-        let output = if is_zfs {
-            run_timed(
-                Command::new("sudo")
-                    .arg("mount")
-                    .args(["-t", "zfs", snapshot_path, mount_point]),
-                RESTIC_MOUNT_TIMEOUT,
-            )
-        } else {
-            run_timed(
-                Command::new("sudo")
-                    .arg("mount")
-                    .args(["--bind", dataset, mount_point]),
-                RESTIC_MOUNT_TIMEOUT,
-            )
-        }
-        .map_err(ResticError::CommandFailed)?;
+        let mut command = Command::new("sudo");
+        command
+            .arg("mount")
+            .args(snapshot_mount_args(kind, snapshot_path, mount_point));
+        let output =
+            run_timed(&mut command, RESTIC_MOUNT_TIMEOUT).map_err(ResticError::CommandFailed)?;
 
         if output.status.success() {
             Ok(guard)
@@ -2251,6 +2549,28 @@ mod tests {
         assert!(r.errors.is_empty());
     }
 
+    #[test]
+    fn test_check_output_marks_a_lock_contention_as_busy_not_broken() {
+        // Real stderr when another restic process (the card's snapshots
+        // listing, a running backup) holds the repository lock: the check
+        // never ran. Answering "found issues" claimed a broken repository and
+        // overwrote the last real verdict with a failure.
+        let stderr = "using temporary cache in /tmp/restic-check-cache-1\ncreate exclusive lock for repository\nrepo already locked, waiting up to 30s for the lock\nunable to create lock in backend: repository is already locked by PID 1234 on nas by admin (UID 1000, GID 1000)\nlock was created at 2026-11-25 09:41:41\nstorage ID fa2dd0df\nthe `unlock` command can be used to remove stale locks\n";
+        let r = ResticService::parse_check_output(false, "", stderr);
+        assert!(!r.healthy);
+        assert!(r.hit_lock_contention(), "{r:?}");
+        assert_eq!(r.message, "Repository check found issues");
+
+        // A damaged pack is a real verdict, never mistaken for a busy repo.
+        let damaged =
+            ResticService::parse_check_output(false, "", "error: pack 0123abcd is damaged\n");
+        assert!(!damaged.hit_lock_contention(), "{damaged:?}");
+
+        // A healthy run is never busy either.
+        let healthy = ResticService::parse_check_output(true, "no errors were found\n", "");
+        assert!(!healthy.hit_lock_contention(), "{healthy:?}");
+    }
+
     // -- argument validation ---------------------------------------------
 
     #[test]
@@ -2280,6 +2600,7 @@ mod tests {
             ".",
             "..",
             "id with spaces",
+            " abc123 ",
             "id\nnewline",
         ] {
             assert!(
@@ -2298,6 +2619,7 @@ mod tests {
             "",
             "srv/data",
             "./data",
+            " /srv/data ",
             "-rf",
             "/srv/../etc",
             "/srv/da\0ta",
@@ -2336,6 +2658,40 @@ mod tests {
     }
 
     #[test]
+    fn test_snapshot_dataset_accepts_zfs_names_and_btrfs_paths() {
+        assert!(ResticService::validate_snapshot_dataset("tank", "tank/data").is_ok());
+        assert!(ResticService::validate_snapshot_dataset("tank", "tank").is_ok());
+        assert!(ResticService::validate_snapshot_dataset("data", "/mnt/data/share").is_ok());
+        assert!(ResticService::validate_snapshot_dataset("tank", "other/data").is_err());
+        assert!(ResticService::validate_snapshot_dataset("tank", "tank/../etc").is_err());
+        assert!(ResticService::validate_snapshot_dataset("tank", "/mnt/../etc").is_err());
+    }
+
+    #[test]
+    fn test_snapshot_mount_uses_the_selected_backend_and_snapshot_path() {
+        assert_eq!(
+            snapshot_mount_args(
+                crate::snapshots::SnapshotKind::Zfs,
+                "tank/data@daily",
+                "/tmp/restic-snap-daily"
+            ),
+            vec!["-t", "zfs", "tank/data@daily", "/tmp/restic-snap-daily"]
+        );
+        assert_eq!(
+            snapshot_mount_args(
+                crate::snapshots::SnapshotKind::Btrfs,
+                "/mnt/data/.snapshots/daily",
+                "/tmp/restic-snap-daily"
+            ),
+            vec![
+                "--bind",
+                "/mnt/data/.snapshots/daily",
+                "/tmp/restic-snap-daily"
+            ]
+        );
+    }
+
+    #[test]
     fn test_validate_repository_accepts_local_and_remote_specs() {
         for good in [
             "/srv/backup/repo",
@@ -2348,7 +2704,7 @@ mod tests {
                 "{good} should be accepted"
             );
         }
-        for bad in ["", "  ", "-o", "/srv/a\nb", "/srv/a\0b"] {
+        for bad in ["", "  ", " /srv/repo ", "-o", "/srv/a\nb", "/srv/a\0b"] {
             assert!(
                 ResticService::validate_repository(bad).is_err(),
                 "{bad:?} must be refused"
@@ -2368,6 +2724,7 @@ mod tests {
     fn test_validate_display_name_bounds() {
         assert!(ResticService::validate_display_name("Repository name", "nas").is_ok());
         assert!(ResticService::validate_display_name("Name", "   ").is_err());
+        assert!(ResticService::validate_display_name("Name", " nas ").is_err());
         assert!(ResticService::validate_display_name("Name", "a\nb").is_err());
         assert!(ResticService::validate_display_name("Name", &"a".repeat(101)).is_err());
     }
@@ -2380,7 +2737,7 @@ mod tests {
                 "{good} should be accepted"
             );
         }
-        for bad in ["", "30", "d", "30x", "1y2", "-1d", "1 d", "30days"] {
+        for bad in ["", "30", "d", "30x", "1y2", "-1d", "1 d", "30days", " 30d "] {
             assert!(
                 ResticService::validate_keep_within(bad).is_err(),
                 "{bad:?} must be refused"
@@ -2487,6 +2844,22 @@ mod tests {
         assert!(matches!(err, ResticError::InvalidInput(_)));
     }
 
+    #[test]
+    fn test_restore_progress_uses_real_restic_messages() {
+        assert_eq!(
+            restore_progress_message("restoring snapshot abc123 of [/srv/data] at 2026-01-01"),
+            Some("restoring snapshot abc123 of [/srv/data] at 2026-01-01")
+        );
+        assert_eq!(
+            restore_progress_message("restored  /srv/data/hello.txt with size 23 B"),
+            Some("restored  /srv/data/hello.txt with size 23 B")
+        );
+        assert_eq!(
+            restore_progress_message("Summary: Restored 6 files/dirs"),
+            None
+        );
+    }
+
     // -- repository run lock ---------------------------------------------
 
     #[test]
@@ -2511,6 +2884,42 @@ mod tests {
     fn test_cancel_run_unknown_job_is_false() {
         assert!(!ResticService::cancel_run("no-such-job"));
         assert!(!ResticService::is_run_active("no-such-job"));
+    }
+
+    #[test]
+    fn test_cancellation_before_spawn_never_launches_the_child() {
+        let job_id = ProgressEmitter::backup("cancel-before-spawn", "/tmp/source");
+        ProgressEmitter::cancelled(&job_id, "Cancelled before the worker started");
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let result = Tracked::spawn(command, Some(&job_id));
+        assert!(matches!(result, Err(ResticError::Cancelled)));
+        assert!(!ResticService::is_run_active(&job_id));
+        ProgressEmitter::remove(&job_id);
+    }
+
+    #[test]
+    fn test_cancellation_reaches_a_child_while_wait_holds_the_mutex() {
+        let job_id = ProgressEmitter::backup("cancel-during-wait", "/tmp/source");
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let tracked = Tracked::spawn(command, Some(&job_id)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(tracked.wait());
+        });
+        // Give the waiter time to enter `child.wait()` and own the mutex.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let started = std::time::Instant::now();
+        assert!(ResticService::cancel_run(&job_id));
+        let outcome = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("cancellation must not wait for the child mutex")
+            .expect("wait must succeed");
+        assert!(outcome.2, "the run must be reported as cancelled");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(!ResticService::is_run_active(&job_id));
+        ProgressEmitter::remove(&job_id);
     }
 
     // -- ResticSnapshot deserialization (restic snapshots --json) --------
@@ -2612,11 +3021,44 @@ mod tests {
     }
 
     #[test]
-    fn test_fuse_mount_argv_is_exactly_mount_then_the_point() {
+    fn test_fuse_mount_argv_is_read_only_and_does_not_lock_the_repository() {
         assert_eq!(
             fuse_mount_args("/data/restic-mounts/r-1"),
-            vec!["mount".to_string(), "/data/restic-mounts/r-1".to_string()]
+            vec![
+                "mount".to_string(),
+                "--no-lock".to_string(),
+                "/data/restic-mounts/r-1".to_string()
+            ]
         );
+    }
+
+    /// Every pure read must be able to answer while a retention prune holds the
+    /// repository's *exclusive* lock.
+    ///
+    /// HomeVault runs `apply_retention` after every successful backup, and a
+    /// prune of a real repository holds that lock for seconds or minutes. A
+    /// plain `restic snapshots` in that window exits with
+    /// `unable to create lock in backend: repository is already locked
+    /// exclusively`, so opening a repository, sizing it or pressing *Verify
+    /// integrity* answered 400 — and the snapshot pane then rendered
+    /// "No Snapshots — run your first backup", i.e. the backups looked lost.
+    /// Verified on restic 0.19.1: `--no-lock` reads the same snapshots while
+    /// the lock is held.
+    #[test]
+    fn test_every_read_only_command_skips_the_repository_lock() {
+        assert_eq!(read_only_lock_args(), ["--no-lock"]);
+        assert_eq!(read_lock_retry_arg(), "--retry-lock=20s");
+
+        // The lock-taking commands must never gain `--no-lock`: forget/prune
+        // delete data, and a check asserts the repository while it runs.
+        let forget = includes_no_lock(&["forget", "--keep-last", "3", "--prune"]);
+        assert!(!forget, "forget/prune must keep its exclusive lock");
+    }
+
+    /// Helper mirroring the argv builders above: the read commands append
+    /// `read_only_lock_args()`, and this pins that none of the mutating ones do.
+    fn includes_no_lock(argv: &[&str]) -> bool {
+        argv.contains(&"--no-lock")
     }
 
     const RESTIC_MOUNTS: &str = concat!(

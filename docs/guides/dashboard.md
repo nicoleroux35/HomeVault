@@ -77,6 +77,10 @@ there is no separate per-widget-type handler.
   themed with `--hv-*` tokens) — the reusable chart layer lives in
   `frontend/src/lib/components/charts/` (`DonutChart`, `BarsChart`,
   `TrendLineChart`, `AreaChart`).
+- The network card's status pill is language data (`dashboard.iface_up` /
+  `dashboard.iface_down`, "Connectée" / "Déconnectée" in French) and takes the
+  success tone when the link is up, neutral when it is down; it used to print a
+  hardcoded English `ACTIVE` / `DOWN` inside a French interface.
 - Widget components: `frontend/src/lib/components/dashboard/*`. (The
   `Widget*.svelte` / `WidgetPanel.svelte` / `desktopWidgets.ts` files were
   removed 2026-07-18 — the desktop monitor tiles are rendered inline in
@@ -119,9 +123,32 @@ regular user used to see a card that quietly failed every 5 s. It now renders
 `[data-testid="dashboard-usage-admin-only"]` and issues **no request at all**
 (the poll returns early on `!$isAdmin`). E2E 4.6 pins both halves.
 
+**A refused request is never silent (2026-11-20).** The API client *resolves*
+`{ success: false }` on an HTTP refusal (it only throws on a transport failure),
+so both loaders only set their error in a `catch` — which never fires. A 500 on
+`/dashboard/server-details` therefore rendered 0 % CPU, 0 % RAM and "—"
+everywhere as if the host had answered, and a failing `/docker/containers`
+fell through to the usage card's "no app running" empty state. `refresh()` now
+reads `success` on both answers and shows `dashboard.load_failed` /
+`health_load_failed`, and the usage card renders its `role="alert"` band
+(`data-testid="dashboard-usage-error"`) **above** every state, so the alert is
+visible with zero rows too (E2E 2.11 and 11.4).
+
 **Failures are visible.** A failed restart/stop/uninstall sets `actionError`,
 rendered in the same `role="alert"` band as a load failure — previously it went
-to the console only.
+to the console only. The contract the card relies on: `api.put` / `api.delete`
+**resolve** with `{ success: false, error | message }` on an HTTP refusal and
+only throw on a transport failure, so every action checks `res.success` instead
+of waiting for an exception (a restart aimed at a container that had just been
+removed used to do nothing at all, silently).
+
+**The action menu closes like every other overlay** (`AppUsageBreakdown.svelte`):
+opening moves focus to the first item (WAI-ARIA menu-button pattern), arrow
+keys / Home / End walk the items, **Escape** closes it and returns focus to the
+trigger, and a press anywhere outside dismisses it. This matters beyond
+politeness: an open menu pauses the 5 s poll (the list must not reorder under
+the cursor), so a menu that only its own trigger could close left the card
+frozen for good.
 
 ### Host probes run under a deadline (ROADMAP 15.2)
 
@@ -186,6 +213,35 @@ and refreshes immediately on `visibilitychange` (E2E 3.6).
   (`iface.speed` read `undefined` and always rendered `—`).
 - **`CpuDetails.usage_percent`** was added (the mean of `per_core_usage`) —
   the app-usage card read a field that did not exist and fell back to `0`.
+- **Byte units are language data, in one place** (`Dashboard.svelte`
+  `fmtBytes` / `fmtBytesRate`, `AppUsageBreakdown.fmtMem`). The screen used to
+  mix both conventions: `fmtBytes` printed English `GB`/`MB` while the memory
+  total used the `dashboard.unit_gb` key (`Go` in French), and the network rates
+  hardcoded French `o/s · Ko/s · Mo/s` — so an English UI showed French units
+  one card apart from English ones. Every unit now comes from
+  `dashboard.unit_b|kb|mb|gb|tb` and `dashboard.unit_per_second` (`%unit%/s`).
+- **Unknown values are not measurements.** The memory card's sub-line used to
+  print `{type} · {speed} MT/s` with `ram_type = ""` and `speed = 0` whenever
+  `dmidecode` could not answer (it needs root), i.e. a bare `· 0 MT/s`. It now
+  joins only the values that exist and falls back to `—`.
+- **The health verdict carries its own colour.** `dashboard-health-label` was
+  painted `--hv-success-text` whatever the status, so a 69/100 gauge read
+  "À surveiller" in the colour of "all good"; it now follows
+  `data-health-status` (`success` / `warning` / `error` / muted for `unknown`).
+- **Sensor tiles are labelled with the sensor, not the adapter.** `sensors`
+  prints one `Adapter:` header per chip and one `<sensor>: +NN.N°C` line per
+  sensor; `ProcParser::parse_sensors` (`src/utils/proc.rs`, a pure function so
+  it is unit-testable) keeps the **sensor** name, so the panel shows
+  `Package id 0` / `Core 0`… instead of seven identical "ISA adapter" tiles.
+  `parse_fan_line` had the same shape of bug — it only matched a `1200RPM`
+  token, so a real `fan1: 1200 RPM` line never parsed.
+- **The GPU card shows a device name, not an `lspci` line.**
+  `ProcParser::parse_gpu_line` splits on the **last** `": "` (the one that
+  closes the device class) and drops the trailing `[vendor:device]` id, so the
+  title reads `Intel Corporation CoffeeLake-S GT2 [UHD Graphics 630]` instead
+  of `00:02.0 VGA compatible controller [0300]: … [8086:3e92]`. The type chip
+  is rendered once (the card subtitle), never twice.
+
 - Dead routes were removed from `frontend/src/lib/components/desktop/widgetData.ts`:
   the `app-update` / `server-update` widget ids were deleted from the catalog
   on 2026-07-18, so those two cases could only be reached by an id no tile uses.
@@ -196,6 +252,13 @@ and refreshes immediately on `visibilitychange` (E2E 3.6).
   open — no check at all). **Every** one, including the widget-preference
   handlers, which used to hand-roll a session lookup that never checked
   `expires_at`.
+- A dashboard action (restart / stop / uninstall) reports its outcome on screen:
+  `api.put` / `api.delete` **resolve** `{ success: false }` on an HTTP refusal,
+  so the card tests `res.success` — never "did it throw".
+- The app-usage menu freezes the poll while it is open and is dismissed by
+  Escape, an outside press, Tab or a second click on its trigger, always
+  returning focus to the trigger.
+
 - A widget mutation only ever touches the caller's own rows, and a tile that is
   not theirs answers **404** (not 403): the endpoint must not confirm that
   another account owns that id.

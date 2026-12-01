@@ -323,6 +323,78 @@ pub fn build(
     Ok(out)
 }
 
+/// A fully built export, before the caller writes it to disk.
+pub struct BuiltArchive {
+    pub bytes: Vec<u8>,
+    pub skipped: Vec<SkippedEntry>,
+    pub created_at: String,
+    /// Number of entries written (`database.db` + `settings.json` + configs).
+    pub entry_count: usize,
+}
+
+/// Assemble every input of a configuration archive and encode it.
+///
+/// Shared by the manual `POST /settings/config-backup/export` handler and the
+/// automatic off-machine export (FIAB-04), so the two can never produce a
+/// different archive: the database is a `VACUUM INTO` snapshot, scrubbed of
+/// plaintext credentials unless `include_secrets` is set, and the settings and
+/// config allow-list are read through the same paths.
+pub async fn build_export_archive(
+    db: crate::storage::Database,
+    include_secrets: bool,
+    passphrase: Option<&str>,
+) -> Result<BuiltArchive, String> {
+    let snapshot_dir = crate::config::paths::data_dir().join("config-backups");
+    let service = crate::db_backup::DbBackupService::new(db);
+    let snapshot = service
+        .snapshot_into(&snapshot_dir)
+        .await
+        .map_err(|e| format!("Could not snapshot the database, so no archive was written: {e}"))?;
+
+    if !include_secrets {
+        scrub_database(Path::new(&snapshot.path)).await?;
+    }
+
+    let database = tokio::fs::read(&snapshot.path)
+        .await
+        .map_err(|e| format!("The snapshot could not be read: {e}"))?;
+    // The archive carries its own copy; the intermediate snapshot is not a
+    // scheduled restore point and must not accumulate in config-backups.
+    let _ = tokio::fs::remove_file(&snapshot.path).await;
+
+    let settings = crate::settings_persistence::export_settings().ok_or_else(|| {
+        "The settings could not be exported, so no archive was written".to_string()
+    })?;
+
+    let mut configs = Vec::new();
+    let mut skipped = Vec::new();
+    for (archive_path, host_path) in CONFIG_FILES {
+        match read_config(archive_path, host_path) {
+            Ok(bytes) => configs.push((archive_path.to_string(), bytes)),
+            Err(skipped_entry) => skipped.push(skipped_entry),
+        }
+    }
+
+    let entry_count = configs.len() + 2;
+    let input = ExportInput {
+        database,
+        settings,
+        configs,
+        skipped: skipped.clone(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        settings_schema: crate::settings_persistence::CURRENT_SETTINGS_SCHEMA,
+    };
+    let created_at = chrono::Utc::now().to_rfc3339();
+    let bytes = build(&input, include_secrets, passphrase, &created_at)?;
+
+    Ok(BuiltArchive {
+        bytes,
+        skipped,
+        created_at,
+        entry_count,
+    })
+}
+
 // --------------------------------------------------------------------------
 // Reading
 // --------------------------------------------------------------------------

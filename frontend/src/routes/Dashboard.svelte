@@ -36,12 +36,23 @@
   let prevNetTraffic: Record<string, { rx: number; tx: number }> = {};
   let prevNetSampleAt = 0;
 
+  // Byte units are language data ("GB" / "Go"), and the Dashboard used to mix
+  // both: `fmtBytes` printed English units next to a `unit_gb` key that reads
+  // "Go" in French, while `fmtBytesRate` hardcoded the French "o/s · Ko/s ·
+  // Mo/s · Go/s" — so an English UI displayed French units and a French UI
+  // displayed English ones, one card apart.
   function fmtBytes(b: number): string {
-    if (!b || b === 0) return '0 B';
-    if (b >= 1073741824) return (b / 1073741824).toFixed(1) + ' GB';
-    if (b >= 1048576) return (b / 1048576).toFixed(0) + ' MB';
-    if (b >= 1024) return (b / 1024).toFixed(0) + ' KB';
-    return b + ' B';
+    if (!b || b === 0) return `0 ${$t('dashboard.unit_b')}`;
+    if (b >= 1099511627776) return (b / 1099511627776).toFixed(1) + ' ' + $t('dashboard.unit_tb');
+    if (b >= 1073741824) return (b / 1073741824).toFixed(1) + ' ' + $t('dashboard.unit_gb');
+    if (b >= 1048576) return (b / 1048576).toFixed(0) + ' ' + $t('dashboard.unit_mb');
+    if (b >= 1024) return (b / 1024).toFixed(0) + ' ' + $t('dashboard.unit_kb');
+    return b + ' ' + $t('dashboard.unit_b');
+  }
+
+  /** "MB/s" / "Mo/s" — the per-second suffix carries the localised unit. */
+  function perSecond(unit: string): string {
+    return translate('dashboard.unit_per_second', { unit });
   }
 
   function fmtFreq(mhz: number): string {
@@ -50,29 +61,16 @@
     return mhz.toFixed(0) + ' MHz';
   }
 
-  function fmtRate(bps: number): string {
-    if (!bps || bps === 0) return '0';
-    if (bps >= 1_000_000_000) return (bps / 1_000_000_000).toFixed(2);
-    if (bps >= 1_000_000) return (bps / 1_000_000).toFixed(1);
-    if (bps >= 1_000) return (bps / 1_000).toFixed(0);
-    return bps.toFixed(0);
-  }
-
-  function fmtRateUnit(bps: number): string {
-    if (!bps || bps === 0) return 'bps';
-    if (bps >= 1_000_000_000) return 'Gbps';
-    if (bps >= 1_000_000) return 'Mbps';
-    if (bps >= 1_000) return 'Kbps';
-    return 'bps';
-  }
-
   function fmtBytesRate(bps: number): string {
-    if (!bps || bps === 0) return '0 o/s';
+    if (!bps || bps === 0) return `0 ${perSecond($t('dashboard.unit_b'))}`;
     const bytesPerSec = bps / 8;
-    if (bytesPerSec >= 1073741824) return (bytesPerSec / 1073741824).toFixed(1) + ' Go/s';
-    if (bytesPerSec >= 1048576) return (bytesPerSec / 1048576).toFixed(1) + ' Mo/s';
-    if (bytesPerSec >= 1024) return (bytesPerSec / 1024).toFixed(0) + ' Ko/s';
-    return bytesPerSec.toFixed(0) + ' o/s';
+    if (bytesPerSec >= 1073741824)
+      return (bytesPerSec / 1073741824).toFixed(1) + ' ' + perSecond($t('dashboard.unit_gb'));
+    if (bytesPerSec >= 1048576)
+      return (bytesPerSec / 1048576).toFixed(1) + ' ' + perSecond($t('dashboard.unit_mb'));
+    if (bytesPerSec >= 1024)
+      return (bytesPerSec / 1024).toFixed(0) + ' ' + perSecond($t('dashboard.unit_kb'));
+    return bytesPerSec.toFixed(0) + ' ' + perSecond($t('dashboard.unit_b'));
   }
 
   const LOCALE_MAP: Record<string, string> = { en: 'en-US', fr: 'fr-FR', de: 'de-DE', es: 'es-ES' };
@@ -102,6 +100,11 @@
         api.getServerDetails(),
         api.getHealthData(),
       ]);
+      // The API client *resolves* `{ success: false }` on an HTTP refusal (it
+      // only throws on a transport failure), so waiting for the `catch` left a
+      // 500/401 completely silent: every card printed 0 / "—" as if the host
+      // had reported those numbers.
+      let failure = '';
       if (detailsRes.success) {
         const prev = prevNetTraffic;
         const now = Date.now();
@@ -125,14 +128,22 @@
         prevNetTraffic = prev;
         prevNetSampleAt = now;
         serverDetails = detailsRes.data;
+      } else {
+        failure = detailsRes.message || detailsRes.error || translate('dashboard.load_failed');
       }
       if (healthRes.success) {
         health = healthRes.data;
         if (healthRes.data?.filesystems) {
           storage = healthRes.data.filesystems.slice(0, 4);
         }
+      } else {
+        failure =
+          failure ||
+          healthRes.message ||
+          healthRes.error ||
+          translate('dashboard.health_load_failed');
       }
-      error = '';
+      error = failure;
     } catch (e) {
       error = translate('dashboard.load_failed');
       console.error('Dashboard error:', e);
@@ -194,6 +205,26 @@
           ? $t('dashboard.health_hint_critical')
           : $t('dashboard.health_hint_unknown');
 
+  // Memory sub-line: `ram_type` comes back as an empty string and the speed as
+  // 0 when `dmidecode` could not answer (it needs root), so the old
+  // `{type} · {speed} MT/s` printed a bare "· 0 MT/s" — a measurement that was
+  // never taken. Join only the values that exist.
+  $: memSub =
+    [mem?.ram_type, mem?.ram_speed_mhz ? `${mem.ram_speed_mhz} MT/s` : null]
+      .filter((v): v is string => typeof v === 'string' && v.length > 0)
+      .join(' · ') || '—';
+
+  // The health verdict carries its own colour: a warning printed in success
+  // green reads as "everything is fine" next to a 69/100 gauge.
+  $: healthTone =
+    healthStatus === 'healthy'
+      ? 'text-[var(--hv-success-text)]'
+      : healthStatus === 'warning'
+        ? 'text-[var(--hv-warning-text)]'
+        : healthStatus === 'unhealthy'
+          ? 'text-[var(--hv-error-text)]'
+          : 'text-[var(--hv-shell-text-2)]';
+
   $: cpuPct = health?.cpu_usage ?? 0;
   $: cpuCores = cpu?.per_core_usage ?? [];
   $: cpuBarData = (cpuCores as any[]).map((core, i) => ({
@@ -230,12 +261,12 @@
   const cardHead = 'flex items-center gap-3';
   // v2 card header: a 30px tinted squircle holding the card's 16-20px glyph,
   // not a 52px hero tile.
-  const cardIcon = 'grid place-items-center w-[30px] h-[30px] rounded-[9px] flex-none';
+  const cardIcon = 'grid place-items-center w-[30px] h-[30px] rounded-badge flex-none';
   const cardName = 'text-c-md font-semibold text-[var(--hv-shell-text-strong)]';
   const cardSub = 'text-c-sm text-[var(--hv-shell-text-2)] mt-0.5';
   const kvRow = 'flex items-center justify-between min-h-[44px] border-t border-[var(--hv-shell-border-soft)] text-sm text-[var(--hv-shell-text-2)]';
   const mono = 'font-[family-name:var(--hv-font-mono)] text-sm text-[var(--hv-shell-text-strong)]';
-  const iconBlue = cn(cardIcon, 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]');
+  const iconBlue = cn(cardIcon, 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]');
   const iconGreen = cn(cardIcon, 'bg-[var(--hv-success-bg)] text-[var(--hv-success-text)]');
   const iconAmber = cn(cardIcon, 'bg-[var(--hv-warning-bg)] text-[var(--hv-warning)]');
   const iconCyan = cn(cardIcon, 'bg-[var(--hv-primary-selected-bg)] text-[var(--hv-primary)]');
@@ -263,7 +294,11 @@
     <div data-testid="dashboard-loading" class="flex items-center justify-center py-20 text-[var(--hv-shell-text-3)] text-base">{$t('dashboard.loading_metrics')}</div>
   {:else}
     {#if error}
-      <div class="px-5 py-3 rounded-md bg-[rgba(255,107,107,0.15)] border border-[rgba(255,107,107,0.3)] text-[var(--hv-error-text)] text-sm">{error}</div>
+      <div
+        role="alert"
+        data-testid="dashboard-error"
+        class="px-5 py-3 rounded-md bg-[var(--hv-error-bg)] border border-[var(--hv-error)]/30 text-[var(--hv-error-text)] text-sm"
+      >{error}</div>
     {/if}
 
     <div data-testid="dashboard-content" class="@container">
@@ -318,7 +353,7 @@
               <div class="text-sm text-[var(--hv-shell-text-2)] mt-1">{$t('dashboard.health_out_of')}</div>
             </div>
           </div>
-          <div data-testid="dashboard-health-label" class="mt-4 text-xl font-semibold text-[var(--hv-success-text)]">{healthLabel}</div>
+          <div data-testid="dashboard-health-label" class={cn('mt-4 text-xl font-semibold', healthTone)}>{healthLabel}</div>
           <div data-testid="dashboard-health-hint" data-health-status={healthStatus} class="mt-1.5 text-sm leading-relaxed text-center text-[var(--hv-shell-text-2)] text-pretty">{healthHint}</div>
           <div class="self-stretch flex flex-col gap-0.5 mt-5 pt-4 border-t border-[var(--hv-shell-border-soft)]">
             <div class={kvRow}><span>{$t('dashboard.uptime_label')}</span><span class={mono}>{osInfo?.uptime ?? '—'}</span></div>
@@ -368,7 +403,7 @@
             </span>
             <div class="flex-1 min-w-0">
               <div class={cardName}>{$t('dashboard.memory')}</div>
-              <div class={cardSub}>{mem?.ram_type ?? '—'} · {mem?.ram_speed_mhz ?? '—'} MT/s</div>
+              <div class={cardSub}>{memSub}</div>
             </div>
           </div>
           {/snippet}
@@ -388,9 +423,9 @@
           </div>
           <div data-testid="dashboard-mem-labels" class="flex justify-between mt-2.5 font-[family-name:var(--hv-font-mono)] text-sm text-[var(--hv-shell-text-2)]">
             <span>{memUsedGB} {$t('dashboard.used_suffix')}</span>
-            <span>{memTotalGB} Go</span>
+            <span>{memTotalGB} {$t('dashboard.unit_gb')}</span>
           </div>
-          <div class="text-sm text-[var(--hv-shell-text-2)] mt-5">Swap</div>
+          <div class="text-sm text-[var(--hv-shell-text-2)] mt-5">{$t('dashboard.swap')}</div>
           <div class="h-[18px] mt-2 rounded-full bg-[var(--hv-shell-fill)] overflow-hidden">
             <div class="h-full rounded-full bg-[linear-gradient(90deg,var(--hv-primary),var(--hv-primary-400))]" style="width: {Math.min(swapPct, 100)}%"></div>
           </div>
@@ -418,9 +453,6 @@
                 <div class={cardSub}>{gpu.gpu_type ?? '—'}</div>
               </div>
             </div>
-            {/snippet}
-            {#snippet actions()}
-            <span class="inline-flex items-center h-11 px-3 flex-none rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary)] text-c-base font-bold">{gpu.gpu_type ?? 'GPU'}</span>
             {/snippet}
             {#if gpu.utilization_percent !== null && gpu.utilization_percent !== undefined}
               <div class="flex gap-5 mt-5">
@@ -485,8 +517,8 @@
             <div class="flex flex-col gap-0.5">
               {#if mb.model}<div class={kvRow}><span>{$t('dashboard.model')}</span><span class={mono}>{mb.model}</span></div>{/if}
               {#if mb.bios_version}<div class={kvRow}><span>{$t('dashboard.bios')}</span><span class={mono}>{mb.bios_version}</span></div>{/if}
-              {#if mb.bios_date}<div class={kvRow}><span>Date BIOS</span><span class={mono}>{mb.bios_date}</span></div>{/if}
-              {#if mb.chipset}<div class={kvRow}><span>Chipset</span><span class={mono}>{mb.chipset}</span></div>{/if}
+              {#if mb.bios_date}<div class={kvRow}><span>{$t('dashboard.bios_date')}</span><span class={mono}>{mb.bios_date}</span></div>{/if}
+              {#if mb.chipset}<div class={kvRow}><span>{$t('dashboard.chipset')}</span><span class={mono}>{mb.chipset}</span></div>{/if}
             </div>
           </SectionCard>
         {/if}
@@ -564,7 +596,7 @@
               <div class="flex-1 min-w-0">
                 <div class="text-base font-semibold">{$t('dashboard.smart_health')}</div>
                 <div data-testid="dashboard-smart-detail" class="text-sm text-[var(--hv-shell-text-2)] mt-0.5">
-                  {smartSummary}{#if lastSelfTest} · {$t('dashboard.last_test')} {lastSelfTest}{:else} · {$t('dashboard.never_tested')}{/if}
+                  {smartSummary} · {lastSelfTest ? `${$t('dashboard.last_test')} ${lastSelfTest}` : $t('dashboard.never_tested')}
                 </div>
               </div>
               <span class="font-[family-name:var(--hv-font-mono)] text-2xl font-bold text-[var(--hv-success-text)]">{diskHealthy} / {diskTotal}</span>
@@ -598,16 +630,26 @@
                 <div data-testid="dashboard-net-iface" class="px-5 py-4 rounded-lg bg-[var(--hv-shell-fill)] border border-[var(--hv-shell-border-soft)]">
                   <div class="flex items-center gap-3 min-w-0">
                     <span class="font-[family-name:var(--hv-font-mono)] text-c-xl font-bold min-w-0 truncate">{iface.name}</span>
-                    <span class="inline-flex flex-none items-center gap-2 h-[34px] px-3 rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary)] text-xs font-bold">
-                      <span class="w-2 h-2 rounded-full bg-[var(--hv-primary)]"></span>
-                      {iface.carrier ? 'ACTIVE' : 'DOWN'}
+                    <span
+                      class="inline-flex flex-none items-center gap-2 h-[34px] px-3 rounded-full text-xs font-bold"
+                      class:bg-[var(--hv-success-bg)]={iface.carrier}
+                      class:text-[var(--hv-success-text)]={iface.carrier}
+                      class:bg-[var(--hv-shell-fill)]={!iface.carrier}
+                      class:text-[var(--hv-shell-text-2)]={!iface.carrier}
+                    >
+                      <span
+                        class="w-2 h-2 rounded-full"
+                        class:bg-[var(--hv-success)]={iface.carrier}
+                        class:bg-[var(--hv-shell-border-strong)]={!iface.carrier}
+                      ></span>
+                      {iface.carrier ? $t('dashboard.iface_up') : $t('dashboard.iface_down')}
                     </span>
                     <span class="flex-none text-right text-sm text-[var(--hv-shell-text-2)] whitespace-nowrap">{iface.link_speed_mbps ? iface.link_speed_mbps + ' Mb/s' : '—'}</span>
                   </div>
                   <div class="grid grid-cols-2 gap-x-5 gap-y-0.5 mt-3 @max-[768px]:grid-cols-1">
                     {#if iface.ipv4?.length}<div class={cn(kvRow, 'gap-3')}><span class="flex-none">IPv4</span><span class={cn(mono, 'min-w-0 truncate text-right')}>{iface.ipv4[0]}</span></div>{/if}
                     {#if iface.mac_address}<div class={cn(kvRow, 'gap-3')}><span class="flex-none">MAC</span><span class={cn(mono, 'min-w-0 truncate text-right')}>{iface.mac_address}</span></div>{/if}
-                    {#if iface.driver}<div class={cn(kvRow, 'gap-3')}><span class="flex-none">Driver</span><span class={cn(mono, 'min-w-0 truncate text-right')}>{iface.driver}</span></div>{/if}
+                    {#if iface.driver}<div class={cn(kvRow, 'gap-3')}><span class="flex-none">{$t('dashboard.driver')}</span><span class={cn(mono, 'min-w-0 truncate text-right')}>{iface.driver}</span></div>{/if}
                   </div>
                   <div class="flex gap-3 mt-3 min-w-0">
                     <div class="flex-1 min-w-0 flex items-center gap-2.5 h-[52px] px-4 rounded-md bg-[var(--hv-success-bg)]">

@@ -526,6 +526,64 @@ async fn test_run_now_refuses_when_the_backend_is_not_installed() {
 }
 
 #[tokio::test]
+async fn test_a_failed_scheduled_run_waits_for_the_next_interval() {
+    let h = setup().await;
+    let (mut router, admin, _member) = signed_in(&h).await;
+    let mut request = valid_job();
+    request["backend"] = json!("btrfs");
+    request["source_dataset"] = json!("hv-test-pool-that-does-not-exist");
+    request["destination_kind"] = json!("local");
+    request["destination_dataset"] = json!("/mnt/hv-test-destination");
+    request["destination_host"] = json!(null);
+    request["destination_user"] = json!(null);
+    request["destination_port"] = json!(22);
+    request["interval_minutes"] = json!(5);
+    request["keep_last"] = json!(1);
+    request["bandwidth_kbps"] = json!(0);
+    let (status, body) = send(
+        &mut router,
+        Method::POST,
+        "/api/replication",
+        Some(&admin),
+        Some(request),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["data"]["job"]["id"].as_i64().expect("id");
+
+    // Call the scheduler directly: this must record a failed run even on a host
+    // without the Btrfs binary (the HTTP capability gate is tested separately).
+    let repo = homevault::storage::ReplicationRepository::new(h.state.db.pool());
+    let job = repo.find(id).await.unwrap().unwrap();
+    let before = chrono::Utc::now();
+    let result = homevault::replication_scheduler::run_job(&h.state, &job).await;
+    assert!(result.is_err(), "a missing pool must fail the run");
+    let after = chrono::Utc::now();
+
+    let saved = repo.find(id).await.unwrap().unwrap();
+    assert_eq!(saved.last_status.as_deref(), Some("failed"));
+    let next = chrono::DateTime::parse_from_rfc3339(
+        saved
+            .next_run_at
+            .as_deref()
+            .expect("a scheduled job keeps a next run"),
+    )
+    .unwrap()
+    .with_timezone(&chrono::Utc);
+    // The old bug kept the already-due timestamp, so the 60-second poll retried
+    // and notified again within a minute. The next attempt must be one normal
+    // five-minute interval away (with a little clock slack for the assertions).
+    assert!(
+        next >= before + chrono::Duration::minutes(4),
+        "next run {next} is too soon after {before}"
+    );
+    assert!(
+        next <= after + chrono::Duration::minutes(6),
+        "next run {next} is too late after {after}"
+    );
+}
+
+#[tokio::test]
 async fn test_deleting_an_unknown_job_is_a_clean_error() {
     let h = setup().await;
     let (mut router, admin, _member) = signed_in(&h).await;

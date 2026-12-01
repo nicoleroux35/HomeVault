@@ -164,7 +164,12 @@ pub struct AuditQuery {
     pub action: Option<String>,
     /// Case-insensitive substring match on the message.
     pub q: Option<String>,
+    // `AuditQuery` is flattened into `AuditExportQuery`, and `serde_urlencoded`
+    // buffers a flattened map as strings — a bare `Option<u32>` here made
+    // `GET /audit/export?limit=…` answer `400 The request is not valid.`
+    #[serde(default, deserialize_with = "crate::utils::deserialize_opt_number")]
     pub limit: Option<u32>,
+    #[serde(default, deserialize_with = "crate::utils::deserialize_opt_number")]
     pub offset: Option<u32>,
 }
 

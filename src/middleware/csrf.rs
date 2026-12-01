@@ -27,11 +27,12 @@
 use crate::handlers::AppState;
 use axum::{
     extract::{Request, State},
-    http::StatusCode,
     middleware::Next,
     response::Response,
 };
 use std::sync::Arc;
+
+use crate::utils::ResponseHelper;
 
 /// Axum middleware that validates CSRF tokens on state-changing requests.
 ///
@@ -62,14 +63,14 @@ pub async fn csrf_middleware(
     State(state): State<Arc<AppState>>,
     request: Request,
     next: Next,
-) -> Result<Response, StatusCode> {
+) -> Response {
     // CSRF is only enforced on state-changing methods.
     let method = request.method().clone();
     if method == axum::http::Method::GET
         || method == axum::http::Method::HEAD
         || method == axum::http::Method::OPTIONS
     {
-        return Ok(next.run(request).await);
+        return next.run(request).await;
     }
 
     let headers = request.headers().clone();
@@ -83,7 +84,7 @@ pub async fn csrf_middleware(
     // rejected on its own merits by the handler's own require_auth/
     // require_admin check. Either way, there is no session to protect here.
     let Some(session_token) = session_token else {
-        return Ok(next.run(request).await);
+        return next.run(request).await;
     };
 
     let csrf_token = headers.get("x-csrf-token").and_then(|h| h.to_str().ok());
@@ -94,7 +95,7 @@ pub async fn csrf_middleware(
             .validate_session_csrf_token(&session_token, token)
             .await
         {
-            return Ok(next.run(request).await);
+            return next.run(request).await;
         }
     }
 
@@ -112,7 +113,11 @@ pub async fn csrf_middleware(
         let (parts, body) = request.into_parts();
         let bytes = match axum::body::to_bytes(body, usize::MAX).await {
             Ok(b) => b,
-            Err(_) => return Err(StatusCode::FORBIDDEN),
+            Err(_) => {
+                return ResponseHelper::json_forbidden(
+                    "A valid CSRF token is required for this request.".to_string(),
+                )
+            }
         };
 
         if let Ok(form) = std::str::from_utf8(&bytes) {
@@ -127,18 +132,21 @@ pub async fn csrf_middleware(
                             .await
                         {
                             let req = Request::from_parts(parts, axum::body::Body::from(bytes));
-                            return Ok(next.run(req).await);
+                            return next.run(req).await;
                         }
                     }
                 }
             }
         }
 
-        // No (valid) token found in the form body — reject.
-        return Err(StatusCode::FORBIDDEN);
+        // No (valid) token found in the form body — reject with the envelope
+        // the client expects; an empty 403 made `await response.json()` throw.
+        return ResponseHelper::json_forbidden(
+            "A valid CSRF token is required for this request.".to_string(),
+        );
     }
 
-    Err(StatusCode::FORBIDDEN)
+    ResponseHelper::json_forbidden("A valid CSRF token is required for this request.".to_string())
 }
 
 /// Minimal percent-decoding for form field values (handles + and %XX).

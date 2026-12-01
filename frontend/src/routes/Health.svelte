@@ -19,6 +19,7 @@
   import { onMount } from 'svelte';
   import { api } from '$lib/services/api';
   import { t, translate } from '$lib/stores/i18n';
+  import { healthCheckLabel } from '$lib/utils/healthChecks';
   import { onAppVisible } from '$lib/utils/autoRevalidate';
   import { Spinner, Button } from '$lib/components/theme';
   import { PageLayout, EmptyState } from '$lib/components/app';
@@ -92,25 +93,12 @@
   let schedulerError = '';
 
   // The 9 checks health.rs always runs, in a fixed, sensible display order —
-  // `checks` from the API is already in this order, but this also gives each
-  // one a translated display name (the raw `name` is a snake_case identifier
-  // like "disk_space", not something to show directly).
-  const CHECK_LABEL_KEYS: Record<string, string> = {
-    authentication: 'health.check_authentication',
-    storage: 'health.check_storage',
-    memory: 'health.check_memory',
-    disk_space: 'health.check_disk_space',
-    disk_smart: 'health.check_disk_smart',
-    raid_arrays: 'health.check_raid_arrays',
-    network: 'health.check_network',
-    services: 'health.check_services',
-    temperatures: 'health.check_temperatures',
-  };
-
-  function checkLabel(name: string): string {
-    const key = CHECK_LABEL_KEYS[name];
-    return key ? translate(key) : name;
-  }
+  // `checks` from the API is already in this order, and each one gets a
+  // translated display name (the raw `name` is a snake_case identifier like
+  // "disk_space", not something to show directly). The map lives in
+  // `$lib/utils/healthChecks` because the notification centre needs the same
+  // names for its `Health: <id>` alerts.
+  const checkLabel = healthCheckLabel;
 
   const PREDICTION_ATTR_KEYS: Record<number, string> = {
     5: 'health.disk_health_attr_5',
@@ -308,7 +296,7 @@
         >
           <div class="flex items-center gap-3 mb-4">
             <span
-              class="grid place-items-center w-8 h-8 rounded-[9px] flex-none"
+              class="grid place-items-center w-8 h-8 rounded-badge flex-none"
               style="background: {getStatusColor(check.status)}15; color: {getStatusColor(check.status)}"
             >
               <IconActivity size={20} />

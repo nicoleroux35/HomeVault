@@ -32,6 +32,13 @@
   let tools: Array<{ name: string; available: boolean; version: string | null }> = [];
   let devices: Array<{ device: string; name: string; size: number; model: string; transport: string; removable: boolean }> = [];
   let loading = true;
+  /** Why the tool/device probes failed, when they did. Shown once at the top:
+   *  without it a failed `lsblk` looked like "this host has no disks" and a
+   *  failed tool probe like "none of the tools are installed". */
+  let loadError = '';
+  /** `false` when the availability probe itself failed — then "Not Found" is
+   *  not an answer, it is a guess. */
+  let toolsKnown = true;
 
   // -- Modes simple/avancé --
   let ddMode: 'simple' | 'advanced' = 'simple';
@@ -58,6 +65,9 @@
   let tdDevice = '';
   let tdAnalyzing = false;
   let tdResult: any = null;
+  /** The deep scan's own answer: its message and the transcript TestDisk
+   *  printed while it looked for lost partitions. */
+  let tdDeep: { message: string; log: string } | null = null;
 
   // -- PhotoRec --
   let prDevice = '';
@@ -104,6 +114,10 @@
     const r = await api.getRescueTools();
     if (r.success && r.data) {
       tools = (r.data as any).tools || [];
+      toolsKnown = true;
+    } else {
+      toolsKnown = false;
+      loadError = r.message || r.error || translate('rescue.discovery_failed');
     }
   }
 
@@ -111,6 +125,8 @@
     const r = await api.getRescueDevices();
     if (r.success && r.data) {
       devices = r.data as any;
+    } else {
+      loadError = r.message || r.error || translate('rescue.discovery_failed');
     }
   }
 
@@ -281,8 +297,19 @@
       return;
     }
     tdAnalyzing = true;
+    tdDeep = null;
     const r = await api.testdiskRebuild(tdDevice);
-    if (!r.success) {
+    if (r.success) {
+      // The deep scan is the whole point of this action and it returns the
+      // transcript TestDisk printed while hunting for lost partitions. The
+      // screen used to throw both away, so a completed scan was
+      // indistinguishable from a click that did nothing at all.
+      const data = (r.data ?? {}) as { message?: string; log?: string };
+      tdDeep = {
+        message: data.message || translate('rescue.deep_scan_done'),
+        log: typeof data.log === 'string' ? data.log : '',
+      };
+    } else {
       notifyRescueError(r.message || translate('rescue.testdisk_rebuild_failed'));
     }
     tdAnalyzing = false;
@@ -356,6 +383,15 @@
     });
     if (!r.success) {
       notifyRescueError(r.message || translate('rescue.mdadm_repair_failed'));
+    } else {
+      // The server answers with the array's own sentence ("A repair is
+      // running on md0"). Nothing showed it before, so a repair that started
+      // looked exactly like a button that did nothing.
+      const message = (r.data as any)?.message || translate('rescue.mdadm_repair_done');
+      notificationsStore.add({ title: $t('rescue.title'), message, type: 'success' });
+      // A repair changes the array's state: re-read it rather than leaving the
+      // previous diagnostic on screen as if it were still current.
+      if (mdDiagnostic) await diagnoseMdadm();
     }
     mdRepairing = false;
   }
@@ -379,9 +415,15 @@
        header — the header is icon + title only since the 2026-09-14
        standardization. Each tab renders exactly one, for its own tool. -->
   <span data-testid="rescue-tool-badge">
-    <Badge variant={toolAvailable(name) ? 'success' : 'error'}>
-      {toolAvailable(name) ? $t('rescue.available') : $t('rescue.not_found')}
-    </Badge>
+    {#if !toolsKnown}
+      <!-- The probe itself failed: "Not Found" would be a guess, not an
+           answer, and the reason is shown at the top of the page. -->
+      <Badge variant="warning">{$t('rescue.status_unknown')}</Badge>
+    {:else}
+      <Badge variant={toolAvailable(name) ? 'success' : 'error'}>
+        {toolAvailable(name) ? $t('rescue.available') : $t('rescue.not_found')}
+      </Badge>
+    {/if}
   </span>
 {/snippet}
 
@@ -406,6 +448,11 @@
     </div>
   {:else}
     <div class="flex flex-col gap-6">
+      {#if loadError}
+        <div data-testid="rescue-discovery-error">
+          <Alert variant="error">{$t('rescue.discovery_failed')} — {loadError}</Alert>
+        </div>
+      {/if}
       {#if activeTab === 'ddrescue'}
         <SectionCard title={$t('rescue.dd_title')}>
           {#snippet actions()}
@@ -526,6 +573,21 @@
           </div>
 
           {#if tdAnalyzing}<div class="mt-4"><Spinner /></div>{/if}
+
+          {#if tdDeep}
+            <!-- The deep scan's answer. Before this the response was parsed
+                 for nothing, so the admin got no evidence the scan had run at
+                 all, let alone what it found. -->
+            <div data-testid="rescue-deep-scan-result" class="mt-4">
+              <Alert variant="success">{tdDeep.message}</Alert>
+              {#if tdDeep.log.trim()}
+                <h3 class="text-lg font-semibold text-[var(--hv-neutral-800)] my-3">{$t('rescue.deep_scan_result')}</h3>
+                <pre class="m-0 max-h-[320px] overflow-auto p-3 rounded-md border border-[var(--hv-border)] bg-[var(--hv-neutral-50)] text-xs font-[family-name:var(--hv-font-mono)] text-[var(--hv-neutral-800)] whitespace-pre-wrap">{tdDeep.log}</pre>
+              {:else}
+                <p class="mt-2 mb-0 text-xs text-[var(--hv-neutral-500)]" data-testid="rescue-deep-scan-empty">{$t('rescue.deep_scan_no_output')}</p>
+              {/if}
+            </div>
+          {/if}
 
           {#if tdResult}
             <div class="my-4 border-t border-[var(--hv-border)]"></div>

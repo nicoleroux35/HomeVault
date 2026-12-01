@@ -19,7 +19,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import { api } from '$lib/services/api';
-  import { isAdmin } from '$lib/stores/auth';
+  import { isAdmin, authStore } from '$lib/stores/auth';
   import { languageStore, t, translate } from '$lib/stores/i18n';
   import { IconBrain, IconSend, IconSparkles, IconTrash, IconHistory, IconPlus, IconCopy, IconCheck, IconRefresh, IconSquare } from '$lib/icons/lucide';
   import WindowHeader from '$lib/components/desktop/WindowHeader.svelte';
@@ -64,6 +64,7 @@
   // (ROADMAP 4.1).
   let kbEmpty = false;
   let kbIndexing = false;
+  let indexError = '';
   let kbPoll: ReturnType<typeof setInterval> | null = null;
 
   $: if (messagesContainer && messages.length > 0) {
@@ -75,6 +76,16 @@
     checkOllama();
     checkKnowledgeBase();
   });
+
+  // The window can be opened before (or outlive) the auth store's hydration
+  // and the account can switch without a page reload (logout → login). Reload
+  // the history whenever the signed-in account changes, so one person's
+  // conversations never linger on another person's screen.
+  let historyOwner: string | undefined = undefined;
+  $: if ($authStore.user?.username !== historyOwner) {
+    historyOwner = $authStore.user?.username;
+    if (historyOwner !== undefined) loadConversations();
+  }
 
   onDestroy(stopKbPoll);
 
@@ -104,7 +115,12 @@
   }
 
   async function indexKnowledgeBase() {
+    indexError = '';
     const res: any = await api.ragIndex();
+    if (res && res.success === false) {
+      indexError = res.message || res.error || translate('chat.rag_index_failed');
+      return;
+    }
     if (res?.success) {
       // The poll is what clears the notice, once the index actually has
       // documents — a failed reindex keeps it actionable. It is armed here,
@@ -119,7 +135,12 @@
     try {
       const res: any = await api.chatListModels();
       const running = !!res?.data?.ollama_running;
-      const models: unknown[] = res?.data?.models ?? [];
+      // Chat models only: `/chat/models` also lists the knowledge base's
+      // embedding model, which cannot answer a message — counting it would
+      // show "Online" to an operator whose every send then fails.
+      const models: any[] = (res?.data?.models ?? []).filter(
+        (m: any) => !m?.capabilities?.length || m.capabilities.includes('completion')
+      );
       if (res?.data?.current) modelName = res.data.current;
       ollamaStatus = running ? (models.length > 0 ? 'online' : 'nomodel') : 'offline';
     } catch {
@@ -127,27 +148,49 @@
     }
   }
 
+  /**
+   * Storage key for the saved conversations, scoped to the signed-in account.
+   *
+   * The history used to live under the single key `ollama_conversations`, so on
+   * a shared browser (a NAS is normally used by several household accounts, and
+   * the desktop keeps one origin's localStorage for all of them) every account
+   * read the previous one's chats — including whatever they had asked about
+   * their files. The assistant's history is per-person, so the key is too.
+   */
+  function conversationsKey(): string {
+    return `ollama_conversations:${$authStore.user?.username ?? 'anonymous'}`;
+  }
+
   function loadConversations() {
-    const saved = localStorage.getItem('ollama_conversations');
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        conversations = parsed.map((conv: any) => ({
-          ...conv,
-          lastUpdated: new Date(conv.lastUpdated),
-          messages: conv.messages.map((msg: any) => ({
-            ...msg,
-            timestamp: new Date(msg.timestamp)
-          }))
-        }));
-      } catch (error) {
-        console.error('Failed to load conversations:', error);
-      }
+    conversations = [];
+    let saved: string | null = null;
+    try {
+      saved = localStorage.getItem(conversationsKey());
+    } catch {
+      return; // storage unavailable (private mode / quota) — start empty
+    }
+    if (!saved) return;
+    try {
+      const parsed = JSON.parse(saved);
+      conversations = parsed.map((conv: any) => ({
+        ...conv,
+        lastUpdated: new Date(conv.lastUpdated),
+        messages: conv.messages.map((msg: any) => ({
+          ...msg,
+          timestamp: new Date(msg.timestamp)
+        }))
+      }));
+    } catch (error) {
+      console.error('Failed to load conversations:', error);
     }
   }
 
   function saveConversations() {
-    localStorage.setItem('ollama_conversations', JSON.stringify(conversations));
+    try {
+      localStorage.setItem(conversationsKey(), JSON.stringify(conversations));
+    } catch {
+      // Over quota: the conversation stays in this window's memory.
+    }
   }
 
   function scrollToBottom() {
@@ -527,6 +570,7 @@
                 <p class="m-0 text-sm text-[var(--hv-shell-text-strong)]" role="status">{$t('chat.rag_no_index')}</p>
                 {#if $isAdmin}
                   <button data-testid="chat-kb-index" class="self-start px-3 py-1.5 rounded-lg border-none bg-[var(--hv-primary)] text-white text-xs font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-default" onclick={indexKnowledgeBase} disabled={kbIndexing}>{kbIndexing ? $t('chat.rag_indexing') : $t('chat.rag_index_start')}</button>
+                  {#if indexError}<p class="m-0 text-xs text-[var(--hv-error)]" role="alert">{indexError}</p>{/if}
                 {/if}
               </div>
             {/if}
@@ -591,7 +635,7 @@
           </div>
         {/if}
         <div class="flex items-center gap-2">
-          <button data-testid="chat-history-btn" class={cn('grid place-items-center w-12 h-12 flex-none rounded-lg border border-[var(--hv-shell-border-strong)] bg-[var(--hv-shell-fill)] text-[var(--hv-shell-text-strong)] cursor-pointer', showHistory && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]')} class:active={showHistory} onclick={toggleHistory} title={$t('chat.history_title')} aria-label={$t('chat.history_title')}><IconHistory size={26} strokeWidth={1.8} /></button>
+          <button data-testid="chat-history-btn" class={cn('grid place-items-center w-12 h-12 flex-none rounded-lg border border-[var(--hv-shell-border-strong)] bg-[var(--hv-shell-fill)] text-[var(--hv-shell-text-strong)] cursor-pointer', showHistory && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]')} class:active={showHistory} onclick={toggleHistory} title={$t('chat.history_title')} aria-label={$t('chat.history_title')}><IconHistory size={26} strokeWidth={1.8} /></button>
           <div class="flex-1 min-w-0">
             <textarea data-testid="chat-input" class="w-full resize-none border border-[var(--hv-shell-border-strong)] rounded-md bg-[var(--hv-shell-border-soft)] px-4 py-3 text-sm text-[var(--hv-shell-text-strong)] outline-none focus:border-[var(--hv-primary)]" bind:value={input} onkeydown={handleKeydown} placeholder={$t('chat.input_placeholder')} rows="1" disabled={sending}></textarea>
           </div>

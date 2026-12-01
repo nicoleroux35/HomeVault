@@ -21,6 +21,7 @@
 
 //! Backup-destination watchdog (P2.3).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,6 +64,9 @@ pub fn verification_due(tenant: &BackupTenant, now: DateTime<Utc>) -> bool {
     if tenant.verify_enabled == 0 {
         return false;
     }
+    if tenant.last_verify_status.as_deref() != Some("success") {
+        return true;
+    }
     match tenant
         .last_verified_at
         .as_deref()
@@ -78,6 +82,7 @@ pub fn verification_due(tenant: &BackupTenant, now: DateTime<Utc>) -> bool {
 pub async fn run_scheduler_loop(state: Arc<AppState>) {
     let mut quota_tick = tokio::time::interval(Duration::from_secs(QUOTA_POLL_SECS));
     let mut verify_tick = tokio::time::interval(Duration::from_secs(3600));
+    let verify_running = Arc::new(AtomicBool::new(false));
     loop {
         tokio::select! {
             _ = quota_tick.tick() => {
@@ -86,8 +91,18 @@ pub async fn run_scheduler_loop(state: Arc<AppState>) {
                 }
             }
             _ = verify_tick.tick() => {
-                if let Err(e) = verify_due(&state).await {
-                    tracing::warn!("Backup destination verification pass failed: {e}");
+                // Verification can take ten minutes per tenant. Run it on a
+                // separate task so a slow repository never delays quota
+                // enforcement on this scheduler loop.
+                if !verify_running.swap(true, Ordering::SeqCst) {
+                    let state = state.clone();
+                    let running = verify_running.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = verify_due(&state).await {
+                            tracing::warn!("Backup destination verification pass failed: {error}");
+                        }
+                        running.store(false, Ordering::SeqCst);
+                    });
                 }
             }
         }
@@ -98,15 +113,32 @@ pub async fn run_scheduler_loop(state: Arc<AppState>) {
 pub async fn enforce_quotas(state: &Arc<AppState>) -> Result<(), String> {
     let repo = BackupTenantRepository::new(state.db.pool());
     let tenants = repo.list().await.map_err(|e| e.to_string())?;
-    if tenants.is_empty() {
-        return Ok(());
-    }
-    let mut changed = false;
+    let mut measurement_error = None;
     for tenant in &tenants {
         let path = std::path::PathBuf::from(&tenant.repo_path);
-        let used = tokio::task::spawn_blocking(move || backup_target::dir_size(&path))
+        let measured = tokio::task::spawn_blocking(move || backup_target::dir_size(&path))
             .await
             .map_err(|e| format!("size task panicked: {e}"))?;
+        let used = match measured {
+            Ok(used) => used,
+            Err(error) => {
+                // Fail closed: an unreadable repository may still be over its
+                // quota, so keep/revoke access instead of restoring it from a
+                // fabricated zero-byte measurement.
+                repo.set_over_quota(tenant.id, true)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tracing::warn!(
+                    "Backup tenant '{}' could not be measured ({error}); access remains revoked",
+                    tenant.name
+                );
+                measurement_error = Some(format!(
+                    "backup tenant '{}' could not be measured: {error}",
+                    tenant.name
+                ));
+                continue;
+            }
+        };
         match quota_action(tenant, used) {
             QuotaAction::Revoke => {
                 repo.set_over_quota(tenant.id, true)
@@ -116,7 +148,6 @@ pub async fn enforce_quotas(state: &Arc<AppState>) -> Result<(), String> {
                     "Backup tenant '{}' is over its quota ({} of {} bytes): access revoked",
                     tenant.name, used, tenant.quota_bytes
                 ));
-                changed = true;
             }
             QuotaAction::Restore => {
                 repo.set_over_quota(tenant.id, false)
@@ -126,21 +157,21 @@ pub async fn enforce_quotas(state: &Arc<AppState>) -> Result<(), String> {
                     "Backup tenant '{}' is back under its quota ({} of {} bytes): access restored",
                     tenant.name, used, tenant.quota_bytes
                 ));
-                changed = true;
             }
             QuotaAction::Keep => {}
         }
     }
-    if changed {
-        let tenants = repo.list().await.map_err(|e| e.to_string())?;
-        let settings = backup_target::load_settings();
-        // Only the auth file has to change: the daemon re-reads it per request,
-        // so a revoked tenant stops working immediately.
-        if let Err(e) = backup_target::apply(&settings, &tenants) {
-            return Err(format!("the auth file could not be rewritten: {e}"));
-        }
+    // Reconcile on every pass, even when no quota transition occurred. This
+    // retries a previously failed auth write and clears orphan credentials when
+    // the tenant table becomes empty. `apply` only restarts when content changed.
+    let tenants = repo.list().await.map_err(|e| e.to_string())?;
+    let settings = backup_target::load_settings();
+    backup_target::apply(&settings, &tenants)
+        .map_err(|e| format!("the auth file could not be rewritten: {e}"))?;
+    match measurement_error {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// One verification pass over the tenants whose daily check is due.
@@ -173,6 +204,19 @@ pub async fn verify_due(state: &Arc<AppState>) -> Result<(), String> {
                     "Backup tenant '{}' failed its integrity check: {}",
                     tenant.name, e
                 ));
+                crate::notification_engine::notify(
+                    state,
+                    "backup.destinations",
+                    &format!("Backup destination: {}", tenant.name),
+                    &format!(
+                        "Destination '{}' failed its integrity check: {e}",
+                        tenant.name
+                    ),
+                    "error",
+                    "backup",
+                    "backup_target_scheduler",
+                )
+                .await;
             }
         }
     }
@@ -225,10 +269,16 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 10, 31, 12, 0, 0).unwrap();
         let mut t = tenant(0, false);
         assert!(verification_due(&t, now), "never verified ⇒ due");
+        t.last_verify_status = Some("success".to_string());
         t.last_verified_at = Some((now - chrono::Duration::hours(23)).to_rfc3339());
         assert!(!verification_due(&t, now), "23h ago is not due yet");
         t.last_verified_at = Some((now - chrono::Duration::hours(24)).to_rfc3339());
         assert!(verification_due(&t, now));
+        t.last_verified_at = Some(now.to_rfc3339());
+        t.last_verify_status = Some("success".to_string());
+        assert!(!verification_due(&t, now));
+        t.last_verify_status = Some("failed".to_string());
+        assert!(verification_due(&t, now), "a failed check must be retried");
         // A corrupt timestamp is treated as "never verified".
         t.last_verified_at = Some("garbage".to_string());
         assert!(verification_due(&t, now));

@@ -196,12 +196,20 @@ test.describe('1 — Modal width ladder', () => {
     for (const expected of [
       'bg-popover',
       'text-popover-foreground',
-      'rounded-xl',
+      // The one surface stop (20px). `rounded-xl` is the 18px compatibility
+      // alias and must never be a container's corner again — CLAUDE.md lists
+      // "modal" among the 20px containers, and the dialog shipped 18px.
+      'rounded-2xl',
       'fixed',
       'outline-none',
     ]) {
       expect(cls, `base class "${expected}" dropped from dialog`).toContain(expected);
     }
+    // The rendered corner is the documented surface stop, not a second value.
+    expect(
+      await dialog.evaluate((el) => getComputedStyle(el).borderRadius),
+      'a dialog takes --hv-radius-2xl (the one surface corner)',
+    ).toBe('20px');
     // Animated entry/exit (tw-animate-css).
     expect(cls, 'dialog lost its open animation').toContain('data-open:animate-in');
     expect(cls, 'dialog lost its close animation').toContain('data-closed:animate-out');

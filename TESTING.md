@@ -1,5 +1,1672 @@
 # HomeVault — Test tracking
 
+## 2026-12-01 — Storage: Guided redundancy reachable once arrays exist (+ admin-gate fix)
+
+**Scope.** The guided-redundancy dialog (Storage → Virtual disks → *Suggest a
+RAID layout*) and the admin gating of the Storage screen. Frontend only.
+
+**Defect found and fixed: the suggestions became unreachable.** The dialog was
+offered **only** from the virtual-disks *empty* state
+(`{#if virtualDisks.length === 0}`). As soon as the machine owned a single
+array that empty state disappeared, so there was no way left to open the
+dialog — precisely when a home user plugs in an extra disk and wants to know
+what the new disks could become. A second entry point was added to the tab
+toolbar (`data-testid="storage-guided-redundancy"`), shown for admins whenever
+`virtualDisks.length > 0`; the empty state keeps its own call to action. The
+toolbar button and the empty-state button share the one dialog and the one
+`storage.guided_redundancy` label, so the label means the same action in both
+places.
+
+**Defect found and fixed: admin-only controls shown to members.** Three
+`{#if isAdmin}` blocks in `Storage.svelte` referenced the Svelte **store
+object** instead of its value (`$isAdmin`). A store object is always truthy, so
+the "import pool" button, the RAID-speed panel and the guided-redundancy
+buttons rendered for a non-admin too (the mutating endpoints are still
+`require_admin` server-side, but the UI should not offer a control that will be
+refused). All three now read `$isAdmin`, matching the other eight
+`$isAdmin` usages in the same file and every other screen.
+
+| Gate | Result |
+|---|---|
+| Frontend `npm run check` | **0 errors / 0 warnings** |
+| `tests/e2e/settings/guided-redundancy.spec.ts` | **+1 test, 9 total** — *the suggestions stay reachable once an array already exists*: one `virtual-disks` row is mocked (so the empty state is gone), the toolbar entry is asserted visible, clicked, and the dialog opens. The seven existing dialog behaviours (empty state, capacity/efficiency/failure figures, keyboard selection, details panel, two-step apply + close-on-success, refused apply stays open, focus trap) are unchanged |
+
+**Docs.** `docs/guides/guided-redundancy.md` "Where it lives" now names both
+entry points and explains why the toolbar one is required.
+
+---
+
+## 2026-12-01 — Explorer: Disc images (ISO) + Network locations (CIFS/NFS) in real conditions
+
+**Scope.** Only the two Explorer-integrated features the tasklist still had
+open: **Disc images** (read-only ISO/IMG mounting) and **Network locations**
+(CIFS/NFS remote mounts), both reached from the Explorer sidebar. Nothing else
+was re-run.
+
+**Real conditions.** A scratch instance running as **root** (production's
+service identity, so the `sudo` mount/losetup paths behave as on an
+appliance — `DATA_DIRECTORY=/tmp/opencode/hv-scratch PORT=8099`) served the
+current debug binary with the rebuilt frontend (`npm run check` 0/0,
+`npm run build` OK, 103 files pre-compressed). `e2eadmin` was seeded through
+`POST /api/auth/setup`. The mount round trips are genuine: a real ISO9660 image
+built with `genisoimage`, attached with the real `losetup`/`mount`; a real NFS
+export (`/etc/exports`, `exportfs -ra`) and a real Samba share (`smb.conf`,
+`smbpasswd`) on loopback, with `mount.nfs`/`mount.cifs` (nfs-common /
+cifs-utils) installed. Loop devices and `/proc/mounts` were inspected after
+every operation.
+
+**Two real production defects found and fixed:**
+
+| Feature | Defect | Effect in production |
+|---|---|---|
+| Disc images | `mount -o loop,ro,nosuid,nodev <device>` re-wrapped the **already-attached** loop device in a **second** loop device | every mounted image consumed **two** entries of the kernel's fixed loop pool (`max_loop` = 8 on a stock kernel), so the appliance held at most **four** images instead of eight (verified: 4 mounts → 8 `/dev/loop*`). Fixed by mounting the attached device with `-o ro,nosuid,nodev` (no `loop`): 4 mounts → 4 nodes. The sudoers grant was narrowed to match. |
+| Network locations | the per-location target `/mnt/homevault-remote/<name>` was created with `std::fs::create_dir_all`, which fails for the unprivileged `HV_SERVICE_USER=homevault` service (`/mnt` is root-owned) | the feature could not create a mount point under the optional non-root deployment. Fixed with `ensure_target_dir` (scoped `mkdir -p /mnt/*` grant, same as pools) + the installer pre-creates `/mnt/homevault-remote`. |
+
+A **third** defect surfaced in the new E2E: the Network-locations head placed
+two compact `.hv-ic` icon buttons (Refresh, Add) with **no sized box**, so their
+44px hit squares overlapped and the Add button intercepted the Refresh button's
+clicks (a real pointer-target bug on mouse *and* touch). Fixed by giving the
+actions a real 36px box + 8px gutter (centres 44px apart, pads abut, neither
+covers the other) in `RemoteMountPanel.svelte`.
+
+| Gate | Result |
+|---|---|
+| `cargo test --lib` (iso_mount + remote_mounts + setup grants) | **ok** — `iso_mount` 27, `remote_mounts` 11, the ISO-grant guard |
+| `cargo test --test iso_mount_integration` | **11 passed / 0 failed** |
+| `cargo test --test remote_mounts_integration` | **7 passed / 0 failed** |
+| `cargo fmt --check` / `cargo clippy --lib` | **clean / 0 warnings** |
+| `tests/e2e/explorer/explorer.spec.ts` §19 (network locations) | **5/5 Firefox and 5/5 Chromium** (19.4 exercises the 45 s deadline on an unroutable host; 19.5 is a real mount→network-root→browse→unmount→remount against the NFS export) |
+| `tests/e2e/explorer/explorer.spec.ts` §20 (disc images) | **4/4 Firefox and 4/4 Chromium** — a real `genisoimage`→`mount`→browse-through-Explorer→`umount` round trip that leaves **0** loop devices behind |
+| Frontend `npm run check` / `npm run build` | **0 errors / 0 warnings / OK** |
+
+The §20 round trip is new coverage: the Rust unit/integration suites still
+refuse to leave a device attached (they assert the argv and the containment
+directly), so §20 is the regression guard for the loop-pool fix (four images →
+four loop nodes, never eight). §19 gained a real CIFS/NFS round trip (skipped
+unless the operator sets `HV_E2E_NFS_SERVER`/`HV_E2E_NFS_EXPORT`), a
+save-without-connect case, and the non-admin 403.
+
+**Docs.** `docs/guides/iso-mount.md` (the read-only/`nosuid`/`nodev`/no-`loop`
+rule, the mount-point ownership note, the §20 test row), `docs/guides/remote-mounts.md`
+(the `/mnt` creation rule, the §19 test coverage). Backend files touched:
+`src/iso_mount.rs`, `src/handlers/iso_mount.rs`, `src/remote_mounts.rs`,
+`src/setup.rs`, `installer/install.sh`; frontend:
+`frontend/src/lib/components/explorer/RemoteMountPanel.svelte`.
+
+---
+
+## 2026-11-30 — DHCP, Local DNS, Fan control and UPS server mode in real conditions
+
+**Scope.** Only the four Settings features the tasklist still had open:
+**DHCP server**, **Local DNS server**, **Fan control** and **UPS server mode**.
+Nothing else was re-run. A scratch instance running as **root** (production's
+service identity, so `sudo` paths behave as they do on an appliance —
+`DATA_DIRECTORY=/tmp/hv-live PORT=18080`) served the current debug binary with
+the rebuilt frontend; a second instance on `:8080` backed the Playwright run.
+`hvadmin`/`e2eadmin` were seeded through `POST /api/auth/setup`.
+
+**Real conditions.** A real Wi-Fi interface (`wlp0s20f3`, `192.168.129.113/23`)
+on a LAN whose router (`192.168.128.1`) already serves DHCP; a real `dnsmasq`
+2.91; a real NUT 2.8.1 `upsd`, driven by a `dummy-ups` device so the server
+lifecycle and authentication are exercised end to end without a physical UPS.
+
+| Gate | Result |
+|---|---|
+| `cargo test --lib` | **3 089 passed / 0 failed** |
+| `cargo clippy --all-targets` | **clean** |
+| `cargo test --test dhcp_server_integration` | **21 passed / 0 failed** |
+| `cargo test --test local_dns_integration` | **14 passed / 0 failed** |
+| `cargo test --test fan_control_integration` | **17 passed / 0 failed** |
+| `cargo test --test ups_server_integration` | **13 passed / 0 failed** |
+| `cargo test --test phase4_auth_integration` | **6 passed / 0 failed** |
+| `tests/e2e/settings/{dhcp,local-dns,fan-control,ups-server}.spec.ts` | **36 passed / 0 failed** (Chromium) |
+| Frontend `npm run check` | **0 errors / 0 warnings** |
+| Frontend `npm run build` | **OK** (103 files pre-compressed) |
+
+| Feature | Real-condition result |
+|---|---|
+| Local DNS | `A`, `CNAME`, domain redirect **and** WAN forwarding (`1.1.1.1`) all answered by the live daemon; DHCP off leaves DNS serving |
+| DHCP | refused to enable while the router answered (`409` naming `192.168.128.1`); after our own daemon covered the probe, a real DHCP client received an `OFFER` of `192.168.129.164` from `192.168.129.113`; `/leases` returns `[]` instead of `500` when the lease file is absent |
+| Fan control | this host exposes `pwm1_enable` with **no** `pwm1`, so the card now answers `412` "no writable fan channel… nothing was saved" instead of the old `{"applied": true}` that changed nothing |
+| UPS server | `upsd` starts and listens on the LAN address; a remote monitor authenticates, a wrong password is refused (`ACCESS-DENIED`), `upsc` reads `ups.status: OL` over the network; start/stop buttons drive the unit |
+
+**Defects found and fixed** (each was invisible to the mocked suites):
+
+| Feature | Defect | Effect in production |
+|---|---|---|
+| DHCP | `nmap` (the conflict probe) absent **and undeclared**; `detect_conflict` answered `Ok(false)` for "no other server" *and* "cannot tell" | the "another server already answers" guard was dead code — enabling a second address server on a live LAN always looked safe |
+| DHCP | probe deadline equalled `nmap`'s own 10 s listen window | a healthy LAN was reported as "timed out" |
+| DHCP | `/leases` read the lease file with `?` | `500` on a fresh install and on every DNS-only appliance |
+| Fan | `apply_config` returned `Ok(())` when it applied nothing | the card claimed a profile was active while the fan never moved |
+| UPS | `upsd.users` written with `password = <hash>` for every client | **no remote monitor could ever authenticate** |
+| UPS | `upsd.conf`/`upsd.users` written `0600 root:root` | `upsd` runs as `nut` and could not read them — the server never started |
+| UPS | `CERTFILE`/`CERTPATH` written unconditionally | `upsd` treats a missing certificate *and* a missing `cert.d` as fatal — the server never started |
+| UPS | every client got `upsmon master` | a machine meant to watch could declare itself primary |
+| UPS | `stop_shares` ran a multi-unit `systemctl stop`; `final_poweroff` ran `sudo poweroff` | neither shape is granted by sudoers, so the last two stages of an orderly shutdown were refused |
+
+## 2026-11-30 — Desktop (36) + Public share page (37), closing the tasklist
+
+**Scope.** Only the two screens the tasklist still had open: the desktop shell
+(`/desktop`) and the public share landing page (`/share/<token>`), plus the
+suites that gate them. Nothing else was re-run. A scratch instance
+(`PORT=`, isolated `DATA_DIRECTORY` under `/tmp/opencode`) served the current
+debug binary; `e2eadmin` was seeded through `POST /api/auth/setup`. The binary
+embeds the freshly rebuilt frontend (`npm run check` 0/0, `npm run build` OK,
+103 files pre-compressed), so the served bundle matches this checkout.
+
+**Desktop shell (`desktop.spec.ts`).** **92 passed / 6 skipped on Firefox and
+92 passed / 6 skipped on Chromium** (each project run on its own — the shared
+`test-results/.playwright-artifacts-0/` and the shared `e2ework` Explorer
+favorite corrupt a teardown or a fixture when two suites run in parallel on the
+same repository, documented since 2026-09-17). The 6 skips are §13 "activity
+taskbar", which skip when nothing is running on the host (`test.skip` on a
+genuinely inapplicable state, not a failure). Covered: page load, dock
+open/focus-dedup, window close/minimize/maximize, the three topbar popovers,
+the Applications launcher (chips, search, empty state, 44 px targets, focus
+trap, phone scroll, 6-column alignment), global search + cross-root file
+search, the power menu (confirmation **cancelled** — never confirmed, so the
+host is never restarted), responsive, accessibility, console/network, edge
+cases, memory. `14.11` walks all registry apps and pins the window header to
+[icon] + [title], and `14.12` pins the control corner on every button of every
+screen; both green. Backend: `desktop_integration` **13/13** (auth guards on
+`/api/server/restart|shutdown`), `activity_integration` **3/3**,
+`spa_assets_integration` **13/13** (the SPA fallback + the hashed asset routes
+the shell boots from).
+
+**Public share page (`/share/<token>`).** `explorer.spec.ts` §16, **5 passed on
+Firefox and 5 passed on Chromium**. `16.4` is the whole public-page journey in
+a **separate browser context with no session, no CSRF token and no cookies**:
+an open link downloads straight away with no password prompt (`16.5`); a
+password + one-time link shows `#public-share-password`, a wrong password shows
+`role="alert"` text and never the password in the URL, the right password is
+exchanged for the unlock cookie and the browser downloads; the one-time link
+then answers `400` to a `HEAD` and a fresh visit reads as unavailable (no
+password field). Backend: `share_links_integration` **24/24** (auth matrix, the
+completed-download cap arithmetic incl. the hyper-framing case, the unlock
+cookie flow and its `Path`/`HttpOnly`/`SameSite=Lax`/`Secure`-over-TLS shape,
+8 wrong passwords → `429` while empty probes are free, `Range` → `206`, the
+production `create_app` router mounting `/share/{token}[/unlock]`),
+`handlers::share_links` **12/12** unit.
+
+**One doc fix (no product bug).** `docs/guides/explorer.md` still claimed
+"Only **files** are shareable by link (a directory → 400)" and that
+`signed_in` links accept the session **header only**. Both were stale: a
+folder link has been served as a `tar.gz` snapshot since 2026-10-31
+(`share_links.rs` builds the archive, `is_directory` drives the display name
+and `application/gzip`), and the handler accepts the `hv_session` login cookie
+as well as the header (a browser tab cannot send a header). Both invariants are
+rewritten to match the code and the `16.x` tests.
+
+**Not in scope (still open on the tasklist, other screens).** The global §4
+checks about the whole registry (33 apps, entry + icon, window management
+across every app, per-user visibility) and the §3 "integrated features" rows
+are not part of screens 36/37 and were not re-verified here.
+
+## 2026-11-30 — Login (34) + Setup Wizard (35) and Backup (18) + Backup destination (19)
+
+**Scope.** The four screens the tasklist still had open, verified in real
+conditions on this host (not a mocked harness): Login, the first-run Setup
+Wizard, Backup (restic) and Backup destination, plus the suites that gate them.
+Nothing else in HomeVault was exercised.
+
+**Result.** Setup Wizard **100/100 on Firefox and 100/100 on Chromium**
+against a genuinely fresh `DATA_DIRECTORY`; Backup **39/39 on both browsers**
+(36 real-lifecycle tests plus 2 API-mocked ones, one of them new); Backup
+destination **17/17 on both browsers**; Login **126 passed / 1 conditional skip** on Firefox
+(`login` + `password-change`, the skip being 26.1) and **111/111 on Chromium**
+with the 26.1 defect below fixed — that test is now green on both browsers.
+Backend gates in the same pass: `cargo fmt --check` clean, `cargo clippy
+--all-targets -D warnings` clean (0 warnings), `login_integration` **62/62**,
+`setup_integration` **61/61**, `restic_integration` **31/31**,
+`backup_target_integration` **16/16**, frontend `check` 0 errors / 0 warnings,
+`build` OK (103 files pre-compressed).
+
+**Real receive path, end to end (Backup destination).** A scratch instance was
+started as the unprivileged `homevault` service account with the scoped
+`/etc/sudoers.d/homevault` grant, and a second host pushed real restic data:
+
+- tenant creation wrote the unit + htpasswd and started
+  `homevault-rest-server.service`; `restic init` + `backup` over
+  `rest:http://…` succeeded, then **Check now** answered
+  *"repository readable: latest snapshot restored …/notes.txt"*;
+- **append-only holds**: `restic forget <snap>` is refused with `403 Forbidden`
+  and the snapshot is still listed afterwards;
+- **quota holds**: at 512 KiB the tenant went `exceeded` / `over_quota`, the
+  watchdog dropped it from the htpasswd, and both upload **and** read then
+  failed `401` (the documented contract); raising the quota restored access,
+  the 4 snapshots were listed again and a new backup succeeded;
+- **rotation** invalidated the old HTTP token (`401`) while the new one read the
+  same snapshots, and `restic restore latest` reproduced the file content byte
+  for byte;
+- **delete-keeping-data → retained**: the row went away, the directory was
+  listed under `retained` with its measured size, a live push was refused, a
+  `..%2f..%2fetc` name was rejected by the name validator, and
+  `POST /backup-target/retained/laptop-julie/purge` emptied the list.
+
+**Two test defects fixed (both were false greens / false reds, no product bug).**
+
+1. `login.spec.ts` **26.1** ("a non-loopback host over HTTP shows the warning")
+   sampled `#username` with an immediate `isVisible()` right after `goto`. The
+   SPA hydrates after the static shell, so the probe always answered `false` and
+   the test called `test.skip` — **it had never once exercised the banner on this
+   host**. It now waits for the form (`waitFor`, 10 s) before deciding the host
+   is unreachable; the banner, its `role="status"` and its translated copy are
+   asserted. Verified by running the probe against the raw page
+   (`isVisible: false` three times out of three) and then the fixed test
+   (green, then green again on Chromium).
+2. `backup.spec.ts` §13 assumed the server runs as the **invoking** user. On a
+   real install it runs as `homevault`, so the throwaway repositories it
+   initialises are `homevault:homevault 0700`: the suite's `rm` failed `EACCES`
+   and the suite also could not read back a restored file, turning nine correct
+   product paths red. Two helpers now absorb that: `removeDir` falls back to
+   `sudo -n rm -rf` only when the plain removal is refused (CI still never
+   shells out), `prepareRestoreTarget` creates the restore target world-writable
+   before the call, and `readHostFile` returns `ok | absent | denied` so the
+   "*`*.secret` was excluded*" assertion can never be satisfied by an
+   unreadable file. `38/38` green afterwards on both browsers, on the real
+   service-account instance as well as on the CI-shaped one.
+
+Also confirmed on the way: first-run detection is DB-derived (a restart with an
+admin row answers `is_first_run: false`, `/auth/setup` answers *Setup already
+complete*), the wizard's French OS-locale detection works on a French host, and
+Login keeps the plain-HTTP warning off on loopback while showing it on a
+LAN-named host.
+
+### Backup (18) + Backup destination (19) — production pass, 4 real defects
+
+Re-run against the **live** seeded instance (real `restic` 0.19.1, real
+`rest-server` under systemd, real `/etc/homevault-backup`) rather than a
+mocked harness. Suites: Backup **39 runtime / 36 `test(`** and Backup
+destination **17** — green on **Firefox and Chromium**, plus the a11y gate
+(`design/a11y.spec.ts` 48/48, `nested-interactive` included) and the
+`ui-kit` / `typography` gates.
+
+1. **A repository looked empty during its own retention pass.** HomeVault runs
+   the retention policy right after every successful backup, and
+   `forget --prune` holds restic's **exclusive** lock. Measured on restic
+   0.19.1: a plain `restic snapshots` in that window exits
+   `unable to create lock in backend: repository is already locked exclusively`,
+   while `restic snapshots --no-lock` reads the same 3 snapshots. Every read
+   endpoint (`snapshots`, `stats`, `restore-plan`) therefore answered `400` and
+   the pane rendered **"No Snapshots — run your first backup"**: a busy
+   repository read as one whose backups had vanished. Fixed on both sides — the
+   pure reads pass `--no-lock` (listing also `--retry-lock=20s`), the mutating
+   ones keep their lock
+   (`restic::tests::test_every_read_only_command_skips_the_repository_lock`),
+   and a refused read now keeps the previous rows and shows the reason with a
+   **Retry** instead of an empty state (new §16.1, `restic.snapshots_failed` /
+   `restic.jobs_failed` / `restic.retry` ×4 locales). Verified A/B on the live
+   instance: `400` with the old argv → `200` + 3 snapshots with the fix, while
+   `restic check --read-data` held the lock; the UI half verified by intercepting
+   the listing (banner shown, false empty state absent, Retry recovers).
+2. **`nested-interactive` on the repository card (axe / WCAG 2.2 AA).** The card
+   was a `role="button"` container wrapping a real Delete `<button>`. The card's
+   own action is now a real `<button>` and Delete is its sibling; the a11y gate
+   went from 1 new violation to 0.
+3. **Every toggle's touch target was 33 px tall, not 44.** The shared switch has
+   an invisible `::after` hit area of `-8px` top/bottom, measured to **54×33**.
+   Raised to `-14px` (`after:-inset-y-3.5`) → **54×45**, meeting the WCAG 2.2
+   §2.5.5 bar the project treats as correctness.
+4. **The visual gate failed on a correct product for Backup/Destination.** Their
+   baselines are documented as host-capability dependent (CI container without
+   restic) but were *never* in `HOST_DEPENDENT`, so any host with restic
+   installed reported 3–9 % diffs instead of skipping. Both now probe the
+   rendered state and skip with a message.
+
+Real receive-path re-verified end to end on the root instance: tenant create →
+`restic init`/`backup` over `rest:http://` → **Check now** restoring the payload
+→ `forget` refused `403` (append-only) → wrong token `401` → quota `1 byte`
+revokes access on both read and upload, raising it restores → token rotation
+invalidates the old token while the snapshots stay readable → delete keeping
+data lists it under `retained`, refuses the live name for the purge, and the
+reclaimed name is reusable.
+
+## 2026-11-29 — full Rust suite: two host-dependent tests were lying
+
+**Scope.** A full `cargo test` pass to validate the in-flight i18n/radius sweep
+surfaced two red suites. Both were pre-existing test defects that only stay
+green on a bare CI runner; neither was caused by the sweep.
+
+**Result.** `cargo fmt --all --check` clean, `cargo test` green on all suites:
+**3 081/3 081** lib tests (one added here) and **1 720 integration tests passed
+/ 0 failed / 11 ignored across 120 targets** (4 801 passed overall).
+
+**Root cause 1 — `test_mcp_rpc_tools_with_grants` assumed "no Ollama here".**
+It asserted that `knowledge.search` returns a tool error because embeddings
+cannot be generated. On any machine running Ollama with `nomic-embed-text`
+pulled (the machine this ran on had both), the call succeeds and returns a JSON
+array of passages, so the assertion failed on a *working* feature. The test now
+asserts the JSON-RPC envelope and accepts either a tool error (no Ollama) or a
+result (Ollama present), then parses the passages when there is a result — it
+tests "never panics, always a valid answer", which is what it was meant to pin.
+
+**Root cause 2 — `test_pause_resume_scan_agree_on_a_missing_daemon` probed the
+wrong signal.** Its skip guard read `GET /api/syncthing/status` and bailed when
+`available == true`. But `/status` reports `available:false` whenever its
+*authenticated* ping fails — which a perfectly reachable daemon does when the
+API key is wrong or unreadable. On a host with a real Syncthing on
+`127.0.0.1:8384` (this one answered `403 CSRF Error`), the guard did not fire
+and the test demanded a `503` from a daemon that was plainly there. The guard
+now does a raw `TcpStream::connect_timeout` to `127.0.0.1:8384`: anything
+listening means the 503 path is unreachable from this host, so the test skips.
+
+**Coverage added where the skip leaves a hole.** `is_unavailable_error` — the
+503-vs-400 line that lets a caller tell "install Syncthing" from "this request
+was wrong" — had **no** unit test; its only coverage was the integration test
+that skips itself on a host with a daemon.
+`handlers::syncthing::tests::test_is_unavailable_error_only_matches_a_missing_daemon`
+now pins both directions in-process: refused/timed-out/not-running strings map
+to 503, while `403 CSRF Error`, `403 Forbidden`, `404`, `400` and parse failures
+stay a named 400. It runs everywhere, daemon or not.
+
+**Result.** `cargo fmt --all --check` clean, `cargo test` green on all suites.
+
+## 2026-11-29 — i18n + radius sweep: the two ratchets were mostly noise
+
+**Scope.** The `lint:i18n` gate reported 264 baselined hard-coded strings and
+`lint:tokens` 153 raw values. Both were audited entry by entry instead of being
+carried forward, because a ratchet that mostly counts false positives trains
+people to ignore it.
+
+**Root cause 1 — the i18n scanner split text nodes inside Svelte expressions.**
+`scanFile` walked markup with `/>([^<>]+)</g`, so an attribute holding an arrow
+function (`onCheckedChange={(v) => …}`) opened a fake text node at the `>` of
+`=>` and the rest of the JS became a "hard-coded string" — 85 of the 264 hits
+were this alone (`= 80 && quotaOf(share)!.percent`, `(smbMode = m))}`,
+`s.share_type.toLowerCase() === 'smb') as share (share.name)`). A new
+`blankExpressions()` blanks every `{…}` (nested braces and quoted strings
+included) with same-length spaces before scanning, so line numbers stay intact.
+
+**Root cause 2 — example placeholders were counted as prose.** Another 79 hits
+were `placeholder` values that are copied verbatim into the field and must not
+be translated: `192.168.1.0/24 ro sync`, `ssh-ed25519 AAAA…`, `smtp.example.com`,
+`bridge`, `ls -la /config`, `tank/data`. `isExamplePlaceholder()` exempts a
+single token, an `example.tld` address, or an all-technical multi-word value; a
+sentence-shaped placeholder still fails. 264 → **80**, and the 80 that remain
+are protocol/vendor names (`NFS v4`, `krb5i`, `xfs`, `macvlan`, `OVHcloud
+DynHost`), units (`km/h`, `dBm`), key caps (`ESC`, `Ctrl+Alt+Del`), install
+commands and column initials — identical in every locale by design.
+
+**Product fix — one real untranslated label.** The sweep left one genuine
+defect: the WebDAV panel of Shares shipped `<span>Port</span>` while every
+sibling field used `$t(...)`, so `fr`/`de`/`es` showed one English word in an
+otherwise translated form. `shares.webdav_port` now exists in all four locales
+(`WebDAV port` / `Port WebDAV` / `WebDAV-Port` / `Puerto WebDAV`) and
+`src/i18n.rs::shares_webdav_port_is_translated_in_every_locale` pins it
+(non-empty, names WebDAV to match `ftp_port`/`sftp_port`).
+
+**Product fix — a duplicated Kerberos select.** The NFS advanced panel rendered
+the security flavour twice, in two consecutive `<label>`s bound to the same
+`nfsConfig.security_flavor`: the first translated (`$t('shares.nfs_sec_sys')`),
+the second hard-coded (`AUTH_SYS`, `Kerberos (krb5)`…). The second was removed;
+the second write also overwrote the first on render, so the untranslated copy
+was the one the operator actually saw.
+
+**Token side.** The 90 remaining escapes are unchanged; the 63 that left earlier
+were the `rounded-[9px]` icon tiles, now on the badge stop (see
+`docs/guides/design-system.md`). `npm run lint:ui` → **80 / 90, 0 new**;
+`npm run check` 0 errors / 0 warnings; `npm run build` OK (103 files
+pre-compressed, 938 KB br); `cargo test --lib i18n` **20/20**.
+
+**Browser, previously-unrun suites on Firefox** (this session, seeded
+`PORT=8098`, real debug binary): **explorer 87/87**, **quotas 44/44**,
+**vpn 45 passed / 2 skipped**, **downloader 50 passed / 1 skipped**, and
+**shares 86/86** after the duplicate-select removal. Zero failures.
+
+**2026-11-29 — Downloader (app 33): real-condition pass and two product fixes
+
+**Scope.** Only Downloader was exercised, on a seeded scratch instance
+(`PORT=8099`, isolated `DATA_DIRECTORY`, `e2eadmin`) served by the real debug
+binary, with a real **aria2c 1.37.0** installed for this pass (its absence had
+forced the not-installed panel and skipped every lifecycle test).
+
+**Driven for real.** `GET /status` → `POST /start`; a real download of
+`/wallpapers/hv-01-thumb.webp` (aria2's own accounting **25 966/25 966** bytes,
+file on disk); `pause`/`unpause` (status `paused` → `active`); remove of an
+active and of a completed task, each leaving an empty task list; RSS add
+(`hnrss.org/newest?points=50`), check (**20 parsed items**), rename/disable and
+delete; a real `.zip` and a real `.tar.gz` unpacked through
+`POST /downloader/extract` (both files land in the download folder), plus the
+`auto_extract` background pass recording the gid once in
+`data/downloader_extracted.json`; a per-task `max_download_limit` accepted by
+the add path (format governed by the unit/integration matrix), and a real feed
+refresh with `queue: true` creating two aria2 tasks (one completed, one
+upstream 4xx recorded by aria2). `frontend` `check` 0 errors / 0 warnings and
+`build` OK; `cargo fmt --check` clean.
+
+**Browser.** `downloader.spec.ts` **50 passed / 1 skipped / 0 failed on
+Firefox** (51 runtime) and **50 passed / 1 skipped / 0 failed on Chromium**
+(via `--reporter=json`); the skip is the expected "aria2 is installed, so the
+not-installed panel is absent" condition (§1.4). One earlier Chromium run had
+§5.2 fail once (form stayed open); it passed **10/10** on `--repeat-each=10`
+and the full suite passed on the next run, so it is recorded as a harness flake
+on a host under heavy concurrent load, not a product defect.
+
+**Rust.** Downloader-filtered unit suites **47/47** (`handlers::downloader`
+34, `downloader_extract` 5, `downloader_rss` 8) and
+`downloader_integration` **17/17**.
+
+**Bug 1 — every `.tar*` extraction failed on a real host.** `extract_command`
+passed `tar --no-absolute-names`, which GNU tar 1.35 (the installer's archive
+group) rejects with exit 64. `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2` and
+`.tar.xz`/`.txz` therefore never unpacked, while the unit test — which compared
+the argv string — stayed green. `tar` now runs `-xf <archive> -C <folder>`; GNU
+tar already strips a leading `/` and refuses `..` by default, and `-P` is never
+passed. The unit test asserts both the new argv and the absence of `-P`, and
+E2E §13.3 downloads a real `.tar.gz` and runs the server's extract path.
+
+**Bug 2 — a removed download left a ghost "Removed" card.** Removing an active
+task stops it, and aria2 then keeps its *result* in the stopped list with
+status `removed`; the card reappeared under *Completed* and could not be
+cleared (even the remove button failed, because `aria2.remove`/`forceRemove`
+only act on active/waiting tasks). The remove handler now purges the result
+with `aria2.removeDownloadResult` after a successful stop, and
+`GET /downloader/tasks` drops any remaining `removed` row. E2E §13.1/§13.2 now
+scope their card by the new `data-gid`, so a leftover card from an earlier test
+cannot mask the real one, and §13.2 asserts the task list no longer contains
+the gid after the UI click.
+
+**Test harness.** The RSS dialog's footer close action got a dedicated
+`downloader-rss-close` test id (the Modal also renders its own X with the same
+accessible name), and the card selectors use `data-gid`.
+
+**2026-11-28 — Full suite + real-user pass over every app (French UI).** All
+gates green on this tree, with two real product bugs found and fixed.
+
+*Rust parity* — `fmt`, `clippy --all-targets -D warnings`,
+`build --locked --all-targets`, **3056/3056 lib tests**, and the full
+integration sweep: **119 targets, 4772 passed / 0 failed / 9 ignored**
+(the 9 are the documented root/PAM opt-ins). *Frontend* — `check`, `test`
+**513/513**, `lint:ui`, build. *CI parity* — `cargo audit --deny warnings`
+(0 advisories) + `npm audit --audit-level=high`, coverage with the frontend
+ratchet **3.13/4.38/3.85/5.20 %** above its floors and Rust llvm-cov **46.57 %
+statements**, and all **6 installer suites**. *Browser* — design stage
+**108/108** (axe a11y on every app, typography ladder, UI kit), plus the
+compat projects.
+
+**Bug 1 — restic cancellation was swallowed when the service was not in the
+foreground.** `cancel_run` stops a run with `SIGINT` so restic releases its
+repository lock. A process started from a non-interactive shell (`nohup`, a
+systemd unit, `cmd &`) inherits `SIGINT` as `SIG_IGN`, and children keep that
+across `exec`, so the signal was ignored and only the 10 s `SIGKILL` watchdog
+ended the run — skipping the lock release. `Tracked::spawn` now resets the
+handler to `SIG_DFL` via `pre_exec`. Found by
+`restic::tests::test_cancellation_reaches_a_child_while_wait_holds_the_mutex`
+failing only when the suite itself was backgrounded; it passes both ways now.
+
+**Bug 2 — deleting an iSCSI target could orphan its child rows.** `delete_target`
+relied on the schema's `ON DELETE CASCADE`, but `Database::configure_sqlite`
+applies `PRAGMA foreign_keys = ON` to a single pooled connection. A `DELETE`
+landing on another connection left `iscsi_luns` behind, so
+`backstore_lun_count` stayed non-zero: the backstore became permanently
+undeletable ("still used by *a target*") with no target left to name. The
+delete now removes `iscsi_portals`/`iscsi_luns`/`iscsi_acls` explicitly in the
+same transaction, the pattern `scheduled_task_repo::delete` already uses.
+Guard: `iscsi_repo::tests::delete_target_purges_its_children_without_relying_on_the_cascade`
+(in-memory pool with `foreign_keys = OFF`, so it fails on the old code).
+
+**Real-user pass** — every app opened on a seeded scratch instance, French UI:
+Dashboard (live gauges, 10 real containers), Storage (2 real disks, 3
+partitions, disk sheet + "SMART unavailable" refusal), Journal (154 app
+entries, 6 sources, host source refused in French with a Retry), Docker (10
+containers/images/ports), Network (13 interfaces, real IP/DNS/throughput),
+Users (create + the two error paths: "Le nom complet est requis." and "Cet
+identifiant est déjà utilisé.", dialog stays open), Groups, Quotas, Shares,
+RAID, Explorer, Backup, Destinations, Replication, iSCSI, USB Copy, VPN,
+Traffic control, Directory, Cloud Sync, Syncthing, Health (Security Advisor
+76/100), Metrics (real CPU 41.7 %, 65 °C, network rates), Tasks, AI assistant,
+Downloader, Rescue, Widgets, Edit Widgets, Virtual Machines, Terminal, Settings
+(all **8 sections**), My account, notifications (badge truthful, "mark all
+read" clears it), power menu (Escape closes **and** restores focus to the
+trigger), global search and the window controls. Zero uncaught console
+exceptions; the only 4xx were the deliberate refusals above.
+
+**Environment note** — `iscsi_integration.rs`'s three teardown cases skip on a
+non-root shell that cannot `sudo` while `targetcli` is installed (this
+workstation has the LIO stack; the appliance runs as `User=root` and the root
+CI runner covers them). Verified **13/13 with 0 skips when run as root**, and
+the skip prints its reason — never a silent pass.
+
+**2026-11-25 — Shares real-host pass.** Frontend `check`, `lint:ui`, build and
+**510/510** unit tests pass. Rust `fmt`, `clippy -D warnings` and
+**3 031/3 031** lib tests pass; full Rust integration is **4 740 passed / 0
+failed / 9 ignored across 119 targets**, including Shares **34/34**. The complete
+Shares browser spec is **126/126** on Firefox + Chromium (61 `test(` functions /
+63 runtime cases per browser). Real SMB/CIFS, NFSv4.1, WebDAV, FTP and SFTP
+sessions were exercised over loopback, including read/write, read-only,
+authentication/ACL refusal, disable/enable, recycle and jail behaviour. Audit,
+coverage/ratchet and all **6 installer suites** pass.
+
+**2026-11-22 — File Explorer pass (continuation, verified 2026-11-24).** The
+frontend gates are green: **491/491** plus `check`, `lint:ui`, and build.
+Explorer integration is **105/105**. The full Explorer browser run is green:
+**172 passed / 2 skipped / 0 failed** across Firefox and Chromium (174 runtime
+cases, 8.4 min). The two skips are the conditional tag-search fixture on a
+scratch host with no writable sidebar root (not a product failure). Audit
+(`cargo audit` + `npm audit`) and all **6 installer suites** also pass. Rust
+parity is green on the final tree:
+`fmt`, `clippy -D warnings`, `build --all-targets`, **3 003/3 003 lib tests**,
+and **4 697 integration tests passed / 0 failed / 9 ignored across 118 targets**.
+Coverage is green: frontend ratchet statements **3.04 %** (floor 2.82), branches
+**4.20 %** (3.61), functions **3.82 %** (3.72), lines **5.06 %** (4.73); Rust
+llvm-cov reports **46.57 %** statements and **45.94 %** lines.
+
+The first full browser run exposed a test race in **14.4**: `navigateTo()`
+observed the breadcrumb before the EventSource was connected, so the test
+deleted the directory before its watcher was ready. It now waits for the
+successful SSE response bound to the exact directory. **12.2** first counted
+periodic `transfers/active` polls after the window had opened; the listener now
+stops at the end of the opening batch. A later run exposed a real product loop
+behind the same budget: the SSE relay forwarded `notify` open/read events, so
+listing a directory triggered another listing, and its prefix filter made a
+watch on `/` receive mutations from every watched descendant. The relay now
+forwards mutations only and the SSE filter accepts only the watched directory
+or its direct children; 8 watcher unit tests cover the contract.
+
+The real-user MCP pass began in French: sign-in, listing/root locations,
+recents, network-discovery helper status, trash, retention, transfers, empty
+search, and permission-denied states were checked. A refused mkdir at `/` and
+`/mnt/raid` stayed in the dialog but showed raw English; the refusal is now
+localised. The alert was also painted under the still-open action dialog and
+could not be closed; `ConfirmDialog` is now mounted last. The MCP tool was
+removed before the remaining manual surfaces could be walked, so those are
+covered by the full E2E run rather than claimed as a completed MCP pass.
+
+**Fixes from the Explorer pass:** the permission modal uses the actual
+three-digit POSIX mode; folder/rename dialogs reject path-shaped names;
+vanished recents are hidden; server errors and the no-results state are
+localised; discovery reports missing tools; a gone directory shows a localised
+error on a background refresh. `serverMessages.ts` localises wrapped permission
+refusals for mkdir/rename/delete, with the OS-level rule ordered **before** the
+per-action rules. Instant-copy saves now use non-blocking toast feedback rather
+than a modal that covered the radio group. The refused mkdir attempt was not
+written. See `docs/guides/explorer.md` for the feature contracts.
+
+## 2026-11-26 — Network: real-condition pass, five product bugs closed
+
+Network was the second-to-last unfilled box in `TASKLIST HOMEVAULT.md` §"Réseau".
+It was exercised against a scratch instance **running as root** (the documented
+default deployment — the unprivileged E2E harness cannot use `wpa_cli`,
+`dhclient` or `ip`, which is why the browser stage only asserts refusals), plus
+throwaway `veth`/`dummy` devices and a real `dnsmasq` DHCP server, so no real
+NIC's configuration was ever changed. `/etc/netplan` was snapshotted first and
+is byte-identical afterwards; the throwaway devices, routes and servers are gone.
+
+**Five product bugs, found because the paths were finally run for real:**
+
+| # | Symptom seen live | Root cause | Fix |
+|---|---|---|---|
+| 1 | `PUT /network/interfaces/{name}/config` with `method:dhcp` answered **nothing at all** — `curl` gave up after minutes although the change had been applied and rolled back | `dhclient <iface>` configures the interface and *then* re-execs into the background, still holding the inherited stdout/stderr pipes, so `run_timed`'s drain threads never saw EOF and the caller blocked past its own deadline | `run_timed` bounds the reader joins (`pipe_reader_grace`); `dhclient` is now start-then-verify (`spawn_detached` + `DHCP_VERIFY_GRACE` on the wire + `stop_detached_tree` on failure) |
+| 2 | After that failed DHCP change the card had **no address at all**, while the answer only blamed the missing lease | `apply_interface_config` destroys the old state first (release + flush, or flush) and the handler never restored it on failure | the handler re-applies the captured `previous_config` on a live-apply failure; a reconcile failure already rolled both halves back |
+| 3 | A static change on the Wi-Fi card the session used ran `netplan apply`, **dropped the link**, rolled back — and then had nowhere to send the answer. The operator's session simply died | the session guard is name-based and only wired into the bond/VLAN paths | `refuse_if_moves_session_address` — address-shaped, refuses **before any `ip`** only when the card hosting the caller's TCP peer is about to lose that address; a same-address re-apply still passes |
+| 4 | Every card read `method: dhcp`, including one holding a static address — which made the rollback target wrong | `has_dhcp_lease` returned `true` as soon as *any* lease file existed, and `/var/lib/dhcp/dhclient.leases` is global | global files are parsed for an `interface "…";` block naming the card (`lease_interfaces`); the `ps` fallback matches the real argv (`line_names_interface`) instead of the `dhclient.*<name>` needle that could never match |
+| 5 | Wi-Fi scan said “Aucun réseau trouvé” while the server log said `wpa_cli` was refused; the route form offered Docker bridges and `veth` devices, which the kernel then refused with “Nexthop has invalid gateway” | an empty list conflated “nothing in range” with “could not measure”, and the picker used the whole interface inventory | `GET /network/wifi/scan` answers `available` + a stable `reason_code` (translated client-side); `GET /network/routes` answers the **routable** `interfaces` list the form must use |
+
+Also fixed: `GET /network/summary` advertised `public_ip` and always sent
+`null` (now filled from the 15-min `PublicIpCache`), and the static-route
+refusals exposed a raw multi-line English `sudo` dump in a French UI
+(`describe_failure`).
+
+| Coverage | Result |
+|---|---|
+| Rust unit (`src/network.rs`) | **79/79** (+16) — lease parsing per interface, `line_names_interface` argv matching, both `dhcp_acquire` branches, the address-level session refusal (allowed and refused) |
+| Rust unit (`src/utils/process.rs`) | **33/33** (+2) — a child that leaves a pipe-holding survivor no longer blocks the caller, and `stop_detached_tree` really kills the daemonised grandchild |
+| Rust integration | `network_integration.rs` **31/31** (+3) — the handler-level session refusal (peer injected through `ConnectInfo`), the scan capability contract, the routable-interface contract |
+| Playwright | `network.spec.ts` **47 passed / 5 conditionally skipped / 0 failed** on Firefox **and** Chromium |
+| Live, as root | WiFi status + scan, a **real DHCP lease** (10.78.0.58 from a `dnsmasq` on a veth pair) with the netplan file written, a static config, a static route added/listed/deleted in the kernel **and** in `static_routes.json`, the apply-verify-rollback chain, and the session refusal (0.7 s, link untouched) |
+| Gaps that stay environment | bond/VLAN creation (no second physical NIC on this workstation; creating one would re-role `eno1`), and the five E2E skips are the honest hardware-conditioned cases |
+
+## 2026-11-22 — Rescue / Settings / Directory sign-in: functional pass, four silent failures closed
+
+Three apps verified end to end on a freshly built scratch instance
+(`PORT=8099`, isolated `DATA_DIRECTORY`, `e2eadmin` seeded through
+`POST /auth/setup`), Firefox, one worker, no retries.
+
+**Gates.** `fmt` clean, `clippy -D warnings` clean, `cargo test --lib`
+**2990/2990**, `cargo test --tests --no-fail-fast` **111 of 112 targets green on the
+first run**, the three per-screen integration suites **rescue 38/38,
+settings_core 38/38, directory 15/15** (+ `oidc` 25/25, `saml` 16/16),
+frontend `check` 0 errors / `test` **468 passed** / `lint:ui` clean / `build`
+clean, E2E **rescue 62/62**, **directory 41/41**, **settings 131/131**, visual
+**9/9** (rescue, settings and directory at 360/768/1280), installer **5/5
+suites**, `cargo audit` + `npm audit` clean, frontend coverage ratchet **ok**
+(statements 2.95 % vs floor 2.82 %, branches 3.85 vs 3.61, functions 3.78 vs
+3.72, lines 4.91 vs 4.73).
+
+**Settings — five real defects, two of them silent data loss.**
+
+1. **The screen wrote fields it never read.** `GET /api/settings` is an
+   aggregate: it carries neither the notification channels' `webhook_format`
+   nor the whole `sms` object nor `update.release_manifest`. The draft was
+   seeded from those defaults, so (a) a configured SMS channel and signed
+   release channel read as *empty*, and (b) the next save of **any** field of
+   those groups PUT the empty draft back: the endpoint/recipient/body and the
+   manifest were replaced by blanks (the sealed token survived, the channel did
+   not). `loadSettings()` now also reads `GET /settings/notifications` (SMS half
+   redacted) and `GET /settings/update`, and the SMS `extra_headers` list —
+   which has no editor — is carried through the draft instead of being sent as
+   `[]`. Proven live: seeded channel → reload → the card shows recipient,
+   endpoint, body and "Enregistré — laissez vide pour le conserver"; toggling an
+   unrelated webhook switch and saving kept every field. E2E **7.5** (SMS) and
+   **30.3** (release channel).
+2. **A refused save said nothing.** `saveAll()` counted the failing group and
+   threw the server's sentence away, so the button turned red ("Not saved") and
+   nothing anywhere named the field. Each saver now throws
+   `SettingsSaveError(group, message)`, `saveAll()` keeps the first refusal in
+   `getSaveFailure()`, and `SettingsSaveButton` raises it in the notification
+   centre (already localised by `api.ts` → `localizeServerMessage`; the
+   webhook-URL family is now in that catalogue). E2E **7.6**, unit ×2.
+3. **A failed load left a saveable form** whenever the aggregate answered
+   `success: false` — but the same guard must **not** fire for a member's
+   `401/403`, because a non-admin's Settings window is supposed to render the
+   read-only appliance look from `/settings/appearance` (E2E 4.9/4.11 caught
+   this the first time round). `loadFailed` is now set only for a non-auth
+   failure; a thrown request counts too.
+4. The reachability card still shows **English detail/fix sentences in a French
+   UI**: `src/reachability.rs` builds them server-side and the report shape is
+   documented API (`docs/guides/reachability.md`). Localising it needs a
+   product decision (prose vs `id` + params); recorded, not half-fixed.
+5. `cargo test --tests` on this tree is the reference run (see below).
+
+**Rescue — two actions said nothing at all.**
+
+- `POST /testdisk/rebuild` answers `{message, log}` and `POST /mdadm/repair`
+  answers `{message}`; the screen parsed both and displayed nothing, so a
+  completed deep scan and a started repair were indistinguishable from a click
+  that did nothing. The deep scan now renders its message plus TestDisk's
+  transcript (`data-testid="rescue-deep-scan-result"`), and a repair raises a
+  success notification with the array's own sentence and re-reads the
+  diagnostic. E2E **5.6**, **5.7**.
+- The TestDisk button is labelled **"Deep Scan for Lost Partitions"**: the
+  scripted mode runs `analyze,search` and never appends `write`, so the old
+  "Rebuild Partition Table" promised a write the product deliberately refuses.
+- A failed `GET /tools` / `GET /devices` used to render "Not Found" badges and
+  "No block devices detected" — two claims the probe never made. The card now
+  says "Unknown" and the page carries the server's reason
+  (`data-testid="rescue-discovery-error"`). E2E **1.7**.
+
+**Directory sign-in — the forms were saveable after a failed read.**
+
+The three forms are always rendered; a failed `GET /api/directory` (or
+`/oidc`, `/saml`) left them showing empty defaults with Save enabled, so one
+click replaced the stored provider connection with blanks. `loadFailed` is now
+tracked per provider, the failed half gets a
+`data-testid="directory-save-blocked"` warning and its Save is disabled (the
+other halves stay saveable: they loaded). E2E **1.6**. The directory/IdP
+outage sentences are now mapped in `serverMessages` (`directory.unavailable_login`,
+`directory.refused`, `directory.idp_unavailable_login`), so a French UI no
+longer prints "The directory is unavailable (…) — sign in with a local
+account" verbatim; the **form-validation** sentences of the three providers
+(13 strings: "The client ID is required", "Give the login button a label", …)
+are still English — recorded as the remaining i18n gap of this screen.
+
+**Cross-cutting — the service worker pinned every upgraded client.**
+
+Found live: after a rebuild, the browser holding the previous shell 404'd
+`/assets/Rescue-<hash>.js` and every app window it had not already opened read
+"this window could not be loaded"; a reload returned the same cached shell,
+because `frontend/public/sw.js` answered **every** same-origin GET cache-first,
+documents included. A navigation is now network-first (cache = offline
+fallback) and the cache names carry `SW_VERSION` (`homevault-*-v2`) so
+`activate` drops the poisoned v1 caches. Verified live: after the new worker
+activated, `caches.keys()` = `['homevault-static-v2']`, the shell served was the
+new `index-*.js`, and the Rescue window opened with the real disk list. Guards:
+`handlers::spa::tests::the_service_worker_never_serves_the_document_cache_first`
+and `…_cache_names_carry_a_version` (source invariants — no browser test drives
+a worker's cache policy).
+
+Counts: `settings.spec.ts` 123 → **127** `test(` / 114 → **131** runtime,
+`rescue.spec.ts` 57 → **60** / 59 → **62**, `directory.spec.ts` 39 → **41** /
+39 → **41**; lib 2965 → **2990**; `handlers::spa` 21 → **23**; the reachability
+module 16 → **18**.
+
+**Server prose is rendered in the reader's language (2026-11-22, second half).**
+The API has no request-scoped locale, so three families of sentence reached a
+French, German or Spanish screen in English. Each is closed at the seam that
+fits it:
+
+- **Reachability** — `src/reachability.rs` now stamps every branch with a stable
+  `code` and hands the values it interpolates (`params`: `port`, `days`, `host`,
+  `published`, `ip`, `cert`, `name`, `error`, `domain`). `Check` grew two
+  additive fields; the English `detail`/`fix` stay for any client that does not
+  know the code. The card renders `reachability.detail_<code>` /
+  `reachability.fix_<code>` (`localizeReachabilityCheck`), 42 keys × 4 locales.
+  Guards: `every_code_has_a_sentence_in_every_locale` and
+  `every_emitted_code_is_declared_and_unique` (the matrix also proves CODES and
+  `assess()` agree in both directions: no undeclared sentence, no dead code).
+  The per-check **titles** were also stating the good outcome ("HTTPS is on"
+  above "HTTPS is off, so…") and now name the subject. E2E **12.8** runs the
+  French UI and fails on any English advice.
+- **Directory sign-in / OIDC / SAML** — 45 sentences (validation refusals, the
+  metadata button, the runtime outages) are mapped in `serverMessages.ts`, with
+  the labels they interpolate (`login name`, `The callback URL`, `display-name`)
+  translated through the same recursion: "The identity provider sign-on URL must
+  use https://" → "L'URL de connexion du fournisseur d'identité doit utiliser
+  https://". E2E **2.8** forces a refusal in a French UI.
+- **Health notifications** — the engine titles alerts `Health: <check id>` and
+  sends the check's English sentence as the body. `localizeNotificationText`
+  now resolves both through `$lib/utils/healthChecks.ts` (the same map the
+  Health app uses — one copy, no drift) and maps all 28 body shapes to
+  `health.msg_*`. A vitest table pins every shape, so a wording change on the
+  server shows up as a failure instead of English in the list.
+
+**One failure in the full `cargo test --tests`, and it was a test race.**
+`login_integration::test_2fa_verify_accepts_a_previous_window_code` failed once
+under the full run (111/112 targets green) and passed alone — 62/62. Root
+cause: the code is generated for step −1 and the server accepts −1..=1 *at
+verification time*, after a deliberately slow password hash; when the step
+rolls while that hash runs, the code is legitimately two steps back and is
+refused. The assertion is untouched — the test now waits for a fresh 30 s step
+(`now % 30 > 20` → sleep into the next one) before generating the previous
+window's code, which removes the race without widening what is accepted. Re-run
+green (62/62).
+
+## 2026-11-21 — Users closed, Groups audited (capability contract + honest empty states)
+
+**Users** was closed on the strength of the 2026-11-20/21 audit (documented in
+`docs/guides/users.md`): re-verified here on a freshly built scratch instance —
+window, member detail, sessions card, resource access card, French copy and
+refusals all render, no uncaught console error, `GET /users`,
+`/users/{u}/sessions`, `/shares/access` and `/transfer-quotas/user/{u}` all
+`200`. `users_integration` **80/80**; the three sub-specs that do not need
+privilege (`account-expiry`, `admin-sessions`, `group-access`) **8 passed / 2
+skipped** (the two skips create a Linux group). `users.spec.ts` (159 tests) and
+`groups/*` still skip on this workstation for the documented reason
+(`tests/e2e/hostCapabilities.ts`); CI runs them in its root container.
+
+**Users — one product gap found by the privileged run.** The scratch server's
+log showed `User 'usr_…' created but not added to group 'grp_…': usermod:
+l'utilisateur n'existe pas`: `POST /users` applied the requested groups without
+provisioning the Linux account, so on any process where `HV_HOST_SYNC` is unset
+(a bare dev run, the root CI runner) the membership never landed while the
+endpoint still answered "created". It now calls `ensure_linux_user` once before
+the membership loop — the same provisioning the Groups endpoints already do
+(`GroupService::ensure_linux_user`). `users_integration` stays **80/80**
+(`docs/guides/users.md` → endpoint table).
+
+**Groups** — one real finding, one stale suite:
+
+- **Five integration tests encoded the old flat `400`.** The handlers now answer
+  the capability refusal (`503` + the sudoers sentence, `group_failure()` in
+  `src/handlers/groups.rs`) for `POST /groups`, `DELETE /groups/{name}`,
+  `POST|DELETE …/members` — a `400` blamed the caller for a privilege the host
+  does not grant. `tests/groups_integration.rs` now asserts the contract
+  (`assert_privileged_op_contract`: `200` when the host allows it, `503` naming
+  the sudoers rule otherwise, never `500`/panic). `test_user_groups_*` used a
+  fixed fixture name (`regular1`) that a previous live run had left in
+  `/etc/passwd`, so `id -nG` succeeded and the test expected `400` where the
+  handler correctly answered `200 []`; the fixture name is now unique.
+  `groups_integration` **38/38**.
+- **The screen rendered a failed read as an empty state.** `GET /groups` failing
+  showed "Aucun groupe"; `GET /groups/{name}` failing showed an empty member
+  checklist (a save from it would read as a mass removal); the quota read
+  failing left the form at its defaults and still allowed Save — which would
+  have overwritten the group's real limits with "no limit". Each failure now
+  keeps what is on screen, shows a localised reason
+  (`groups-load-err`, `groups-members-err`, `groups-quota-err`, keys added in
+  the four locales) and disables the quota Save until the true row loads.
+- **Live regions**: `groups-err` is `role="alert"`, `groups-ok` is
+  `role="status"` — an async refusal or success is announced, not only coloured.
+- Real-user pass (Playwright MCP, scratch instance): list + system-group badge,
+  read-only identity/membership/delete for `admin`, search (match and empty
+  filter), create validation (empty → « Identifiant requis. », bad shape →
+  « Minuscules, chiffres, tirets ou underscores uniquement. »), create refused
+  by sudo → the translated sudoers sentence with the pane still open, quota save
+  → « Quotas de transfert enregistrés », 390 px layout (no horizontal overflow,
+  back arrow), focus ring on every tab stop. Rows created by the pass: none
+  (creation is refused on this host).
+
+Gates re-run: `cargo fmt --check` clean, `cargo clippy --all-targets -D warnings`
+clean, `cargo test --lib` **2 983/0**, `npm run check` clean,
+`npm test` **426/426**, `npm run lint:ui` clean, frontend build + `cargo build`
+OK. The privileged `groups`/`users` E2E run needs a root instance and is
+reproduced with `/tmp/homevault-tests/run-groups-root-e2e.sh`.
+
+**Full `cargo test --tests --no-fail-fast` (111 targets) — three targets were
+red, all since the 2026-11-20 error-matrix pass:**
+
+- `quotas_integration` (2): still asserted `200 + success:false` and read
+  `body["error"]`. The error matrix made a refused field a `400` and
+  standardised the envelope on `message` (`docs/guides/errors.md`); the tests
+  now pin `BAD_REQUEST` and read `message`.
+- `syncthing_integration` (1): the `denied()` helper read `body["error"]` (now
+  empty) and the malformed-API-key case expected `200`; both follow the new
+  envelope.
+- `security_advisor_integration` (1): a genuine **test-isolation** bug, not a
+  product one. `scenario()` releases the `ENV_LOCK` guard before the test body,
+  so a parallel test's `setup()` could repoint `DATA_DIRECTORY` between writing
+  `data/config-backups/*.hvbak` and re-reading the advisor — the archive landed
+  in another test's temp dir and the advisor honestly reported "no archive".
+  New `scenario_held()` keeps the harness (guard + `TempDir`) for the body.
+
+### Users / Groups / Quotas — real-user pass + the contrast bug behind it
+
+A second pass on the three apps the task list still marks open, on a freshly
+built scratch instance (`PORT=8099`, seeded `e2eadmin`), walking each app as a
+person and fixing what the screen showed.
+
+**Users — six findings, five product fixes:**
+
+1. `GET /users/{u}/groups` answered `400 Failed to get user groups: User not
+   found: …` for a HomeVault account with **no Linux identity** (a bare
+   dev/CI process, `HV_HOST_SYNC` off) and the access card printed that English
+   sentence in a French UI, on the account the page had just created. It now
+   answers `200 []`; an account with no `users` row stays `400`
+   (`tests/groups_integration.rs` **38 → 39**, the old assertion split in two).
+2. `Expiry must be in the future` reached the pane verbatim → new
+   `users.expiry_future` (4 locales) + a `serverMessages.ts` rule.
+3. `Failed to get user groups: …` is mapped to
+   `users.access_group_load_failed` for any other failure.
+4. `users-noselect` (icon + "no account selected" + **New user**) existed in
+   the source but the wrapper rendered the pane only for `!narrow ||
+   detailOpen`; the window's default width is below the `narrow` threshold, so
+   opening the app showed the rail beside a **blank** pane. It now renders
+   whenever the column is ≥240px (below that the rail is the only view).
+5. The transfer-quota unit menu offered MB/TB/PB — **GB was missing**, so a
+   whole-gigabyte quota had to be typed as a 4-digit MB figure; `Users` and
+   `Groups` now offer MB/GB/TB/PB and `bytesToQuotaValue` reopens "5 GB" as
+   "5 GB" (E2E 5.8 asserts the round-trip and the stored `5 × 1024³` bytes).
+6. Smaller copy/affordance fixes: "Nom complet" carries the required marker
+   (the server always refused an empty one), `twofa_inactive` FR grammar
+   ("l'active"), `access_explorer_hint` FR ("S'il est bloqué, …").
+
+**Home folder picker.** `GET /storage/available-home-disks` offered
+`/boot/efi` (writable vfat), but `<mount>/users/<name>` under `/boot` is refused
+by `validate_custom_home_path` — a choice that could never be saved.
+`is_home_disk_candidate` now also filters mounts inside `FORBIDDEN_HOME_ROOTS`
+(+1 unit; `handlers/user_homes.rs` **8 → 9**).
+
+**Groups.** No new screen defect in this pass (the capability contract, the
+honest empty states and the read-only admin group held); the only change is the
+`/users/{u}/groups` contract above, documented in `groups.md` + `API.md`.
+
+**Quotas app.** The counter line reused `users.list_count` + `users.sheet_quota`
+and read `0 utilisateur(s) · Transfer quotas (0)` while the table also holds
+groups, so the Groups filter announced "0 user(s)". New `quotas.count`
+(`2 sujet(s) · 1 avec une limite`), E2E 1.3's shape assertion updated with it.
+
+**The accessibility gate then failed — and it was right.** `cn()` is
+clsx + **tailwind-merge**, and tailwind-merge does not know the product's own
+text scales: it classified `text-c-base` as a *colour*, so
+`cn(primaryBtn, '…')` dropped `primaryBtn`'s `text-white` and every primary
+button rendered ink `#1F2733` on `--hv-primary` — **3.12:1**, under WCAG AA
+(white on the shipped `#2E72C9` is 4.81:1). The debt was frozen in
+`a11y-baseline.json` as `color-contrast` entries; my empty-state button simply
+made axe pick a different selector for the same failure. `lib/utils.ts` now
+wraps `extendTailwindMerge` with `text-c-*` / `text-t-*` (`+ micro`, `md`)
+registered as the `font-size` group (+4 unit tests in `lib/utils.test.ts`).
+`a11y.spec.ts` **66/66** green on both engines, and the visual baselines were
+re-captured for the screens the colour fix moved past the pixel budget:
+`users`, `quotas`, `backup`, `raid`, `destinations`, `rescue`, `metrics`
+(16 PNGs).
+
+**Gates (this pass).** `cargo fmt --check` clean; `cargo clippy --all-targets
+-D warnings` clean; `cargo test --lib` **2 984/0**; targeted integration
+`groups 39/39`, `quotas 8/8`, `quota 16/16`, `users 80/80`; frontend `check`
+clean, `npm test` **444/444** (34 files), `lint:ui` clean, build OK; installer
+5 suites green; `audit` clean (cargo + npm); coverage ratchet ok; design
+`a11y` **66/66**, `typography` + `ui-kit` **42/42**, `visual` **87 passed /
+9 skipped** (host-dependent); E2E `users + groups + quotas` **104 passed /
+336 skipped**. The skips are the documented passwordless-sudo gate
+(`tests/e2e/hostCapabilities.ts`): group creation, Linux-account provisioning
+and `setquota` could not be replayed on this workstation (no `sudo.env`, no
+root instance) — they stay covered by the integration client-contract tests
+here and by the root CI container.
+
+**Privileged verification (same evening, sudo provided).** A **root-run**
+instance on the same scratch port (`HV_HOST_SYNC=1`, i.e. the systemd unit's
+deployment) was driven through the API *and* the browser, with every claim
+checked against the host:
+
+- **Groups:** create with a member (`groupadd` → `getent group
+  homevault_qateam2`), member add/remove (`usermod`), rename + description
+  (`groupmod`, the four display-name references following), delete (`groupdel`,
+  the group gone from `/etc/group`) — the UI showed each status
+  (« Groupe renommé … », the confirm dialog naming the members).
+- **Users:** create (real Linux account, `id hvqauser*`), lock/unlock
+  (`passwd -S` → `L`/`P`), admin password reset (`chpasswd`, `must_change_password`
+  armed), role promote/demote (`homevault_admin` membership follows), group
+  assignment, expiry set/clear, sessions list, delete (row + Linux account; with
+  `delete_home_folder=true` the folder goes too). Refusals stayed precise:
+  duplicate name, unknown group, empty full name, a home under `/etc` — and the
+  refused create left **no** Linux account behind.
+- **Disk quota, for real:** a loopback ext4 mounted `usrquota,grpquota`; a home
+  created on it reported `enforced:true` with the `repquota` usage, a write as
+  the user past a 5 MiB limit failed with **EDQUOT** (dd exit 1, 4 MiB on
+  disk), clearing the limit restored an unlimited write, and the same home on a
+  plain ext4 reported `enforced:false` + `not_mounted_with_quota` with the
+  explanatory sentence (in the UI too: « La limite de 10 Go n'est PAS
+  appliquée »). A UI-created user on the quota mount came out with the right
+  ownership, group membership and `enforced:true`.
+- **One more UI defect, found there and fixed:** the home card's status line was
+  hardcoded to "Disabled" (`users.home_small_on` added in the four locales;
+  E2E 16.8 now flips the switch and reads the line). `users.spec.ts` is
+  **96 `test(`** (recounted after that addition).
+- Cleanup: test accounts/groups/homes removed (`e2eadmin` was a fixture too),
+  the loop image unmounted and deleted, the root instance stopped and its data
+  dir removed. Pre-existing residue from earlier sessions (`regular1`, an
+  orphan `usr_…` home) was cleaned as well.
+
+### Terminal + Virtual Machines — real backend pass (same evening)
+
+**Terminal — every WebSocket was broken by the API error layer.** The new
+`middleware/api_errors` rewrites non-JSON `/api/…` failures, and a `101
+Switching Protocols` is not a 2xx: it read the upgrade's **body** (the live PTY
+stream) and rebuilt the response, so Chromium/Firefox dropped every socket with
+`'Upgrade' header is missing` — the Terminal, the VM console and the VM screen
+alike. The layer now returns informational statuses untouched;
+`tests/websocket_upgrade_integration.rs` (2) pins both halves (the upgrade
+survives with `Connection`/`Upgrade`/accept-key, an ordinary refusal keeps the
+JSON envelope). Terminal E2E **162/162** (both browsers, root-run instance with
+the admin's Linux account — `sudo -u <user> -i` is what spawns the shell, so a
+bare dev process skips it) and `terminal_integration` **11/11**. Spec 17.4
+expected `403` for an empty session header; the 2026-11-19 session gate answers
+`401` first — corrected with the reason.
+
+**Virtual Machines — Incus was installed for the pass, then removed.** Without
+a daemon the suite adapts: `vm_integration` **33/33**, `vm.spec.ts` **54 passed
+/ 52 skipped**. On the workstation: `incus 6.0` + `incus admin init --auto`, the
+opt-in lifecycle (`VM_E2E=1`, 13.1) **2/2** (container create → list → delete),
+then a real Debian 12 VM: image pull, cloud-init seeding the `admin` account,
+IPv4 `10.35.14.232`, **console relay** (prompt + `echo` output through the
+drawer), snapshot create/restore/delete, stop/start, config update, delete —
+each checked against `incus list`/`incus exec`. Two product fixes and one spec
+fix:
+
+- A **memory increase on a running VM** now answers `400 "Stop the machine
+  before increasing its memory."` *before* calling Incus. The provider's own
+  refusal (`Cannot increase memory size beyond boot time size when VM is
+  running`, prefixed with `Incus returned HTTP 500:`) reached the French drawer
+  verbatim. `memory_growth_needs_stop` is pure and unit-tested; shrinking stays
+  allowed.
+- `IncusError::Http` displays the provider's reason only — the HTTP code stays
+  in `status_code()` (the `Incus returned HTTP n:` prefix was the leak).
+- `VirtualMachines.svelte` keeps its own fetch (the old Docker pattern), so its
+  `call()` now runs `message` through `localizeServerMessage`, and success
+  banners are client-owned translations (`vm.started`, `vm.stopped_action`,
+  `vm.restarted`, `vm.snap_restored`; `vm.still_working` re-states a
+  not-yet-finished wait with its operation id). E2E 11.1 asserted the archives
+  list before its fetch landed — it now polls for the settled state.
+
+Host restored afterwards: instances deleted, incus stopped and purged,
+`incusbr0` and the `inet incus` nft table removed, `/var/lib/incus` deleted;
+Docker and its networks untouched.
+
+### Scheduled Tasks / Widgets / Edit Widgets — real-user pass (same evening)
+
+**Scheduled Tasks — four defects, all user-visible.**
+
+1. **Validation refusals were English in a French modal.** `TaskAction` and the
+   handler answer `Command must be an absolute path (no shell, no lookup)`,
+   `Unknown timezone '…'`, `Invalid cron expression: …`; the screen printed
+   them verbatim. `serverMessages.ts` now maps the whole set
+   (`tasks.validation_*`, `tasks.already_running`; 20 keys × 4 locales) — the
+   modal keeps the reason, in the reader's language.
+2. **A paused task kept its `next_run_at`**, so the table announced a run that
+   would never happen. `POST /{id}/enabled` clears it when pausing and
+   recomputes it from the stored cron when resuming (an unparseable stored
+   cron answers `400 Invalid cron expression`); the row renders `—` when the
+   switch is off.
+3. **A rename erased the last-run status but kept its timestamp**, so the row
+   read "Never run" next to "21 nov. 2026, 20:08". `PUT` resets the run summary
+   only when the **type or payload** changed (compared as parsed JSON): a
+   rename, a new cron or a new timezone keep it.
+4. **Notification titles were English** (`HomeVault scheduled task`,
+   `Task: …`, `Disk health warning`): `localizeNotificationText` now runs on
+   the title too, with those three mapped.
+
+Live: a command task (`/bin/echo`, an argument containing a space) → "Run now"
+→ `202` → row `Succès`, history showing `bonjour depuis HomeVault`; a
+`service → notification` task → the panel shows the message under
+« Tâche planifiée HomeVault »; pause keeps the summary and drops the next run;
+rename keeps the summary; delete confirms. `scheduled_tasks_integration`
+**9 → 10** (rename/payload-reset test, pause/resume `next_run_at` assertions).
+
+**Widgets — every monitor renders real data, and one truth bug fixed.** 11
+tiles, all off by default, the footer count tracks the desktop. Enabling all
+eleven produced live content (CPU/RAM/temp/traffic, the RAID call-to-action,
+antivirus/firewall/ransomware rows, WireGuard/OpenVPN, aria2, Syncthing, the
+November calendar, `9 / 10 actifs` with container names, the "no location yet"
+weather prompt and its Settings link, 1 connected session, the health tallies).
+The **System Health monitor claimed "All systems operational" while the
+overall status was `unknown`** (7 checks healthy, `disk_smart` and
+`raid_arrays` uncheckable here) and painted the `unknown` badge with the
+*error* colours: it now says "État indéterminé — certaines vérifications ne
+peuvent pas s'exécuter sur ce serveur" in a neutral tone.
+`widgets_integration` **14/14**, including a real `rest-server` HTTP lifecycle when the binary is installed.
+
+**2026-11-24 real-system verification.** A scratch HomeVault process and the
+real `homevault-rest-server.service` ran against `/tmp` data on ports 18099 and
+18001. The pass proved remote `restic init` and backup, token rotation with the
+original snapshots still readable, quota revoke/restore with the same token,
+on-demand verification, revoke-before-purge and service disable. The generated
+unit, `/etc/homevault-backup` configuration, processes and scratch data were
+removed afterwards.
+
+**2026-11-25 — Backup (18) and Backup destination (19), real conditions.**
+Three product bugs surfaced on a live scratch instance and were fixed at the
+cause:
+
+- **A manual check recorded nothing** (`POST /restic/check`), so the card said
+  *Never checked* and the **Verify integrity** tile stayed empty until the next
+  scheduled run. The handler now persists the verdict
+  (`last_check_ok`/`at`/`error`) exactly like the scheduled task, and the screen
+  reloads after the call.
+- **A busy repository was reported as broken.** Opening a repository lists its
+  snapshots, and that listing holds the restic lock; pressing *Verify integrity*
+  right after answered "Repository check found issues: repository is already
+  locked by PID …" and — with the persistence above — would have stored a false
+  failure. `restic check` now passes `--retry-lock=30s`; if a long operation
+  still holds the lock the API answers `400` with a fixed sentence
+  (`The repository is busy: another restic operation is running…`), records
+  nothing, and the scheduled task retries instead of writing a verdict.
+- **A framework refusal arrived as binary.** `middleware::api_errors` ran
+  *outside* `CompressionLayer`, so a browser advertising `Accept-Encoding` got
+  `{"success":false,"message":"\u001b\u007f\u0000\u0000D…"}` for every
+  extractor refusal (seen on the Destination port field with `70000`). The layer
+  is now added before the compression layer, `rewrite()` refuses a body that is
+  not readable text, and the field checks its 1–65535 range before sending.
+
+**2026-11-29 — a kept repository became reclaimable.** The 2026-11-25 delete
+work kept received backups on disk on purpose and refused to reuse the name
+until they were purged, but the deleted tenant's row was the API's only handle
+on the directory: the screen answered "purge it before reusing the name" while
+no route could purge it, leaving a host shell as the only way out. `GET
+/backup-target` now returns a `retained` list (every repository directory under
+the root that no live tenant owns, with its measured `used_bytes`), the
+Destinations screen shows it under **Backups kept from removed computers**, and
+`POST /backup-target/retained/{name}/purge` reclaims exactly one with the same
+path confinement as the tenant delete; a live tenant's name is refused. The
+purge is permanent and irreversible, so — unlike the first draft, which fired on
+one click while the sibling tenant delete asks first — the card now opens a
+confirmation naming the folder and the space it frees, and cancelling sends
+nothing. Gates:
+`cargo fmt --check`, `cargo clippy --all-targets -D warnings` clean;
+`backup_target_integration` **16/16** (two new: the kept repository is listed
+and purged after its tenant is gone and a live tenant never appears nor is
+purgeable by name; a purged name escapes neither the destination root nor the
+tenant directory); `cd frontend && npm run check` **0 errors / 0 warnings**;
+`destinations.spec.ts` **17 test declarations**, **17/17 green on Firefox
+against a live instance** (+2 for this pass: 2.8 the purge card lists a kept
+repository, asks first, sends nothing on cancel, then sends
+`/retained/laptop-julie/purge` and disappears once the state no longer carries
+it; 2.9 a live tenant is never offered the purge).
+
+Also fixed in the same pass: the progress island showed nothing on completion
+(SSE `onDone` adopted the terminal message), the Backup *Save* button used a
+missing i18n key (`common.save_changes` → `settings.save_changes`), and a French
+typo in the include-paths hint. Backend gates: `cargo fmt --check`, `clippy
+--all-targets -D warnings`, `build --locked` clean; `restic_integration`
+**31/31** (incl. a real `rest-server` HTTP lifecycle and a real
+`restic` 0.19.1 backup/restore/check), `backup_target_integration` **14/14**,
+`api_errors_integration` **2/2** (new, real socket + `Accept-Encoding`),
+`cargo test --lib` **3 013/0**. Frontend: `check` clean, `npm test` **507/507**
+(38 files), `lint:ui`, build OK. E2E Firefox on the scratch instance:
+`backup.spec.ts` + `destinations.spec.ts` **50 passed / 1 skipped**.
+`rest-server` 0.15.0 was installed in `~/.local/bin` for the real HTTP
+destination path; the real-user pass was driven through Playwright MCP on
+`:8099` (`verif-reelle` repository, real backup `036e14d6`, tags, restore into
+`/tmp`, one-time secrets, notification centre and the refusal paths).
+
+**Edit Widgets — the layout now has a consumer.** The app edited a `featured`
+list and an order that **nothing read**: the "desktop widget column" its copy
+described disappeared with the small-widget catalog on 2026-07-18, so starring
+or reordering changed nothing outside the editor. Each monitor's inline style
+now carries `z-index: calc(var(--hv-z-monitor) + stackOffset(layout, id))` —
+featured widgets in the top band (20/19/18), then the saved order (10…1), all
+below the dragged panel's `--hv-z-monitor-drag` (100). `stackOffset` is a pure
+function (+4 unit tests) and E2E 6.1 asserts a featured panel outranks another
+on the desktop. **"Reset" also switched all eleven monitors on** — the opposite
+of the shipped default; it now restores no-featured + catalog order + every
+monitor off (the Widgets app's own reset). Live: 3/3 cap with the fourth
+refused in French, reorder/featured survive a full reload, reset leaves 0/3 and
+zero panels. `edit-widgets.spec.ts` **10 → 11**.
+
+**Widgets — a contrast regression the a11y stage caught.** Each tile's
+"on/off" badge rendered `--hv-neutral-600` (#8792A2) on `--hv-neutral-100`
+(#F0F3F8) = **2.83:1**, below the 4.5:1 bar for text. It now uses
+`--hv-shell-text-2` (#454F5B, **7.48:1**); `a11y.spec.ts` for `widgets` and
+`edit-widgets` is green on both browsers again. The four visual baselines that
+show the badge (`widgets-w*`, `edit-widgets-w*`) were regenerated because the
+design change is intentional.
+
+Gates re-run for this pass: `cargo fmt --check` clean, `cargo clippy
+--all-targets -D warnings` clean, `cargo test --lib` **2 986/0**, targeted
+integration (`scheduled_tasks` 10/10, `widgets` 14/14), frontend `check` clean,
+`npm test` **452/452** (34 files), `lint:ui` clean, build OK, E2E
+`tasks + widgets + edit-widgets` **94 passed / 2 skipped** (the two conditional
+`task not created` skips), each suite on both browsers.
+
+**Not completed:** the full `cargo test --tests --no-fail-fast` run. Its first
+invocation was killed after ~55 min of linking under a sustained 99 % IO
+pressure (other workloads on the host); the opposite of a green suite, so the
+targeted files above are what this pass actually verified.
+
+## 2026-11-20 — `test-fixer` agent completed to full CI parity
+
+The agent definition and its harness were audited against the 11 CI workflows
+and completed:
+
+- **New harness commands** (all verified): `audit` (cargo audit with the four
+  CI ignores + `npm audit --audit-level=high`), `coverage` (frontend
+  `test:coverage` + ratchet and `cargo llvm-cov`), `installer` (the five
+  `installer/tests/*.test.sh` suites), and `parity` (fmt, clippy,
+  `build --all-targets`, lib, integration). They degrade with a clear warning
+  when `cargo-audit`/`cargo-llvm-cov` are absent.
+- **Real-user pass**: the agent now walks every app and the shell surface
+  through the Playwright MCP on a scratch instance (`hv-test.sh serve`, port
+  8099), exercises primary actions, error paths and the notification centre,
+  and reports `screen → action → observed` in its final table.
+- **Sudo**: authorised for the specific tests that genuinely need root (PAM,
+  mount/mdadm probes, root-only installer scenarios), never for
+  `cargo`/`npm`/`npx`; if `~/.config/homevault-tests/sudo.env` is missing the
+  agent asks instead of guessing.
+- Description, "done" definition, stage order and the "113 targets" count
+  (now 115 test files) corrected; the new gates are part of "everything
+  passes".
+
+Harness checks: `disk`, `installer` (5/5), `audit`, `coverage`, `serve` (seeded
+on 8099, clean shutdown) all run; `bash -n` clean. Docs: `development.md` gained
+a "Local test harness" section. Gates re-run after the error-matrix work:
+`cargo fmt --check` clean, `cargo clippy -D warnings` clean, `cargo test --lib`
+**2 972/0**, `npm test` **420/420**.
+
+## 2026-11-20 — error matrix: every failure class, tested and fixed
+
+A temporary audit agent probed the full error surface of a live instance (API,
+then the UI for representative cases): authentication/session, CSRF,
+authorization, body validation, 404/405/409/413/422/429, capability gaps,
+concurrency, traversal/XSS/SQLi payloads, and the screens' reactions.
+
+Fixed from the report:
+
+- **Framework refusals now answer the JSON envelope.** A new layer
+  (`src/middleware/api_errors.rs`) rewrites malformed-body `400`, `405`, `415`,
+  `422` (→ `400`) and unknown `/api/...` (`200 text/html` → `404`) into
+  `{success:false,message}`, hides parser text, and preserves `Allow` /
+  `Retry-After`. CSRF and the session gate answer bodies now.
+- **401 before everything.** The session gate is the outermost API layer again:
+  an unknown token with a bad CSRF/malformed body answers `401` (was a
+  body-less `403`), as `docs/API.md` states.
+- **The SPA no longer throws on a failure body.** `ApiClient` reads non-JSON
+  responses, falls back to a sentence per status, signs out on `401` (or a CSRF
+  `403` with an existing session), and returns to the login screen.
+- **Capability/privilege refusals are `503` naming the piece**: Syncthing,
+  `smartctl`, `mount.nfs`, and the group/share commands the service account may
+  not run (were `200 success:false` / `400`).
+- **S.M.A.R.T.**: the capability probe reports `available:false` when
+  `smartctl` fails, and the scheduled test no longer reports “started” for a
+  non-zero smartctl bitmask (missing binary, unopenable device).
+- **Smaller fixes**: duplicate-user race maps the UNIQUE violation to
+  “User already exists” (no SQLite text); transfer-quota validation answers
+  `400` (was `200 success:false`); doubled “Share not found: Share not found”
+  removed; Explorer `mkdir` refuses `..`, `.`, `a/b` and trailing slashes;
+  Syncthing actions name the missing daemon; FR hint typo and the
+  hyphen/underscore wording corrected.
+
+Verified live: unknown API → `404` JSON; bad token + bad body → `401`;
+missing CSRF → `403` with message; `422` → `400` generic; wrong method → `405`
+JSON; negative quota → `400`; Syncthing/SMART → `503` naming the tool; a revoked
+session returned the UI to the login screen; the error guide is now
+`docs/guides/errors.md` (linked from `docs/INDEX.md`, indexed for the RAG).
+
+Also localised: the notification bodies produced by the backup, task,
+replication, destination and database-snapshot engines (« Sauvegarde « x »
+annulée », « Tâche planifiée … échouée »), verified in the bell.
+
+Checks: `cargo test --lib` **2 972 / 0**, `npm test` **420/420**,
+`npm run check` clean, RAG guide-coverage test green.
+
+## 2026-11-20 — point 4 closed: notification channels, links, localisation
+
+Everything listed as “remaining, design-level” after the audits is now fixed or
+implemented:
+
+- **No notification source bypasses the engine any more.** Ransomware alerts,
+  antivirus scans, the cache mover, transfer-quota warnings, user-scheduled
+  notifications and the database snapshot loop all go through
+  `notification_engine::notify` / `notify_with_pool` — so they honour the
+  Settings event toggles, the severity threshold, e-mail, SMS, webhook and Web
+  Push. The ransomware alert used to be `critical` **and** in-app only.
+- **Database snapshot failures** now raise `backup.database` (startup and
+  scheduled runs), instead of a `tracing::warn!` nobody reads.
+- **UPS alerts** have an emitter: `check_ups` in the notification loop warns
+  once on battery, escalates to `critical` at low battery and reports an
+  unreachable NUT daemon, clearing when the condition recovers.
+- **Notification links**: migration `095_notification_links.sql` adds a `link`
+  column; the engine maps events to `app:<id>`; the bell shows an “Open”
+  action that marks the row read, closes the panel and opens that window.
+  Verified live: `Task: … failed` → `link: app:tasks` → click opens Tasks.
+- **Backend messages are localised at the API boundary.** `parseResponse()`
+  in `services/api.ts` runs every envelope through
+  `utils/serverMessages.ts`, a catalogue of the user-facing sentences
+  (permission/sudo, share/group/VPN/SMART/replication/journal failures,
+  account rules, auth and rate-limit refusals, “not installed/available”,
+  not-found). Unknown text passes through, and dynamic details are translated
+  recursively. Verified live: the OpenVPN refusal now reads « Le serveur n'a
+  pas la permission de faire cela. »
+- **HTTP statuses**: every `Database error: …` answer switched from the generic
+  400 to **500** (26 sites). Validation and not-found statuses keep their
+  documented, test-pinned `400`; changing those is an API contract change
+  tracked separately.
+
+New notification events (labels in four locales): `backup.database`,
+`backup.replication`, `backup.destinations`, `tasks.failures`,
+`tasks.notifications`, `users.quotas`, `health.ransomware`, `antivirus.scans`,
+`cache.jobs`, `ups.alerts`.
+
+Checks: `cargo test --lib` **2 972 / 0**, `npm test` **420/420**,
+`npm run check` clean, i18n tests **18/18**, live MCP verification of links,
+localised errors and the future-scheduled notification.
+
+## 2026-11-20 — parallel audits + second live pass (Playwright MCP)
+
+Three temporary audit agents (read-only: i18n/labels, notifications, error
+handling) ran beside a full MCP pass over every app on a live server.
+
+**Live pass**: 31/31 apps, Settings (8 sections), account, notifications
+(filters, mark-all-read), power modal, network panel, terminal, dashboard
+refresh; deep flows re-run (Explorer folder create/delete on disk, Users
+create/delete, Tasks create/run/delete, Docker create/delete, Restic backup /
+restore / cancelled backup). 0 render error, 0 uncaught JS error.
+
+Fixed from the audits:
+
+- **Notifications**: `health.network` / `health.services` never matched the
+  settings toggles (renamed checks vs catalog) — `health_event_id` now maps
+  them; certificate events had no labels; a **cancelled** backup was notified
+  as “completed” (now `warning … was cancelled`); replications, backup
+  destinations and every failed scheduled task (not only restic checks) now
+  raise a notification; `enable_alerts` now really gates SMS and webhook;
+  the bell uses `GET /notifications/unread-count` (was counting one page) and
+  adds client-local rows; “load older” advanced by the grown list instead of
+  the page size (skipped 50 rows); local action feedback is no longer erased
+  by the 30 s poll.
+- **i18n**: 17 used-but-missing keys added in four locales (`common.yes/no`,
+  `docker.disk_usage_error`, `directory.*`, `settings.dhcp_confirm_*`,
+  `vpn.ovpn_*_failed`, …), the four launcher apps that fell back to English
+  now have `desktop.app_*` labels, and hardcoded French/English placeholders
+  (Groups/Shares/VM/Directory/CloudSync/Tasks) plus Dashboard units
+  (“Go”, “Swap”, “Date BIOS”, “Chipset”, “Driver”), “S.M.A.R.T. Test” and
+  Terminal “local” are translated. `LazyLoad` no longer shows English.
+- **Error handling**: Users role update no longer reports “saved” when the
+  role PUT failed; Settings power spindown shows refusals and a failed
+  settings load now shows a retry card instead of silently seeding defaults;
+  Tasks delete, Storage snapshot-schedule delete, transfer cancel, Explorer
+  drag-and-drop, antivirus cancel/resolve, ransomware path add/remove, Chat
+  indexing and avatar regeneration all surface the reason; Syncthing and
+  Downloader read `message` as well as `error`; Explorer archive/format/eject
+  failures pass through `describe_failure` (no raw tool stderr).
+
+Verified live: failing task → `error | Task: …` notification; cancelled
+backup → `warning | … was cancelled`; local notification survives a poll and
+keeps the badge; `/notifications/unread-count` requested; settings still save;
+Explorer network section no longer stuck on “Chargement…”.
+
+Known, still open (design-level, reported not patched): ~900 backend messages
+are English-only (no request-scoped locale); ransomware/cache/antivirus write
+notifications directly, bypassing the event toggles and external channels; no
+notification links; a failed **database** snapshot has no notification (the
+service has no `AppState`); HTTP status semantics (`json_error` = 400 for
+everything); UPS alerts have no emitter.
+
+## 2026-11-20 — post-fix verification + dependency/installer audit
+
+Live Playwright MCP pass after the fixes above, on the same scratch instance:
+
+| Check | Result |
+|---|---|
+| All 31 apps (30 launchpad + Terminal) + Settings opened with real data | **31/31**, 0 render error, 0 uncaught JS error, 0 raw i18n key |
+| Actions run on each app (refresh, diagnostics, re-check, add, …) | OK |
+| Deep flows re-run | Users create/delete (API-verified), Explorer create/delete folder (disk-verified), Docker create/delete (container-verified), Tasks create/verify headers/delete |
+| Corrected surfaces re-checked | password (wrong current refused + localized), USB Copy (save disabled + hint), VPN inline 400, SMART inline refusal, Explorer error without stale totals, Restic banner auto-clear, island settles in ~1 s |
+| Scratch data | test user, task, folder and container removed; three throwaway restic repos deleted |
+
+Dependency audit (`src/dependencies.rs` ↔ `installer/install.sh`):
+
+- **66/66** `DependencySpec` packages are installed by the installer: 64 through
+  `install_optional` / `install_packages`, `rest-server` (pinned upstream tarball
+  in `install_rest_server`) and `ollama` (`install_ollama`) through dedicated
+  best-effort functions. The alternate names (`7zip`/`p7zip-full`,
+  `exfatprogs`/`exfat-utils`, mail client) are handled by `pkg_available`
+  branches. A separate scan of the 74 binaries invoked through `Command::new`
+  found no further gap (the rest are coreutils/systemd/samba members or
+  hardware-specific GPU probes that degrade by design).
+- **No installer change was needed.** On this developer workstation the
+  passwordless-sudo credential file is absent, so the missing *optional*
+  packages (smartmontools, quota, targetcli, aria2, syncthing, rest-server,
+  snmpd, Ollama, Incus/QEMU/ZFS…) could not be installed here; the affected
+  screens showed their documented "not installed / not available" state during
+  the pass, and the installer installs them on a real deployment.
+
+**Fixed (follow-up)** — the Users create form printed the backend's English
+refusal verbatim (“Full name cannot be empty”) in the French UI. `Users.svelte`
+now maps the account-rule refusals (full name, username shape/reserved/taken,
+password composition, account cap, unknown group) to `users.*` keys in the four
+locales, and the same mapping covers the profile, groups, home, quota, status
+and session error paths. Verified live: empty full name → « Le nom complet est
+requis. », duplicate → « Cet identifiant est déjà utilisé. », weak password →
+« Le mot de passe doit contenir au moins une majuscule. »; unknown backend text
+still passes through, so a new rule cannot disappear.
+
+## 2026-11-19 — exhaustive real-condition functional pass (Playwright MCP)
+
+Every app was driven for real (not just opened) through the Playwright MCP
+against a live debug build on a scratch `DATA_DIRECTORY`, with each mutation
+verified through the API and/or the filesystem. Host tooling on this machine:
+`restic`, `rclone`, `docker`, `mdadm`, `btrfs` present; `syncthing`, `targetcli`,
+`aria2c`, `zfs`, `snmpd`, `rest-server`, `incus`, `smartctl` and the quota tools
+absent; the server runs as a normal user, so `sudo` prompts for a password.
+
+Flows exercised end to end (result → evidence):
+
+| App / surface | Real action | Result |
+|---|---|---|
+| Users | create account, rename profile, lock/unlock, delete (confirm) | OK, DB round-trips; empty/whitespace/short-password validation messages |
+| Groups | create group, search, open a system group | creation refused by `sudo` (environment), search + read-only detail OK |
+| Quotas | set a 2 MiB/day transfer quota, verify, remove | OK (`/api/transfer-quotas/user` reflected each step) |
+| Shares | open the create dialog, submit | refused by `sudo` (environment), message surfaced |
+| Scheduled Tasks | create, rename, run now, history, delete | OK; run-now recorded an honest failure (`/tmp` is not a ZFS/Btrfs pool) |
+| Cloud Sync (rclone) | add a Memory remote, verify, delete | OK |
+| Backup (restic) | create repo → **real backup** → snapshot listed → **real restore** (file content verified) → FUSE mount + browse (content verified) → integrity check → delete | OK (`/tmp/opencode/hv-live/*`) |
+| Docker | create container (`debian:bookworm`) → start → stop → logs → delete | OK |
+| Explorer | navigate `/` → `/tmp/opencode/hv-live/share`, create folder (seen on disk), rename, delete to trash | OK |
+| Widgets / Edit Widgets | add and remove a monitor; pin and unpin | OK (desktop monitor count follows) |
+| Network | open the app, run diagnostics, open/change/Échap the config modal, scan Wi-Fi, add a route, mark notifications read | OK — diagnostics in French (“Passerelle joignable / DNS fonctionnel / Internet joignable · 1 ms”), 13 interfaces + connection summary, modal labelled and Escape-closable, **four product bugs found and fixed live**: the DHCP config `PUT` never answered (a daemonised `dhclient` held the pipes past the deadline), a failed DHCP apply left the card with no address (no live rollback), a static change on the session-carrying Wi-Fi card cut the session (no address-level refusal), and “no network found” hid a `wpa_cli` permission refusal. See "Network production pass — 2026-11-26" above. |
+| Journal | switch source, Apply, CSV export | app source OK; `system` needs sudo (refusal shown with Retry) |
+| Directory sign-in | save the disabled configuration | OK (history entry written) |
+| Traffic control | save the settings | OK |
+| iSCSI | real LIO read/write + CHAP + read-only + reapply; UI create/apply/initiator I/O | OK (4/4 hardware, 19/19 E2E, 2026-11-25) |
+| RAID | wizard steps 1→2, disk inventory | OK; disks reported “in use”, create correctly gated |
+| Storage | open a disk, run a SMART self-test | detail OK; test refused by sudo (raw message) |
+| Replication | real Btrfs full + incremental + retention + scheduled run; UI create/preview/edit/delete | OK (source/destination contents verified, 2026-11-25) |
+| Metrics | retention 8 → 30 → 8 days | OK (`/api/metrics/settings`) |
+| Account | profile save, sessions list, password form | profile OK; see finding 3 |
+| Settings | all 8 sections saved; diagnostic bundle downloaded | OK (`homevault-diagnostics.json`, no secret-shaped values) |
+| Desktop shell | ⌘K search, notifications mark-all-read, power modal, window controls | OK |
+| Chat / Downloader / Syncthing / Rescue / Destinations / Virtual Machines | primary action | honest “not installed/not available” states |
+| Terminal | open a tab | blocked on this host: the PTY runs `sudo -u <user> -i` and sudo asks for a password (production runs as the service user with a sudoers grant) |
+
+Findings from the pass:
+
+1. **Fixed — Tasks table headers were raw i18n keys.** `DataTable` prints
+   `column.label` verbatim and `Tasks.svelte` handed it the keys, so every
+   locale showed `tasks.col_name`, `tasks.col_cron`, … The labels are now
+   translated at the call site; E2E `tasks.spec.ts` 2.1 asserts the headers.
+2. **Fixed — Network diagnostics summary was English-only.** The backend’s
+   `message` (“All checks passed”, …) was rendered as-is in a French UI. The
+   screen now derives a localized summary from the boolean checks
+   (`network.diagnostics_ok` / `_check_cable` / `_check_dns` / `_check_gateway`,
+   four locales).
+3. **Fixed — an admin password change ignored “Mot de passe actuel”.**
+   `update_password` exempted admins from verifying the current password while
+   the Account form asked for it, so a wrong value was accepted. A *self*
+   change now always proves the current password (an admin or manager resetting
+   *someone else* stays exempt, by design); the Users pane asks for it on your
+   own account, and both surfaces name the two refusals in the UI language
+   (“Le mot de passe actuel est incorrect”, “utilisé récemment”).
+4. **Fixed — raw `sudo:`/IO text leaked into user-facing errors** (groups,
+   shares, SMART, OpenVPN, journal, replication). Added
+   `utils::process::describe_failure`, applied at every one of those call sites:
+   a missing sudo grant or a permission error is now one plain sentence.
+   OpenVPN creation answers **400** (was 500) and the dialog shows the reason
+   inline (was a notification behind the modal); SMART failures appear under
+   the test controls; the journal says why the source cannot be read.
+5. **Fixed — USB Copy** now explains that no USB device is detected, disables
+   “Enregistrer” until a device is chosen, and keeps any validation message
+   inside the dialog instead of on the page behind it.
+6. **Fixed — Restic stale reminder + dead progress island.** Two root causes:
+   `subscribeToProgress` used `EventSource`, which cannot send the session
+   header, so every progress stream answered `401`; and the island mutated the
+   object pushed into the `$state` array instead of the proxy, so rows never
+   re-rendered. The stream now reads `fetch` with the header (and accepts the
+   terminal replay), `trackJob` polls `/progress/{id}/status` as a guarantee,
+   and the backup page refreshes jobs *then* reminders on settle. Verified: a
+   fresh repo’s “not backed up for — days” banner clears by itself after the
+   first successful run, and the island settles within a second.
+7. **Fixed — Explorer** clears the listing (and the stale footer totals) as
+   soon as a directory fails to load, and permission refusals read as
+   “Ce dossier ne peut pas être ouvert : le compte de service HomeVault n’a pas
+   la permission…” instead of `IO error: Permission denied (os error 13)`.
+
+Checks after the fixes: `cargo test --lib` **2 972 passed**, `npm test`
+**420/420**, `npm run check` **0 error / 0 warning**, `cargo test --lib i18n::`
+**18 passed**, E2E `tasks.spec.ts` **11 passed / 1 skipped**, `network.spec.ts`
+and `settings.spec.ts` green on the affected paths.
+
+## 2026-11-19 — live functional pass over every app (Playwright MCP)
+
+A live browser pass over the whole shell, driven through the Playwright MCP
+against a debug build on a scratch `DATA_DIRECTORY` (setup complete, seeded
+`e2eadmin`): login, desktop, the launchpad, **all 30 `appDefs` apps + the
+Terminal dock app**, the 8 Settings sections, the account window, the window
+controls (minimize / maximize / restore / close), the notification panel and
+the power modal. Each app was opened, left to settle, and checked for content,
+error text, raw i18n keys and `hv-render-error`; the whole sweep ran twice, once
+before and once after the fixes below.
+
+| Check | Result |
+|---|---|
+| Apps reachable and rendering data | **31/31** (30 launchpad apps + Terminal) |
+| Settings sections | **8/8** (Général → Système) |
+| Account window (profile / password / 2FA / sessions / devices) | OK |
+| Window minimize, restore, maximize, close | OK |
+| Notifications panel, power modal (opened, cancelled) | OK |
+| Users create-form validation (`Identifiant requis.`, `12 caractères minimum.`) | OK |
+| Tasks form validation (`Un nom est requis`) | OK |
+| Shares / RAID / Task dialogs open and cancel | OK |
+| Dashboard manual refresh (`actualisé` timestamp moves) | OK |
+| Settings save (`Enregistré`) and language switch (fr ↔ en) | OK |
+| Explorer listing (26 rows), view toggles, footer totals | OK |
+| JS errors / uncaught exceptions | **0** |
+| Non-2xx seen in the console | 4, all explained: `/api/vm/list` 503 (Incus absent), `/api/shares/…/quota` 400 (ext4, documented), `/api/snmp/agent` 503 (agent absent), `/api/explorer/list` 400 on the dev instance (the appliance's `/home/homevault/<user>` root does not exist when the binary runs as a normal user) |
+
+Bugs found by the pass and fixed in the same change:
+
+1. **Virtual Machines — blank screen for up to 8 s, then a poll that never
+   stopped.** `onAppVisible(load, { pollMs: 8000 })` was called bare: nothing
+   loaded on open (the helper only reacts to focus/visibility and its timer),
+   and the interval was never torn down, so closing the window left every other
+   screen receiving `/api/vm/list` 503s. Now `onMount(() => { load(); return
+   onAppVisible(load, { pollMs: 8000 }); })`; first paint measured at **584 ms**,
+   zero `/vm/*` requests after close. E2E `vm.spec.ts` **1.5/1.6** pin both.
+2. **iSCSI toolbar showed the raw key `iscsi.apply_now`.** The key existed only
+   under `[traffic]`; added to `[iscsi]` in en/fr/de/es.
+3. **Metrics retention options showed `{days}` literally.** The frontend
+   replaces `%name%`, never `{name}`; `metrics.retention_days` now uses
+   `%days%` in all four catalogs.
+4. **Same brace bug in nine other interpolated strings** (password-policy hint,
+   tag button's accessible name, bond / VLAN / route delete labels and
+   confirmations, VLAN hints) — converted to `%max%` / `%name%` /
+   `%filename%` / `%destination%`. New unit test
+   `i18n::tests::interpolated_keys_use_percent_placeholders_in_every_locale`
+   pins the list across the four catalogs.
+5. **Off‑machine export card had a dangling `<label for="offsite-export-enabled">`**
+   (the Switch has no matching id), caught by `settings.spec.ts` 17.1 — now a
+   `<span id>` + `ariaLabelledby`, like the other Switch rows.
+
+Verification after the fixes:
+
+| Check | Result |
+|---|---|
+| `cd frontend && npm run check` | **0 errors, 0 warnings** |
+| `cd frontend && npm test` | **420 passed / 420** |
+| `cd frontend && npm run lint:i18n` | OK (80 baselined occurrences unchanged) |
+| `cargo test --lib i18n::` | **17 passed** |
+| `cargo fmt -- --check` | clean |
+| `npx playwright test tests/e2e/vm/vm.spec.ts --project=chromium` | **27 passed / 26 skipped** (Incus absent), 7.2 min |
+| `npx playwright test tests/e2e/metrics tests/e2e/storage/iscsi.spec.ts tests/e2e/i18n` | **41 passed / 1 skipped** |
+| `npx playwright test tests/e2e/network/network.spec.ts tests/e2e/settings/settings.spec.ts` | **172 passed / 5 skipped**, 1 failed (17.1, the dangling label) → **2/2 passed** after the fix |
+
+Not covered by this pass: the full 2.5 h E2E pipeline (Firefox + Chromium,
+design/visual/compat gates), any flow needing root (`terminal` opens a shell
+via `sudo -u <user> -i`, which prompts for a password on a non-service dev
+instance), Incus/iSCSI/Syncthing/aria2 features (their binaries are absent here
+— the screens correctly show their "not available" state), and real
+create/delete mutations against host services (Samba, users, cron) which need
+the installed service user.
+
+## 2026-11-19 — FIAB implementation pass (tests deferred)
+
+Implementation first, tests at the end (explicit request): this pass shipped
+**FIAB-04** (automatic off-machine export), **FIAB-21** (local diagnostic
+bundle), **FIAB-23** (SQLite `synchronous` in Settings **and** the Security
+Advisor) and the first safe **FIAB-20** harness (`scripts/failure-injection.sh`,
+dry-run by default, loop devices only). **FIAB-24** (scheduler restart alerts)
+and **FIAB-26** (USB `.versions` retention) were already implemented in the tree
+and are now marked done.
+
+Smoke checks run for the new surfaces:
+
+| Check | Result |
+|---|---|
+| `cargo test --lib` | **2 970 passed / 0 failed** |
+| `cargo test --test db_backup_integration` | **15 passed** |
+| `cargo test --test config_backup_integration` | **6 passed** |
+| `cargo test --test api_surface_integration` | **3 passed** (new routes included) |
+| Off-machine export: local destination | **400**, named reason |
+| Off-machine export: remote destination | accepted, then restic failure recorded as `last_error` + warning |
+| Diagnostics: anonymous / admin | **401** / JSON attachment, `no-store`, 9 health checks, 33 schedulers, no secret-shaped values |
+| `npm test` / `npm run check` / `npm run build` | 420/420, 0 error, build OK |
+| `cargo test --lib security_advisor` | **28 passed** (17 checks, incl. `sqlite-synchronous` and `process-isolation`) |
+| `scripts/failure-injection.sh check` | tools/modules reported; dry-run harness, loop devices only |
+| `guided_redundancy_integration` | **19 passed** (recommendation engine) |
+| `phase4_auth_integration` | **6 passed** (apply auth boundary, named 400 on an unknown layout) |
+| `cargo test --lib restore_drill` | **5 passed**, incl. the offline CLI drill opening the database read-only |
+| `scripts/generate-signing-keys.sh` | two pairs generated outside the repo; 32-byte `catalog-key.ed25519`; OpenSSL sign/verify on a sample manifest |
+| `scripts/bare-metal-restore.sh` | prints the report, the scenario-4 checklist, exit `1` until the chain is fully verified |
+| `scripts/failure-injection.sh network-loss` | creates `hv-test0` + `netem loss 100%`; syntax-checked, root/VM run pending |
+| `bash installer/tests/upgrade-rollback.test.sh` | **28 passed** — atomic pre-update snapshot, failed copy keeps the previous set |
+
+Guided redundancy is now wired end to end: `GET` reads the real disk
+inventory instead of an empty list, and `POST …/apply/{id}` regenerates the
+recommendation from that inventory and hands it to `handle_raid_create` (same
+device gates, progress job, confirmation and resync-speed hook). The `501` is
+gone; a single-disk recommendation is refused with a named 400 and an unknown
+id asks the caller to refresh.
+
+The full Rust/E2E/mutation/load matrix remains the final phase, as requested.
+
+## 2026-11-19 — API surface audit + global session gate (executed)
+
+| Check | Result |
+|---|---|
+| `cargo test --tests -j 2 --no-fail-fast` | **116 targets — 4 651 passed / 0 failed / 9 ignored** |
+| `cargo test --lib` | **2 968 passed / 0 failed** |
+| `cargo test --test api_surface_integration` | **3 passed / 0 failed** — 777 documented routes exercised |
+| OpenAPI completeness (unit) | **11 passed** — every operation has a unique id, a tag, 200 and (unless public) 401/403 |
+| `cargo test --test payload_contract_integration` | **3 passed** — 35 payloads (23 reads + 12 writes) keep their fields; admin/session/public boundaries hold |
+| Reads probed anonymously | 318 GET/HEAD routes, **0 anonymous success** |
+| Writes probed anonymously (host commands shimmed) | 459 POST/PUT/PATCH/DELETE routes, **0 anonymous success** |
+| Documented path vs router | **0** `404` / `405` |
+| Refusal ordering (`400`/`422` before the guard) | **0** — the global gate answers `401` before every extractor |
+| Deliberate non-`401` refusal | 1 — `GET /api/health` keeps its documented `200 {success:false}` |
+
+What the audit found and fixed:
+
+- **`GET /api/server/info` had no session check at all** and disclosed the
+  caller's address and the server port to anyone. It now goes through
+  `admin_guard::require_auth` and answers `401`.
+- **`GET /api/chat/models/recommend`** answered `200` with
+  `success: true` to an anonymous caller (the guard shaped an empty payload
+  instead of refusing). It now returns the guard's `401`.
+- **The ordering debt is gone.** A single gate
+  (`src/middleware/api_auth.rs`) now runs in front of every JSON API route,
+  before the extractors, so an anonymous caller always receives `401` — even
+  with a malformed query or body. Public flows come from
+  `openapi::PUBLIC_ROUTES` (the same list the document publishes), and the
+  capability transports (download/upload tickets, SSE with a query token,
+  terminal/VM WebSockets, binary previews, per-user avatar SVGs) are exempt
+  with unit tests pinning each one. **`GET /api/docker/containers/{name}/logs/stream`
+  is one of them** (`is_sessionless`'s path-shape rule): `EventSource` cannot
+  send a header, so it redeems the 30 s single-use ticket minted by
+  `…/logs/ticket`. Missing the exemption answered `401` *before* the handler
+  could consume the ticket, and every container's live log showed
+  "Disconnected" — found by the 2026-11-20 Docker pass and pinned by
+  `capability_transports_are_sessionless` + E2E `docker.spec.ts` 16.7.
+- `GET /api/health` deliberately keeps its `200 {success:false}` refusal
+  (documented by E2E `health` 4.1/4.2); it is exempt from the status gate and
+  its handler performs the check.
+- `GET /api/settings/email/oauth/callback` is now declared public in the
+  OpenAPI document, matching the provider redirect it serves.
+
+The write probes prepend a refusing shim for **every** `Command::new("…")`
+found under `src/`, so an unguarded mutation cannot reboot the host, rewrite a
+disk, change an account or touch the firewall. A source guard rejects any
+absolute-path command, which would bypass `PATH`.
+
+Targeted browser verification after the gate (Firefox, fresh scratch server):
+setup **99/100** (the one failure, 13.3, passes alone and is state-dependent),
+dashboard + health + login **105/106 with 1 skip**.
+
+### Full E2E run (2026-11-19, local)
+
+| Stage | Result |
+|---|---|
+| setup | **198 passed / 2 skipped** |
+| b (all screens, Firefox + Chromium) | **3 211 passed / 4 failed / 2 flaky / 617 skipped** (2.4 h) |
+| design (a11y + typography + UI kit) | **108 passed** |
+| visual (360 / 768 / 1280) | **87 passed / 9 skipped** |
+| compat (WebKit / mobile) | **9 passed** |
+| login | **210 passed / 2 skipped** |
+
+The 4 stage-B failures were one regression in both browsers: `cloudsync` 4.2
+and `syncthing` 3.2 assert that a tampered token answers `error: "Invalid or
+expired session"`, while the new global gate answered only `message`.
+`Denial::into_response` now carries **both** keys (legacy clients), and the 4
+tests pass on re-run. The 2 flaky tests (`health` 5.3, `quotas` 1.3) passed
+**25/25** in a repeated isolation run; they are load-related and stay
+monitored. The 617 skips are the documented host-capability gates: **176** are
+the users/groups no-sudo skip, the rest require Docker/Incus/restic/Samba/real
+disks and run in the root/container CI stage.
+
+Also in this pass:
+
+- **Mutation floor enforced.** `.github/workflows/mutation.yml` now fails a
+  targeted run below **80 %**; the weekly full run reports a warning instead of
+  blocking on long-standing untouched modules.
+- **E2E users/groups are honest on a workstation.** Their fixtures create
+  accounts through the API, which runs `sudo useradd`. Without passwordless
+  sudo the file now skips with an explicit reason
+  (`tests/e2e/hostCapabilities.ts`) instead of failing 4 tests; the root CI
+  runner still executes them. Verified: `users` + `groups` = **176 skipped / 0
+  failed** on this host.
+- **Frontend coverage made honest.** `npm run test:coverage` measures only the
+  modules the tests import (report only: the denominator moves whenever a large
+  module enters the graph). Measured over all
+  **330 source files / 30 787 lines**, the real number is **4.75 % lines**
+  (statements 2.84 %, branches 3.63 %, functions 3.74 %). A separate
+  `npm run test:coverage:app` now reports that number and enforces a ratchet
+  (`frontend/coverage-baseline.json`, floors may only rise) in the component
+  CI job. The 60 % figure was never an application-wide claim; it is now
+  documented as a module-level floor. New suites this pass:
+  `settingsCatalog.test.ts` (4), `search.test.ts` (10),
+  `autoRevalidate.test.ts` (5), `api.test.ts` (**186** — the pipeline plus 168
+  endpoint wrappers), `wallpaper.test.ts` (10), `avatars.test.ts` (4),
+  `notify.test.ts` (3), `activityStore.test.ts` (9), `monitorStore.test.ts`
+  (11), `shortcuts.test.ts` (9), `weatherLocation.test.ts` (7) and
+  `fileProvider.test.ts` (12), `notifications.test.ts` (9),
+  `backupJobs.test.ts` (6), `settingsDraft.test.ts` (12),
+  `widgetLayout.test.ts` (8), `api-phase4.test.ts` (12), `websocket.test.ts`
+  (9) and `theme/controls.test.ts` (10) — **420 tests / 30 files** in total.
+
+These tests found two real frontend defects, both fixed in the same pass:
+
+- **`backupJobs`** flipped a failed job to `done` when its stream closed after
+  the terminal `failed` event (a false success in the progress island). The
+  first settle now wins; `onComplete`/`onError` are no-ops once settled.
+- **`settingsDraft.onGroupSaved`** used `(record[group] ||= []).push(cb)`,
+  which pushed into the right-hand side instead of the `$state` proxy value —
+  every post-save callback (SNMP re-read, list refreshes) was silently
+  dropped. The callback list is now assigned before the push.
+
+Test inventory after this pass: **115** integration files, **4 668** Rust test
+functions, **77** E2E specs, **777** API-surface routes.
+
+The full run used `-j 2`: this workstation's default 12-way link of 116 test
+binaries reached a load average of 104 and never finished. CI has the disk and
+CPU budget for the default; locally, `-j 2` is the reproducible recipe.
+
 ## 2026-11-18/19 — full Rust + frontend + E2E verification (executed)
 
 | Suite | Result |
@@ -10,7 +1677,7 @@
 | Rust (`cargo test --tests --no-fail-fast`) | **115 test targets — 4 645 passed / 0 failed / 9 ignored** (42 min) |
 | Frontend unit/component (`cd frontend && npm test`) | **83 passed / 0 failed** (11 files) |
 | Frontend type-check (`npm run check`) | **0 errors / 0 warnings** |
-| i18n + design-token lint (`npm run lint:ui`) | **OK** — 264 / 153 baselined occurrences, 0 new |
+| i18n + design-token lint (`npm run lint:ui`) | **OK** — 80 / 90 baselined occurrences, 0 new |
 | Frontend build (`npm run build`) | **OK** (103 precompressed files) |
 | E2E stage A (`tests/e2e/setup`, fresh server) | **198 passed / 2 skipped** |
 | E2E stage B (every other screen, firefox + chromium) | **3 238 passed / 4 failed / 276 skipped / 316 not run** (2 h 12) |
@@ -30,7 +1697,9 @@ case, present in both browsers: `users.spec.ts` 1.1 and `groups.spec.ts` 1.1
 build their throwaway fixture through the API, and the handler runs
 `sudo useradd`/`groupadd`, which cannot read a password on a workstation
 (`sudo: a terminal is required`). CI runs that stage in a root container and
-covers it.
+covers it. Since 2026-11-19 the users/groups specs skip explicitly on a host
+without passwordless sudo (`tests/e2e/hostCapabilities.ts`), so a local stage B
+is green instead of red for an environmental reason.
 
 ### Fixed in this pass
 
@@ -82,7 +1751,7 @@ With that PATH, and `libavif16` installed for WebKit, all six stages run here.
 | Rust (`cargo test --tests --no-fail-fast`) | **112 test targets — 4 609 passed / 0 failed / 9 ignored** (2 960 lib + 1 643 integration + 2 fuzz smoke + 4 soak) |
 | Frontend unit/component (`cd frontend && npm test`) | **54 passed / 0 failed** (9 files) |
 | Frontend type-check (`npm run check`) | **0 errors / 0 warnings** |
-| i18n + design-token lint (`npm run lint:ui`) | **OK** — 264 / 153 baselined occurrences, 0 new |
+| i18n + design-token lint (`npm run lint:ui`) | **OK** — 80 / 90 baselined occurrences, 0 new |
 | Frontend coverage (`npm run test:coverage`) | **18.3 % lines / 16.8 % statements** — ratchet thresholds met |
 | Frontend build (`npm run build`) | **OK** (103 precompressed files) |
 | `cargo fmt --all --check` | **0 diff** (7 files reformatted by this pass) |
@@ -398,6 +2067,31 @@ and any other signal is named (`killed by signal N`). Covered by
 **Features covered.** FIAB‑26 version retention (+6 unit, +1 integration) and
 FIAB‑24 supervised-loop restart alerts (+2 unit), plus the USB/SIGPIPE tests
 above.
+
+## 2026-11-25 — USB Copy real-conditions verification
+
+A real kernel USB mass-storage device was created with `g_mass_storage` +
+`usbip-vudc` + `vhci-hcd` (FAT32, UUID `E187-DEAC`). The host saw `/dev/sdc1`
+with `RM=1`, `TRAN=usb` and an automatic mount; no `lsblk` shim or mocked API
+was used.
+
+| Gate | Result |
+|---|---|
+| `cargo test --lib usb_copy` | **34 passed / 0 failed** |
+| `cargo test --test usb_copy_integration` | **23 passed / 0 failed** (the live test discovered `/dev/sdc1`) |
+| Frontend `npm run check` | **0 errors / 0 warnings** |
+| Frontend `npm test` | **508 passed / 0 failed** |
+| Frontend `npm run lint:ui` | **OK** |
+| Frontend `npm run build` | **OK** |
+| Real API + filesystem | incremental full + zero-file second run, SHA-256 read-back, photo import `YYYY/MM`, mirror stale-file deletion preserving `.versions`, versioned recovery, conflict rename, `/` device-root resolution: **OK** |
+| Real desktop UI | device listed, rule creation/editing, in-dialog localized validation error, copy result/date display: **OK** |
+| Real eject | automatic unmount + USB power-off removed `/dev/sdc1`: **OK** |
+
+Defects found and fixed: `lsblk` JSON booleans/numbers and nested `children`
+were ignored (no USB ever appeared); `/DCIM` escaped to the host root; photo
+import kept camera folders; `last_run` serialized as a Rust object and rendered
+`Invalid Date`; server errors were hidden behind the modal; copy outcomes were
+not displayed.
 
 ## 2026-11-09 — verification run (executed)
 
@@ -803,7 +2497,7 @@ restored database.
 | Coverage | Added / changed |
 |---|---|
 | Unit (`src/downloader_rss.rs`) | **+7** — feed URL shape and SSRF guard (loopback, RFC 1918, IPv6 loopback, `user:pw@`, non-http schemes); RSS parsing keeps only downloadable items (news-only and `file://` dropped); Atom enclosure/`rel=alternate`; malformed/empty documents; magnet vs `https://` shape; the `seen` marker queues once and stays bounded (500); default name/label; store round-trip and forward-compatible defaults |
-| Unit (`src/downloader_extract.rs`) | **+4** — archive allowlist matches the installed tools (`.rar`/`.7z` refused, `.zip.part` refused); exact `unzip`/`tar` argv (argv only, `--no-absolute-names`, download folder as target); a folder with no archive is a no-op; settings default off and round-trip; the processed marker stays bounded |
+| Unit (`src/downloader_extract.rs`) | **+4** — archive allowlist matches the installed tools (`.rar`/`.7z` refused, `.zip.part` refused); exact `unzip`/`tar` argv (argv only, no `--no-absolute-names`, no `-P`, download folder as target); a folder with no archive is a no-op; settings default off and round-trip; the processed marker stays bounded |
 | Unit (`src/handlers/downloader.rs`) | **+3** — `validate_rate_limit` (K/M/G only, ≤ 9 digits, `-5`/`1.5M`/`5T` refused), `validate_seed_ratio` (0–100), and the existing confinement matrix unchanged |
 | Integration (`tests/downloader_integration.rs`) | **+4** — limits refused before aria2; `/settings` default off + round-trip + admin gate; RSS CRUD with the SSRF guard, duplicate refusal and admin gate; refresh/extract refused before any call |
 | E2E (`tests/e2e/downloader/downloader.spec.ts`) | **+2** — §15.1 the RSS dialog, its safe defaults and the refused private feed URL; §15.2 the optional per-task speed limit field |
@@ -2577,9 +4271,52 @@ the whole deny-list matrix, log-parser trio, error-summary timestamp
 stripping), `tests/vpn_integration.rs` 22 → **25** (three 400
 content-validation tests), `front-end check` green; `cargo fmt` clean,
 `cargo clippy` clean on the touched files (`cargo test` full run green:
-lib **942**, all integration suites green); live tunnel behaviour
-(WireGuard handshake and a real OpenVPN convergence + an auth failure
-watched through the verify) stays on the list below.
+lib **942**, all integration suites green). **The live tunnel pass was run on
+2026-11-26** on a privileged scratch instance (root deployment,
+`wireguard-tools` 1.0.20210914 + `openvpn` 2.6.19 installed): a real WireGuard
+handshake and `ping` between a provisioned peer and `wg0`, an imported client
+tunnel reaching its provider with a live handshake, a real OpenVPN profile
+converging to `tun0` through the verified start, the failed-start rollback
+(now actually killing the daemon — see the `pgrep -f --` defect below), the
+`409` on a running profile, and the autostart restore (`hvc-*` back up after a
+restart).
+
+**2026-11-26 — VPN production pass: three real defects fixed, the tunnel pass
+executed.** Found by running the app against a real privileged instance, not by
+reading it:
+
+1. **`pgrep -f "--config <path>"` never matched anything.** The pattern starts
+   with `-`, so `pgrep` parsed it as options and exited 2; the module read that
+   non-zero status as "no such process". Two documented behaviours were
+   therefore dead: the "already running" idempotence and `409` guard, and — the
+   serious one — the failed-start **rollback**, which left a daemon retrying in
+   the background behind an API answer that said the start had failed
+   (invariant 5 of `docs/guides/vpn.md`). Fixed with `pgrep -f -- <pattern>`
+   behind one helper (`openvpn_pids_for_config`, numeric pids only), guarded
+   by two new unit tests.
+2. **Any daemon on the host was listed as a HomeVault connection.**
+   `list_openvpn_connections` accepted any `.ovpn`/`.conf` in a process's argv,
+   including a profile in `/tmp`, but the name it derived can only address
+   `/etc/openvpn/<name>.ovpn` — so the row was unactionable (stop/delete
+   targeted a file that did not exist). The list is now filtered to the one
+   directory HomeVault writes.
+3. **The VPN card claimed the peer's private key "is never stored on the
+   server"** — false since migration 026 stores it so the config can be
+   re-displayed, and the card's own "show QR code" button relies on it. Copy
+   corrected in the four locales (transparency rule, `CLAUDE.md` §6).
+
+Frontend: the screen had a manual "Actualiser" button and never revalidated,
+so live tunnel state (handshake age, interface up/down) froze until the window
+was reopened — it now uses `onAppVisible` with a slow poll like Docker/Health,
+and the default-tab choice only happens on the first load (a revalidation used
+to throw the user out of the tab they were reading). A stable
+`data-testid="vpn-create-device-btn"` was added to the dialog's submit. E2E
+stale selectors fixed: the add-device guard matched a retired "New WireGuard"
+label (11 tests were skipping themselves silently on a perfectly working
+host), `/WireGuard/` became ambiguous once the "WireGuard client" tab shipped,
+and 11.1 now revokes the peer it creates instead of leaking it. Result:
+`src/vpn.rs` **52** unit, `vpn_integration.rs` **35**, `vpn.spec.ts`
+**47 passed / 0 failed / 0 skipped** on the privileged instance.
 
 **2026-10-21 — Network closed to production-ready: the persisted configuration
 is now applied, verified and rolled back in the same request.**
@@ -2754,7 +4491,7 @@ that predated this session), `cargo clippy` clean on the touched files.
 
 | Level | Coverage |
 |---|---|
-| Manual live audit (CLAUDE.md, invariants) | **29 / 29** screens (Quotas audited live on 2026-10-07; Scheduled Tasks and Metrics live-audited on 2026-10-13) — the Power card and the MCP gateway card live inside Settings (26) |
+| Manual live audit (CLAUDE.md, invariants) | **29 / 29** screens (Quotas audited live on 2026-10-07; Scheduled Tasks and Metrics live-audited on 2026-10-13; **Metrics re-audited live on 2026-11-28**) — the Power card and the MCP gateway card live inside Settings (26) |
 | At least one relevant Rust unit test | **29 / 29** (Widgets and Quotas: not applicable — Quotas has no code of its own, it reads an existing endpoint; Desktop/shell covered since 2026-09-09 by `src/sse/progress.rs` + `src/handlers/activity.rs` — taskbar) |
 | Rust integration test (`tests/*.rs`) | **109 files** `*_integration.rs` — the per-screen suites plus the cross-cutting ones (`auth_guard_integration.rs`, the auth-guard contract suite, 2026-10-24 — ROADMAP X.7/X.8, + `acme_integration.rs`, `ddns_integration.rs` and `identity_integration.rs`, the tranche T1 reachability seams, 2026-10-29; Phase 3 added `traffic_control_integration.rs`, `iscsi_integration.rs`, `directory_integration.rs` and `oidc_integration.rs`, 2026-11-01); one per screen except Quotas — Login, Setup Wizard, Account, Docker (+ `compose_integration.rs` — editing the compose of a container, + `docker_integration.rs` — volumes, prune, exec, inspect, live-log tickets, builds, registries, daemon config), Users (+ `quota_integration.rs` — the truthful home-quota contract of `GET /users/{u}/home`, 2026-10-22), Groups, Rescue, Network, VPN, Shares/Protocols, Settings (security cards **+ core** — `settings_core_integration.rs` **+ built-in HTTPS/TLS — `tls_integration.rs` + certificate automation — `acme_integration.rs` + dynamic DNS — `ddns_integration.rs`**), Downloader, Storage, RAID, Backup, Cloud Sync, Syncthing, Terminal, Chat (+ `mcp_integration.rs` — external-agent server + catalog phase-B endpoints, + **`rag_integration.rs`** — the knowledge base index/search/reconcile contract, 2026-10-22), Explorer, Dashboard, System journal, Widgets, Desktop/shell (+ `activity_integration.rs` — taskbar), Health, **VirtualMachines**, **Scheduled Tasks**, **Metrics**, Power; **the Quotas app: no file of its own** — its only endpoint (`GET /transfer-quotas/{type}`) is covered by `transfer_quota.rs` + `explorer_integration.rs`. The remaining files are cross-cutting (`mdns`, `notifications`, `progress`, `snmp`, `ups`, `weather_location`, `app_catalog`, `app_proxy`, `compose`, `security`, `tls`, `share_links`, `spa_assets`, …) |
 | Playwright E2E test (`tests/e2e/`) | **76 spec files** — Login (+ `password-change.spec.ts`, the forced first-sign-in change screen), Setup Wizard, Account (+ `account/identity.spec.ts`, trusted devices, rescue e-mail and the sign-in recovery route, 2026-10-29), Users (+ `users/admin-sessions.spec.ts`, `users/account-expiry.spec.ts` and `users/group-access.spec.ts`, the per-user sessions, account-expiry and group-grant sub-specs, 2026-10-20), Groups (+ `groups/group-identity.spec.ts`, the rename + description sub-spec, 2026-10-20), Terminal, Settings (+ `settings/power.spec.ts`, `settings/mcp.spec.ts`, `settings/knowledge-base.spec.ts` — the RAG knowledge base, 2026-10-22, + `settings/acme.spec.ts` — certificate automation, 2026-10-29, + `settings/ddns.spec.ts` — dynamic DNS, 2026-10-29), RAID, Docker, Rescue, Network, VPN, Shares/Protocols, Downloader, Storage (+ `storage/snapshot-schedules.spec.ts`), Backup, Cloud Sync, Syncthing, Chat, Explorer, Dashboard, System journal, Widgets, Edit widgets, Desktop/shell (+ `shortcuts.spec.ts`, `power.spec.ts` — the mocked restart/shutdown feedback, 2026-10-24), Health, **VirtualMachines**, **Quotas**, **Scheduled Tasks**, **Metrics**, **Directory sign-in** (+ `directory/directory.spec.ts`, all three providers, 2026-11-02), plus `security/` (sub-feature, not a section of `SCREENS.md`), plus **`design/typography.spec.ts`** (cross-cutting: native text-ladder conformance + role table + the 11px floor + text scaling, walked over the login screen and five apps); the Quotas spec (`tests/e2e/quotas/quotas.spec.ts`, written on 2026-09-22) has been **green end to end since 2026-10-07** — **38/38** (Firefox, scratch server) — see the per-screen detail line 6 |
@@ -3072,30 +4809,30 @@ tests above, not by a live FUSE mount.
 
 | # | Screen | Manual audit (CLAUDE.md) | Rust unit tests | Rust integration tests | Playwright E2E tests |
 |---|---|---|---|---|---|
-| 1 | Login | [x] 2026-07-13 (+07-15, 07-17, 09-03, 09-04) ; **+2026-10-17 (c): lockout is temporary again (`locked_until`, migration 047), per-client-IP throttle on login + 2FA, client IP taken from the TCP peer (`middleware::PeerAddr`), and the login screen's error a11y (live region, `aria-invalid`/`aria-describedby`, focus restore)** | [x] `auth/service.rs`, `auth/tests.rs`, `handlers/auth.rs` (`client_ip` — 6), `middleware/password_change_guard.rs` (**5** — 2026-10-20, `must_change_password`: the allowlist + the self-only `PUT /users/{u}/password` path decision as pure tests) | [x] `login_integration.rs` (**61** — **+2026-10-18 (recs): +2 — `test_2fa_verify_accepts_a_previous_window_code` (a code from the PREVIOUS 30 s window completes login: pins the ±1 RFC 6238 window) and `test_2fa_secret_is_encrypted_at_rest` (the `user_2fa` column holds an `hv1:` blob, never the base32, and a code computed from the plaintext still verifies end to end). 60 → 62** — +6 on 2026-10-17 (c): `test_failed_logins_record_a_temporary_lock_expiry`, `test_expired_temporary_lock_lifts_itself_on_login`, `test_unexpired_temporary_lock_still_blocks`, `test_admin_lock_without_expiry_is_permanent`, `test_password_spraying_is_throttled_per_ip`, `test_a_few_failed_logins_are_not_ip_throttled` — 54 → 60; +1 on 2026-10-13: the hardware-change tests were re-pointed from the removed `.setup_complete`/`.system_hash` marker files to the `setup_state` table + an admin row, and a third case was added — an admin with **no** recorded fingerprint is configured, not a first run. 53 before), `login_pam_integration.rs` (9), `auth_recovery_integration.rs` (7), `password_change_integration.rs` (**8** — 2026-10-20: login flags an admin-created member but not a seeded row, `/auth/me` exposes the flag, the guard 403s `password_change_required` on everything but whoami/logout/its own change (another user's password target included), a self change clears the flag, an admin reset re-arms it, an admin's own change does not flag) | [x] `login.spec.ts` (**97 `test(` / 101 runtime** + **§27 Passkey sign-in, 5 tests (2026-10-31 P1.3)** — the button appears when WebAuthn exists and is **absent** when it does not; it refuses to start without a username (no `login/begin` request fires); a cancelled ceremony renders the *cancelled* sentence, never "invalid credentials"; no credential/challenge reaches the URL. Written, **not run** — a headless browser has no authenticator, and the crypto is covered by `passkey_integration.rs` — **+2026-10-18 (recs): re-run after the three hardening recommendations — 101/101 (chromium, fresh scratch server). No test added/removed: the suite's `totpNowSafe` helper is kept as clock-skew robustness now that the backend accepts the ±1 window** ; **+2026-10-18: full re-run on a fresh scratch server (isolated `DATA_DIRECTORY`, `e2eadmin` seeded via `POST /api/auth/setup` as in CI) — 101/101 (chromium). The re-run exposed two suite bugs, both fixed in the same pass: (1) the §9 `afterAll` teardown computed its login TOTP with no window-rollover retry — a code built in the last seconds of a 30 s window is rejected by `verify_totp_code` (which accepts the current + next window only), so the teardown's `/auth/2fa/verify` intermittently got no token, skipped the `disable`, and left the seeded admin with 2FA enabled — hard-failing 22.1 later in the file and every rerun (reproduced 1-in-3 on §9-only reruns). All TOTP call sites now go through a `totpNowSafe` helper that waits out the tail of a window before computing. (2) 22.1's skip guard used `isVisible({ timeout })`, which returns immediately (the option is ignored) and so never saw the 2FA step rendering a moment after the submit — replaced with a real `waitFor`, so a 2FA-enabled admin now skips instead of failing. Count re-measured `--list` (per project) 95 → 101; no test added or removed in this change** ; **+2026-10-17 (c): §25 "Lockout hardening" — 25.1 the inline error is an assertive live region + `aria-invalid`/`aria-describedby`, 25.2 closing the error modal returns focus to the form, 25.3 five wrong passwords lock the account and the copy points at the recovery-code path (locale pinned to `en-US`). 92 → 95. Spec not re-run** ; **+2026-10-17 (b): 13.7 added — the gateway corners use the standard stops (setup card `rounded-2xl` 16px / login field `rounded-md` 8px), and the login/setup fields + buttons were moved off `rounded-lg` (10px) onto the control stop; count 91 → 92. Spec not re-run** ; **+2026-10-17: 13.6 rewritten — the gateway palette is now an alias of the Appliance palette** (`--hv-login-accent` === `--hv-primary`, gateway canvas === `--hv-desktop-bg`) and every value that carries ink clears its floor: the accent ladder, the wizard ink ramp, the success/warning families, the white recovery box + its amber code chip, and all three gradients (logo / CTA / create) — read live through a probe element, so an alias is measured as its colour and never as `var(...)` text; count unchanged. **+2026-09-23: 13.6 contrast guard of the Login tokens**: accent / `soft-border` / the 2 gradients ≥4.5:1 under white, read on the live `:root` — see "standardized contrast" l. 26; 90 before) ; **+2026-10-21: production-ready pass — the fake Cancel is real (process-group SIGTERM→SIGKILL, `CancelOutcome` + `ProgressState::Cancelled`), the status endpoint is confined to the rescue directories (no symlink, ≤16 MiB), clones get a safety net (same device / in-use destination / smaller destination, live root disk via `findmnt`), every un-honourable option is a 400 instead of a silent no-op, all subprocesses run under a timeout, the default mapfile left `/tmp` for the root-owned `rescue/` dir and PhotoRec's tree is chown'd to the admin. TestDisk's advanced block was removed (nothing left to put there)** ; **+2026-09-12: Appliance design migration — auth card + 2FA + code recovery in Tailwind-on-tokens (native inputs kept for autofill, native submission chain verified), selectors `data-testid="login-*"`, zero scoped CSS** ; **+2026-09-12: §12 anti-zoom iOS — form fields ≥16px on touch pointer** (`pointer: coarse`, cf. `docs/guides/design-system.md` §5.1) ; **+2026-10-13: the login screen no longer renders the wizard inline — `App.svelte` renders it from `$appGate.route`, and `Login` gained the `recoveryMode` hardware-change banner + `/auth/setup/rebaseline` call and the `connectionError` prop. Spec not re-run** ; **+2026-10-20: forced first-sign-in password change (migration 049, `users.must_change_password`) — the flagged route is `appGate` route `password-change`, rendered by `Login.svelte` in `passwordChangeMode` (current/new/confirm + cancel = real server logout, the §3.1 empty-new case validates client-side with no `required` attribute, native bubbles replaced by the `login-pwchange-error` live region). New spec `tests/e2e/password-change/password-change.spec.ts` (**14 `test(` / 16 runtime**) — **16/16 green (Firefox, scratch server on :8099, admin seeded via `POST /api/auth/setup`)**; it caught two real bugs in the same pass: the guard initially refused `GET /auth/setup-status` (the reload-mid-flow boot read → 403 → the gate died before `/auth/me`, fixed by adding it + `/api/settings/public` to the allowlist), and the first spec draft raced its own fixture across workers (a suite-internal member password changed by §4.1 broke later logins — each mutating flow now uses its own dedicated member). Client-side `npm run check` 0 errors** |
+| 1 | Login | [x] 2026-07-13 (+07-15, 07-17, 09-03, 09-04, **+2026-11-27: live header pass — title/subtitle type roles + tokenized spacing, full-width secondary sign-in CTAs, remember-me checkbox with a 44px label and its design-system confirmation gesture (5.5/5.6), appliance-voice clock/date with the card clearance re-measured, and the brand header reduced to one box with no hairline; full suite **103 passed / 6 conditional skips on Chromium** and the checkbox section green on **Firefox + Chromium**) ; **+2026-10-17 (c): lockout is temporary again (`locked_until`, migration 047), per-client-IP throttle on login + 2FA, client IP taken from the TCP peer (`middleware::PeerAddr`), and the login screen's error a11y (live region, `aria-invalid`/`aria-describedby`, focus restore)** | [x] `auth/service.rs`, `auth/tests.rs`, `handlers/auth.rs` (`client_ip` — 6), `middleware/password_change_guard.rs` (**5** — 2026-10-20, `must_change_password`: the allowlist + the self-only `PUT /users/{u}/password` path decision as pure tests) | [x] `login_integration.rs` (**61** — **+2026-10-18 (recs): +2 — `test_2fa_verify_accepts_a_previous_window_code` (a code from the PREVIOUS 30 s window completes login: pins the ±1 RFC 6238 window) and `test_2fa_secret_is_encrypted_at_rest` (the `user_2fa` column holds an `hv1:` blob, never the base32, and a code computed from the plaintext still verifies end to end). 60 → 62** — +6 on 2026-10-17 (c): `test_failed_logins_record_a_temporary_lock_expiry`, `test_expired_temporary_lock_lifts_itself_on_login`, `test_unexpired_temporary_lock_still_blocks`, `test_admin_lock_without_expiry_is_permanent`, `test_password_spraying_is_throttled_per_ip`, `test_a_few_failed_logins_are_not_ip_throttled` — 54 → 60; +1 on 2026-10-13: the hardware-change tests were re-pointed from the removed `.setup_complete`/`.system_hash` marker files to the `setup_state` table + an admin row, and a third case was added — an admin with **no** recorded fingerprint is configured, not a first run. 53 before), `login_pam_integration.rs` (9), `auth_recovery_integration.rs` (7), `password_change_integration.rs` (**8** — 2026-10-20: login flags an admin-created member but not a seeded row, `/auth/me` exposes the flag, the guard 403s `password_change_required` on everything but whoami/logout/its own change (another user's password target included), a self change clears the flag, an admin reset re-arms it, an admin's own change does not flag) | [x] `login.spec.ts` (**107 `test(` / 111 runtime** + **§27 Passkey sign-in, 6 tests (2026-10-31 P1.3, +27.6 full-width passkey option 2026-11-27)** — the button appears when WebAuthn exists and is **absent** when it does not; it refuses to start without a username (no `login/begin` request fires); a cancelled ceremony renders the *cancelled* sentence, never "invalid credentials"; no credential/challenge reaches the URL. Written, **not run** — a headless browser has no authenticator, and the crypto is covered by `passkey_integration.rs` — **+2026-10-18 (recs): re-run after the three hardening recommendations — 101/101 (chromium, fresh scratch server). No test added/removed: the suite's `totpNowSafe` helper is kept as clock-skew robustness now that the backend accepts the ±1 window** ; **+2026-10-18: full re-run on a fresh scratch server (isolated `DATA_DIRECTORY`, `e2eadmin` seeded via `POST /api/auth/setup` as in CI) — 101/101 (chromium). The re-run exposed two suite bugs, both fixed in the same pass: (1) the §9 `afterAll` teardown computed its login TOTP with no window-rollover retry — a code built in the last seconds of a 30 s window is rejected by `verify_totp_code` (which accepts the current + next window only), so the teardown's `/auth/2fa/verify` intermittently got no token, skipped the `disable`, and left the seeded admin with 2FA enabled — hard-failing 22.1 later in the file and every rerun (reproduced 1-in-3 on §9-only reruns). All TOTP call sites now go through a `totpNowSafe` helper that waits out the tail of a window before computing. (2) 22.1's skip guard used `isVisible({ timeout })`, which returns immediately (the option is ignored) and so never saw the 2FA step rendering a moment after the submit — replaced with a real `waitFor`, so a 2FA-enabled admin now skips instead of failing. Count re-measured `--list` (per project) 95 → 101; no test added or removed in this change** ; **+2026-10-17 (c): §25 "Lockout hardening" — 25.1 the inline error is an assertive live region + `aria-invalid`/`aria-describedby`, 25.2 closing the error modal returns focus to the form, 25.3 five wrong passwords lock the account and the copy points at the recovery-code path (locale pinned to `en-US`). 92 → 95. Spec not re-run** ; **+2026-10-17 (b): 13.7 added — the gateway corners use the standard stops (setup card `rounded-2xl` 16px / login field `rounded-md` 8px), and the login/setup fields + buttons were moved off `rounded-lg` (10px) onto the control stop; count 91 → 92. Spec not re-run** ; **+2026-10-17: 13.6 rewritten — the gateway palette is now an alias of the Appliance palette** (`--hv-login-accent` === `--hv-primary`, gateway canvas === `--hv-desktop-bg`) and every value that carries ink clears its floor: the accent ladder, the wizard ink ramp, the success/warning families, the white recovery box + its amber code chip, and all three gradients (logo / CTA / create) — read live through a probe element, so an alias is measured as its colour and never as `var(...)` text; count unchanged. **+2026-09-23: 13.6 contrast guard of the Login tokens**: accent / `soft-border` / the 2 gradients ≥4.5:1 under white, read on the live `:root` — see "standardized contrast" l. 26; 90 before) ; **+2026-10-21: production-ready pass — the fake Cancel is real (process-group SIGTERM→SIGKILL, `CancelOutcome` + `ProgressState::Cancelled`), the status endpoint is confined to the rescue directories (no symlink, ≤16 MiB), clones get a safety net (same device / in-use destination / smaller destination, live root disk via `findmnt`), every un-honourable option is a 400 instead of a silent no-op, all subprocesses run under a timeout, the default mapfile left `/tmp` for the root-owned `rescue/` dir and PhotoRec's tree is chown'd to the admin. TestDisk's advanced block was removed (nothing left to put there)** ; **+2026-09-12: Appliance design migration — auth card + 2FA + code recovery in Tailwind-on-tokens (native inputs kept for autofill, native submission chain verified), selectors `data-testid="login-*"`, zero scoped CSS** ; **+2026-09-12: §12 anti-zoom iOS — form fields ≥16px on touch pointer** (`pointer: coarse`, cf. `docs/guides/design-system.md` §5.1) ; **+2026-10-13: the login screen no longer renders the wizard inline — `App.svelte` renders it from `$appGate.route`, and `Login` gained the `recoveryMode` hardware-change banner + `/auth/setup/rebaseline` call and the `connectionError` prop. Spec not re-run** ; **+2026-10-20: forced first-sign-in password change (migration 049, `users.must_change_password`) — the flagged route is `appGate` route `password-change`, rendered by `Login.svelte` in `passwordChangeMode` (current/new/confirm + cancel = real server logout, the §3.1 empty-new case validates client-side with no `required` attribute, native bubbles replaced by the `login-pwchange-error` live region). New spec `tests/e2e/password-change/password-change.spec.ts` (**14 `test(` / 16 runtime**) — **16/16 green (Firefox, scratch server on :8099, admin seeded via `POST /api/auth/setup`)**; it caught two real bugs in the same pass: the guard initially refused `GET /auth/setup-status` (the reload-mid-flow boot read → 403 → the gate died before `/auth/me`, fixed by adding it + `/api/settings/public` to the allowlist), and the first spec draft raced its own fixture across workers (a suite-internal member password changed by §4.1 broke later logins — each mutating flow now uses its own dedicated member). Client-side `npm run check` 0 errors** |
 | 2 | Setup Wizard | [x] 2026-07-13 (+07-17, 09-03) ; **+2026-10-13: verified live logic through the Rust suites — first-run state derived from the database, hardware-change recovery, local-network guard** ; **+2026-10-13 (b): the wizard grew from 4 to 8 steps (welcome, language, storage, RAID, restore, account, password, verify) and became reboot-safe — the step + non-secret choices persist server-side** ; **+2026-10-17 (b): the storage, RAID, restore and language steps were removed — the wizard is down to 4 steps (welcome, account, password, verify). RAID is configured from its own app, the OS is script-installed, a backup is restored from the Backup app, and the interface language is now detected from the OS/browser locale (`GET /auth/setup-status` → `system_language`, English when unsupported) instead of being asked; `GET /auth/setup/storage-options` and the frontend `getSetupStorageOptions` were removed, `MAX_SETUP_STEP` dropped 7 → 3, and `setup_progress.data` now carries nothing** | [x] `setup.rs` (**88** — +2 on 2026-10-13: `system_hash_matches` accepts the current hash, rejects a stale/empty one; **+2026-10-17 (c): +5 `language_from_locale`/`detect_system_language`, +6 lock-staleness (`lock_contents_is_live`, `process_is_alive`), +5 password policy (12-char floor, banned list, repeated run) — 45 → 61**; **+2026-10-23 (ROADMAP 7.1): +12 over the rendered Storage grant table (`StorageBins`) — no entry may be a bare binary or reach a shell (`bash`/`sh -c`), `zpool`/`zfs`/`btrfs`/`cryptsetup` are per subcommand, `mkfs.*`/`wipefs`/`blkid` per flag shape, `mount`/`umount`/`mkdir`/`rmdir` confined to the appliance roots, `tee` to `/etc/fstab` + `/etc/mdadm/mdadm.conf`, `mkfs.exfat` covered, and all fifteen binaries represented — 61 → 73**; **+2026-10-23 (ROADMAP 7.4): +11 over the `HostBins` table — the VPN/network/firewall/`mdadm`/diagnostics grants are rendered from it and pinned: no entry is a bare binary or reaches a shell, `pkill` is no longer granted anywhere, `wg` only names `wg0`, `openvpn` is confined to `/etc/openvpn` with a fixed tail, `ip` stays per object (never `netns`/`tunnel`/`rule`), `wpa_cli`/`ufw` per subcommand, `mdadm` covers both `--action` spellings, `smartctl` always ends on `/dev/*`, `tail` only the four whitelisted logs, and `dhclient`/`exportfs -ra` are covered, plus an unescaped-comma guard on every rendered grant (a comma is sudoers' command separator) — 73 → 85**, `storage/setup_state_repo.rs` (6 — `has_admin` true/false/admin-vs-user, `mark_complete` round-trip + upsert, `update_system_hash` inserts a missing row), `storage/setup_progress_repo.rs` (singleton `setup_progress` row — get/put round-trip, non-secret choices only), `middleware/setup_guard.rs` (8 — loopback, private, link-local, ULA, IPv4-mapped unwrapping, public rejected, HTTP/2 `:authority` fallback when `Host` header is absent, **+2026-10-18 (recs): `counts_against_setup_budget` — `/auth/setup/progress` is exempt from the 20/min bootstrap limiter, the three guess/enumerate routes stay metered**; **the same-origin and rate-limit checks are covered end-to-end in `setup_integration.rs`**)` | [x] `setup_integration.rs` (**60** — +1 HTTP/2 `:authority` same-origin check without `Host` header; +5 on 2026-10-13 (b): `/auth/setup/progress` GET/PUT round-trips the step + choices, both 403 once an admin exists and are behind the local-network guard. **+2026-10-18 (recs): `check-username` is now first-run-only (403 once an admin exists — it was a free username oracle post-setup) and `test_check_username_is_disabled_once_setup_complete` + `test_setup_progress_does_not_consume_the_bootstrap_budget` were added while `test_check_username_taken_after_setup` / `test_check_username_different_one_still_available` were deleted (they asserted the enumeration the change closes) — 60 → 60.** **+2026-10-17 (b): the `/auth/setup/storage-options` case was removed with the endpoint — 52 → 51.** **+2026-10-17 (c): +8 hardening cases — same-origin guard (foreign `Origin`, `Sec-Fetch-Site: cross-site`, `Origin: null`, same-origin allowed, header-less client allowed), per-peer rate limit (429), 11-char password, banned password — 51 → 60.** +13 on 2026-10-13: **DB-derived state** — an admin row with no marker files is not a first run, `/auth/setup` refuses it, `/auth/setup/verify-totp` 403s, and setup records the fingerprint in `setup_state`; **recovery** — `/auth/setup/rebaseline` requires a session, requires admin, and clears `needs_recovery`; **local-network guard** via `create_app` — a public peer is 403 on `/auth/setup`, `/auth/check-username` and `/auth/setup/verify-totp`, loopback and a LAN peer are allowed, `HOMEVAULT_SETUP_ALLOW_REMOTE` lifts it. +6 on 2026-09-22: TOTP `verify-totp` accepts/rejects + gated post-setup, setup rejects an invalid TOTP code without creating a user, setup with a valid TOTP = 2FA enabled + backup codes, secret alone ignored) | [x] `setup.spec.ts` (**96 `test(` / 100 runtime** — **+2026-10-18 (recs): re-run after the wizard fixes — 98 passed / 2 failed / 0 skipped (chromium, fresh first-run server), down from 23 failed. The two remaining failures are PRE-EXISTING and unrelated to the recommendations: 15.3 ("setup status check makes at most 3 API calls" — the load makes 4) and 16.2 ("rapid step navigation does not crash" — ends off `[data-step="1"]`); both failed identically on the pre-change binary (verified by stashing the work and rebuilding). Count unchanged** ; **+2026-10-18: full re-run on a fresh scratch server (isolated `DATA_DIRECTORY`, first-run state) — 78 passed / 0 failed (chromium); the remaining tests self-skip by design once 19.1 creates the admin and the server stops being first-run. Count unchanged** ; +19.0 on 2026-09-22: TOTP toggle at the password step → QR + secret + compatible-apps message, non-destructive; **+2026-10-17 (c): 5.7/5.8 count the 6-rule checklist, and 5.13-5.15 pin the 12-char floor, the banned-password rule and the repeated-run rule — 93 → 96**) ; **+2026-09-12: Appliance design migration — stepper + steps + admin creation + recovery + 2FA in Tailwind-on-tokens, selectors `data-testid="setup-*"`, zero scoped CSS** ; **+2026-09-22: TOTP moved INTO the password step (toggle → client `qrcode` QR → code verified via stateless `POST /auth/setup/verify-totp` then re-verified in `POST /auth/setup`), recovery code generated+displayed at step 4 after creation, post-creation 2FA screen removed — backup codes recap after recovery, section 19 rewritten (19.0 non-destructive + 19.1 full flow)** ; **+2026-10-13: the wizard is now rendered by `App.svelte` from `$appGate.route`, not by `Login.svelte`; the setup E2E still detects it via `[data-testid="setup-container"]`. Spec not re-run** ; **+2026-10-13 (b): the 8-step flow adds selectors `setup-stepper-label` (8 dots), `setup-language-{en,fr,de,es}`, `setup-storage-list`/`setup-storage-system`, `setup-raid-modes`/`setup-raid-{none,mirror,stripe}`, `setup-restore-choice`/`setup-restore-skip`/`setup-restore-enable`, and the `setup-resumed` banner. Spec not re-run** ; **+2026-10-17 (b): the storage/RAID/restore selectors were removed with the steps; the spec's step indices were renumbered to the 4-step flow (account 1, password 2, verify 3) via a `gotoStep` helper, `ensureWizard` rewinds to step 0 first (reboot-safe progress), the stepper counts dropped to 4, and new §18b/§18c run the wizard under a `fr-FR` and an `it-IT` Playwright locale to pin the OS-locale detection and its English fallback. Spec not re-run** ; **+2026-10-17: the wizard's own emerald family (`#10B981`/`#22C55E`/`#16A34A` + the `#10B981→#059669` create gradient — 2.28 to 3.77:1 wherever it carried ink) was replaced by the Appliance success ramp (`--hv-success` / `--hv-success-text`), the recovery box became white paper in a 2 px `--hv-warning` border with an amber `--hv-warning-light` code chip, and the wizard ink ramp dropped onto `--hv-shell-text-*`; guard = `login.spec.ts` 13.6 (count unchanged, spec not re-run)** |
 | 3 | Desktop (desktop/shell) | [x] 2026-07-17 (+ ~15 follow-ups up to 09-04, incl. the glassmorphism fix of 09-05) | [x] 2026-09-09 — (+2026-10-31, QW-12: `src/global_search.rs` **17** — `validate_query` over the whole matrix (empty/whitespace, one character, lowercase+trim, accented input, `/` `\\` NUL refused, the 128-**character** cap counted in chars not bytes), `clamp_limit` bounds, `dedupe_roots` (same folder twice via `/tmp` and `/tmp/../tmp` → one walk, the first label wins; blank paths dropped; the 16-root cap), `merge_hits` (dedupe by path, exact→prefix→substring, directory before file at equal rank, deterministic path tie-break, truncation reported), `tag_hits`, `hit_is_confined` (a shared-prefix sibling and `/etc/passwd` both refused)) + `src/i18n.rs` **+1** (`file_search_keys_are_at_parity_in_every_locale`: `search.type_file` / `files_searching` / `files_partial` / `files_truncated` / `files_unavailable` present, non-empty and free of TOML `{name}` in all four locales, `%count%` kept) + `src/sse/progress.rs::tests` (20 — last event retained, `owner`, `list_activity`, cleanup; **+2026-10-12, 9 new**: 5 on `get_progress` now returning the job's real last event instead of the hardcoded `Running` / 0 % / `"Waiting..."` placeholder — seeded event before the first emit, mid-flight `%`/message/byte counters, completed at 100 %, failed, and unknown-or-removed id → `None`; 4 on the `JobType` serde shape — round-trip of every variant through JSON, byte-identical wire shape for the built-in kinds, `{"type":"custom","name":"explorer_copy"}` for a feature slug, and a whole `ProgressEvent` of a `Custom` job serializing non-empty) + `src/handlers/activity.rs::tests` (14 — `kind` mapping, aria2 name derivation, %, serialization) + `src/activity_poller.rs::tests` (**37** — 2026-10-24 (ROADMAP 28.3): the mdstat/zpool/btrfs/Syncthing parsers and the reconciliation, no hardware) and `src/sse/progress.rs` gains `emit_message_only` (+2, see the 28.3 section) for the **taskbar** | [x] `global_search_integration.rs` (**13**, 2026-10-31 QW-12 — two real roots on a temp dir: `401` with no token and with an unknown token; the cross-root criterion (a file that exists **only** in the second root is found, carries its real `root`, and the report lists both roots with `timed_out: []` / `truncated: false`); the same file name in two roots is **not** deduplicated away (one hit per root); every hit carries `root` + `root_kind`; `limit=1` answers one hit and `truncated: true`; `files_only=true` returns no directory; the four query refusals are `400` with a named rule (empty, one character, `../../etc/passwd`, 129 characters) and never a `200` with an empty list; a file outside the allowed roots (`/etc/hostname`) is never returned; an **admin** is confined to the same sidebar roots. Not covered here, deliberately: the per-root/total timeouts (they need a stalling mount ⇒ root) — the budgets are constants the fan-out reads, and the "did not answer" branch is asserted in E2E by mocking the endpoint) + `desktop_integration.rs` (3 — auth guards on `/api/server/restart` + `/shutdown`) + `activity_integration.rs` (**13** — +2026-10-24 (ROADMAP 28.2): a job that just failed is visible with `state: "failed"` and its reason in `detail`, a just-cancelled one carries `state: "cancelled"`, and every row carries its lifecycle slug; 11 before that — `GET /api/activity`: `require_auth` 400/401, pending/running/completed/failed lifecycle, indeterminate `%`, partitioning by `owner`, never spawns aria2) + `activity_poller_integration.rs` (**10** — 2026-10-24 (ROADMAP 28.3): a real `/proc/mdstat` fixture through `tick()`, read back over `GET /api/activity`; the one-row-per-operation rule, the sweep never touching a foreign job, a missing source as an empty feed) + `progress_integration.rs` (9 — `require_auth` 400/401 on `/api/progress/jobs` and `/{job_id}/status` and the SSE route, security-hardening headers, **+2026-10-12** `job_status_reports_the_real_last_event`: a real tracked job reads back its own `%`/message/state over HTTP, a completed one reads `completed`/100 %, an unknown id is a clean 400 — this test is what exposed the `JobType::Custom` serialization failure below, and **+2026-10-23 (ROADMAP 9.1)** `sse_stream_replays_a_terminal_event_that_already_happened`: a job failed *before* the client subscribed (`sudo` refused) must still deliver its terminal event and reason on the SSE stream, and the stream must end on its own) | [x] `desktop.spec.ts` (**91 runtime tests / 91 `test(`, 15 categories** — +2026-10-24 (ROADMAP 28.3): **13.11** a synthetic `raid_resync` row renders with a localised name and its `%`, then leaves the dock when the operation ends; +2026-10-24 (ROADMAP 28.1/28.2): **13.9** a failing `/api/activity` is polled with exponential backoff (≤3 requests in 7 s, against 4 for the old 2 s cadence) and **13.10** a failed job keeps a row with its outcome, no `role="progressbar"` and no dock badge; 88 runtime tests, 15 categories — **+2026-10-18: chrome redesign — both pills are capsules, all their icons are circles.** One change, two surfaces. (a) *Dock*: `.hv-dock` takes `--hv-radius-full` (the browser clamps it to height/2, so both ends are exact semicircles) and `.hv-dock-icon` becomes `border-radius: 50%`. **8.5 rewritten** — it used to protect “dock and topbar share one corner radius”, which the design now makes false by construction, so it asserts `computed radius >= height / 2` on **both** pills at 400/768/1440px (a test that kept the old equality would block the design instead of protecting it) — and **8.7 added**: every dock icon is a perfect circle (computed `50%`, square box, **one uniform size** per width; it waits for the staggered `hvDockItemIn` entrance to finish first, since a mid-animation tile measures at 0.9× and reports three different sizes). (b) *Topbar*: same capsule, and the three buttons drop the icon + label chip for a **44px perfect circle at every width**, name on `aria-label` + a dock-style CSS tooltip (`title` removed, the `desktop.power` key orphaned again and deleted from the 4 locales). (**+2026-10-31, QW-12: §6b "Cross-root file search", 6 tests** — a matching file is listed with **the folder it lives in** and a "File" type badge; picking it opens the Explorer on that folder and the intent path is on screen; a partial answer renders `search-files-note` naming **2** locations and still shows the no-results state; a failing provider keeps the local results and says it is unavailable; a one-character query issues **zero** network calls; the file path never appears in the URL. `desktop.spec.ts` goes 91 → **97 `test(`**. Written, **not run** in this session — the frontend was rebuilt but the suite was not executed, per instruction) Category 15 was renamed “Topbar circular icon buttons” and 15.1/15.2/15.4/15.5/15.6/15.7 rewritten on the new contract: circle radius/size/uniformity at 400/900/768/1440px, no label node, badge anchored to the circular button's corner **and confined to its top-right quadrant** (a 26px glyph in a 44px circle leaves no clear band — their boxes overlap by 4px, as in the mockup), tooltip `content` === `aria-label` read through `expect.poll` (the 120ms `--hv-chrome-tooltip-delay` makes a synchronous read see `opacity: 0`), `title` asserted `null`, and the pill no longer widens with the language. Count unchanged: `grep -cE '^\s*test\('` = 83. (c) **The suite acknowledges the release notes in `beforeAll`** (`POST /api/whats-new/seen` with `X-Session-Token` + `X-CSRF-Token`): on a freshly seeded server the What's New modal opens over the desktop and its bits-ui overlay swallows **every pointer event** — that, not the design, is what made 14.7/14.8 and 16.2/16.4 fail on a fresh scratch server, and the four failures moved between runs. **Verified live** on a scratch server (`PORT=8101`, isolated `DATA_DIRECTORY`, `e2eadmin` seeded via `POST /api/auth/setup`, Firefox): the full file gives **74 passed / 6 skipped / 3 failed**, and the 3 are pre-existing and unrelated to the chrome — 6.4 (`Escape closes search`, green when rerun alone: a load flake), 16.2 (severity chips: `aria-pressed` never flips after focus + Enter) and 16.4 (the 426 reload banner never appears) — both of the latter failing on this server **before** any chrome change. 8.5, 8.7 and 15.1-15.7 are green on **Firefox and Chromium**. **+2026-10-17 (b): 7.4 added — the power dialog and the topbar popovers share the `--hv-radius-4xl` 24px chrome corner (the power dialog moved off its off-scale 28px); `grep -cE '^\s*test\('` and `--list` both give 82. Spec not re-run**; recounted on 2026-09-24: +11.3 "a crashing window body shows the alert fallback and Reload recovers it" (`svelte:boundary` guard, W10 — written with the rest of the pass, **not executed**; `grep -cE '^\s*test\('` **and** `npx playwright test --list` give 74); 73 on 2026-09-17: +14.11 "every app header bar carries the icon + title only", which iterates the 24 app ids of the registry and requires icon + title only in the bar; 72 on 2026-09-16 via `grep -cE '^\s*test\('` **and** `npx playwright test --list`, both give 72 (the file's method); +cat. 13 on 2026-09-09: taskbar (dock button + badge, panel width = dock, name/%/track row, row click = nothing, close via Escape/outside/re-click, responsive, localStorage/URL safety, poll `/api/activity` never `/downloader/tasks`); **never confirms** a restart/shutdown/logout; +2026-09-12: chrome geometry tests — 8.5 dock/topbar pills same radius at each width, 8.6 maximized window does not overlap the dock on tablet; selector fix 5.3 (`.jr-page` renamed → dialog `aria-label="System Journal"`); **+2026-09-14: dock/topbar fidelity to the approved gateway mockup — 8.3 rewritten** (each pill is worth **its own** token, `--hv-chrome-topbar-h` / `--hv-chrome-dock-h`, and the dock is strictly taller: the old "same height" invariant is replaced by its opposite, otherwise the test would no longer protect anything) **+ cat. 14 "Chrome geometry & material"** (14.1 the JS mirror `snapUtils.ts` exactly copies the CSS keep-outs; 14.2 the `--hv-app-<id>-c` badge of each tile is indeed the dark stop of its gradient; 14.3 the two pills are opaque — `backdrop-filter:none` + `rgb()` without alpha; 14.4 the hover tooltip, until now uncovered: content = `aria-label`, background `--hv-tooltip-bg`, radius and font size); 8.4 and 8.5 stay green without modification — the avatar shrinks with its frame, the pill radius has not moved; **+2026-09-14: topbar buttons as icon + label chips (approved mockup, node `1:24`) — cat. 15 "Topbar icon + label chips"**: 15.1 at 1440px each button shows icon **and** label (width > 44, height = 44, label to the right of the icon and centered to ±2px); 15.2 below 901px the label is `toHaveCount(1)` **then** hidden (present-but-hidden, a single markup branch) and the button becomes a 44×44 square again; 15.3 real DOM order `[network, widgets, notifications, power]` **and** Power stays the last `.hv-topbar-btn` (the positional hypothesis of 7.1-7.3 is kept as an assertion, even though those three tests now use `[data-testid="topbar-power"]`); 15.4 the notification badge is **16px** (the probe is a clone of a template element — Svelte CSS is scoped by hash, a `createElement` would measure an unstyled span), `.hv-dock-badge` keeps its **26px**, and the badge lives in the band **above** the label line (`badge.bottom <= label.top`) so a "99+" widens into empty space instead of covering the text; 15.5 translated accessible name (never a raw key) and, at 1440px, containing the visible label — WCAG 2.5.3, which validates the `power_options`/`power` pair; 15.6 at **901px** (the blind spot of 8.2, which only samples 360/768/1920) the right-anchored pill stays at `left >= 0` and without horizontal scroll; 15.7 the 4 locales render 4 non-empty and non-key labels, then the **German** pill (the worst width case) still fits at 901px; 8.3 / 14.1 / 14.3 / 14.4 stay green **without modification** — proof that the delta is purely horizontal; **+2026-09-14 (same day): app window chrome = "AppWindow" mockup (Figma `4pwNRZU5wQjSWQBODFViKz` node `3:76`) — cat. 14 completed by 14.5 opaque surface `#FFFFFF` + slate-300 hairline + two-layer shadow + `backdrop-filter:none`, 14.6 44px bar / 24px radius 8 tile / 14px 600 `#314158` title on 20px, 14.7 28×28 radius 8 gap 6 trio at the stops `#FFB900`/`#2B7FFF`/`#FF6467` **in the bar** (inter-button gap and 12px inset measured, not read in the tokens) and 14.8 the `--hv-winhdr-btn-clear` reserve really protects the title — **measured** at 1440/768/400px, because the trio is absolutely positioned: the right padding of the bar is the only thing preventing it from going underneath. **14.9 (a single header per window) was written after finding a real bug**: `quotas`, added on 2026-09-14, was missing from the `OWN_HEADER_APPS` `Set` of `WindowFrame.svelte` → the Quotas window stacked two bars (its own + the empty WindowFrame fallback); fixed by adding `'quotas'` to the `Set`. Categories 3 and 15 stay green **as they are**: no `data-testid` moved, only the size, color and position of the trio changed; **+2026-09-14 (same day): standardization of headers + dock tile gap — 14.6 hardened** (the bar is now title-only: the icon tile is worth `--hv-winhdr-icon-size` = `--hv-winctrl-size`, i.e. the same 28px as the trio, and the measured height is **exactly 44px** — the test goes from a floor `>= 44` to an equality, which turns any element that would come back into the bar into a failure); **14.7 completed** (the median lines of the tile, the trio and the title are compared to that of the bar, not just their sizes); **14.10 new** (the `gap` of `.hv-dock-container` goes to `--hv-chrome-dock-gap`, 10px: on hover a tile grows by `48 × (1.18 − 1) / 2 ≈ 4.3px` on each side, so the old `gap` of 4px made two neighbors **actually** overlap; the test hovers a middle tile and requires the measured clearance at the two neighbors to exceed the growth actually produced — it reads no token); 14.1 to 14.5 and 14.8 to 14.9 unchanged. **Specs modified but NOT re-run** — the session instruction was explicitly to neither compile nor test) ; **+2026-09-16: redesign of the app launcher on the Figma mockup `4pwNRZU5wQjSWQBODFViKz` node `23:6646` ("Desktop launcher") — `HvLaunchpad.svelte` goes from an opaque centered modal (1000×720, vertical category rail, wide cards with description) to a **darkened full-screen veil** (`.lp-overlay`, `rgba(15,23,42,0.72)` + `backdrop-filter`, content column aligned at the top (704px at the redesign; **828px** since the "6 columns" request of the same day)), a **row of category chips** (`aria-pressed` in a `role="group"`, not a `tablist`: they filter the same grid in place) and a **compact tile grid** (`repeat(auto-fill, minmax(124px, 1fr))`, 56px icon above the label on 2 lines max). New page-scoped palette `--hv-launcher-*`; **two values of the mockup were corrected at the WCAG contrast threshold** — the veil `0.55` → **`0.72`** (the white labels fell to 3.39:1 on a light wallpaper) and the inactive chip text 85% alpha → **opaque white** (4.28:1); the placeholder `#90A1B9` (2.6:1 on the white bar) goes to `#64748B` and the secondary ink 72% → 88% alpha (3.8 → 4.7:1). The tiles keep the **per-app gradient** (`--hv-app-<id>-grad`) and not the white square of the mockup — the "one color per app" rule is binding; **no invented counter badge** (the mockup shows some, the data does not exist): the only corner badge is green and **is rendered only if the container is running** (a gray "stopped" dot is undetectable on the tile background, ~1:1; the stopped state is already carried by `aria-describedby`). The 8 `desktop.app_<id>_info` warnings (Rescue, RAID, Storage, Network, VPN, Backup, Users, Docker) survive as an **accessible description** (`.lp-sr` + `aria-describedby`) instead of being orphaned. The scrim becomes a real `<button>` sibling of the dialog (no more `role="button"` nesting `<button>`s). **E2E contract unchanged**: `.lp-overlay`, `.lp-panel`, `.lp-card[title]`, `.lp-search-field`, the external Docker menu (`.lp-ext-*`), `.lp-empty`/`.lp-reset`, `.lp-count` keep their selectors — 5.1 to 5.4 pass as is; **category 5 extended from 4 to 12 tests**: 5.5 the chips filter the grid in place + exactly one `aria-pressed="true"`, "All apps" restores; 5.6 search with no result → `.lp-empty` → `.lp-reset` restores the grid and clears the field; 5.7 the launcher is a `fixed` **dark translucent** veil and the content column paints no surface; 5.8 **measured contrast** — the composite tile label tile→veil→white paper (the worst case of a wallpaper) and requires ≥ 4.5:1, opaque ink; 5.9 the chip paints < 44px but carries a 44px `::after`, the search field is 44px in the 56px bar of the mockup, the tile ≥ 44px; 5.10 the focus trap holds 30 Tab and Escape **returns focus to the dock tile** (2.1.1 / 2.4.3); **5.11 (phone)** 3-column grid, `nowrap`/`overflow-x:auto` chips with `flex: none` (**the desktop growth is cancelled** — a stretched chip would fill the row and there would be nothing left to scroll) and a row **actually overflowing**, the panel **scrolls internally** (neither the page nor the horizontal axis moves) and the last tile remains reachable; **5.12 (6 columns — request of 2026-09-16)** the grid makes exactly 6 tracks of ≥ 124px at 1440px, **and** the search bar, the chip row and the grid share the same width **and** the same `x` (1px sub-pixel tolerance: it is a layout misalignment that must fail, not a rounding), **and** the content of the chip row reaches the right edge of the grid (**request "not enough categories → enlarge the module" of the same day**: the box of the row already measured 828px, but a chip is only as wide as its label, so with few categories the chips stopped at two thirds and the module *appeared* narrower than the tiles; `flex: 1 1 auto` shares the free space of each line among its chips, and the assertion is made **per rendered line** so that it also holds when the row wraps — a complete catalog goes up to 13 chips; `grow` rather than `space-between`: both spread the last line, but `grow` spreads it into slightly wider chips whereas `space-between` opens a gap between two distant chips) — `--hv-launcher-content-w` goes from 704 to **828px** (6 × 124 + 5 × 12 = 804 minimum; 828 lands on round 128px columns). The three modules being children of the same column, they widen together — it is the test that prevents it from drifting. The scrollable container moved from `.lp-content` to **`.lp-panel`** (with `scrollbar-gutter: stable` and a `sticky` search bar) precisely for that: a scrollbar that takes width (Chrome Windows/Linux, GTK without overlay) took it away from the grid alone, the search bar and the chips being outside that container; 5.12 therefore measures the three widths **a second time at 1440×520**, with overflowing tiles — the only regime where they can diverge (the E2E engine's scrollbar is an overlay, 0px, and hides the drift). **Two real defects found by these tests, not by re-reading**: (1) 5.5 and 5.6 failed because the `<svelte:window onclick>` of `Desktop.svelte` closes the launcher on every click — `.lp-panel` took back its stopPropagation `onclick` (and above all no `onkeydown`, which swallowed Escape: it is a bug already seen); (2) the measurement of the `backdrop-filter` of 5.7 showed that declaring the pair `backdrop-filter` + `-webkit-backdrop-filter` makes the minifier keep the **only** prefixed form, which Firefox ignores (`CSS.supports('-webkit-backdrop-filter', …)` = false) — the `blur(2px)` of the mockup was therefore worth `none`. Written as a standard property alone, the minifier itself emits both forms. **72 tests / 15 categories** ; **+2026-10-18 (d): the app-header icon tile is a perfect circle** — `--hv-winhdr-icon-radius` goes from `8px` to `50%`, the same shape language as `.hv-dock-icon` and `.hv-topbar-btn`, on both `WindowHeader` (apps) and `WidgetHeader` (the 11 desktop monitors); the min/max/close trio deliberately stays an 8px square (`--hv-winctrl-radius`), so only the identity glyph is round. **14.6 updated** (not added): its `parseFloat(radius) === 8` assertion becomes `borderTopLeftRadius === '50%'` — a px stop would square the tile back the moment `--hv-winhdr-icon-size` moves, and `parseFloat('50%')` is `50`, so the old form could not express the new contract. `widgets.spec.ts` **2.2** gains the matching `tileRadius === '50%'` assertion (it already measured the tile's 28×28 box and centring). Counts unchanged (`grep -cE '^\s*test\('` = 72 desktop). **+2026-10-18 (e): the window control trio is circular too** — `--hv-winctrl-radius` goes from `8px` to `50%`, so the min/max/close buttons join the dock tiles / topbar buttons / header icon tile in one shape language; the 34px transparent `::after` hit pad takes a literal `50%` instead of `calc(var(--hv-winctrl-radius) + 3px)`, which would have been a meaningless `calc(50% + 3px)` once the token moved. `WindowHeader`'s `.hv-winhdr-action-btn` stops borrowing that token and takes `--hv-radius-control` (8px): it is a *labelled* button, and `50%` would have turned it into a pill (no app fills that slot today, but the prop stays). **14.7 updated** (not added): `parseFloat(radius) === 8` → `borderTopLeftRadius === '50%'` for each of the three buttons. **Specs modified but NOT re-run** ; **+2026-10-18 (f): dock proportions taken from the approved reference dock** — the dock tile grows from 48px to **64px** (`--hv-dock-item-size`, which existed as a dead 62px token and is now the tile's single source), the bar's padding tightens from 12px to **10px** (`(84 − 64) / 2`) and the tile glyph goes 24px → 32px (0.5 × tile, unchanged ratio). The point is the *ratio*, not the pixels: the reference's circular tiles measure 158px in a 204px bar → **0.775 × the bar height**, with 0.146 × tile of padding and a 0.152 × tile pitch, and 64/84 = 0.762 + 10px + 10px reproduces it exactly inside the existing `--hv-chrome-dock-h` (84px), so the keep-out, the JS mirror and every dock-anchored panel are untouched. The hover clearance is now `10 − 64 × 0.18 / 2 = 4.2px` per side (was ~6px at 48px) — still positive, which is all E2E `14.10` requires; its comment was updated to the new arithmetic, and `15.4`'s comment now says the 26px dock badge sits on a 64px tile. **No assertion changed** (8.5/8.7 pin shapes and uniformity, not absolute sizes). **Verified live** on a scratch server (`PORT=8099`, isolated `DATA_DIRECTORY`, `e2eadmin` seeded via `POST /api/auth/setup`, Chromium): dock 84px tall, tiles 64×64 (ratio 0.762), padding 10px, measured gaps 10px, hovered tile 76px wide with **4.24px** of clearance to each neighbour; 400/768/1440px render without horizontal overflow, and the phone regime keeps its own 56px bar / 44px tiles (ratio 0.79). `8.5`, `8.7`, `14.1`, `14.10` green (Firefox). Counts unchanged ; **+2026-10-18 (g): the widget headers were brought onto the app header's icon contract** — the 11 monitor icon snippets in `Desktop.svelte` passed `size={16}`, which the CSS clamp (`.hv-widget-tile :global(svg) { width/height: 16px }`) already owns and therefore overrides: dead noise, exactly what the 24 app header snippets had removed on 2026-09-14. They also carried `stroke={2}` while the app-header family uses 1.7–1.8, so the two bars' glyphs read at different weights side by side on the same desktop. Both fixed in one pass (`size` dropped, `stroke` → 1.8), and the rule is now documented on `WidgetHeader.svelte` itself. **Audit of both header families, measured live** (Chromium, scratch server `PORT=8099`, `e2eadmin`-style seeded admin): all 11 widget bars are 44px tall with a 28×28 tile at computed `50%`, a 16×16 glyph (SVG attribute 24, clamped by CSS), tile centred to ≤0.5px, 12px left gap, title 14px/600 `#314158`, bar starting 1px inside the panel's hairline (so the border is not covered); the app window header is 44px with a 28×28 `50%` tile, a 28×28 `50%` trio at 12px inset / 8px top, every element on one centre line, and no title/trio overlap at 1440/768/400px (maximized included). No assertion changed — `widgets.spec.ts` `2.2` and `desktop.spec.ts` `14.6`/`14.7` already pinned those numbers, and the glyph contract has no E2E probe (it is a CSS-ownership rule, verified by measurement here). **Verified live, specs re-run** ; **+2026-10-18 (h): one surface corner for every container** — the radius scale carried three container stops (16px windows, 24px chrome panels, 12px cards), so a window next to a popover read as two different products. `--hv-radius-2xl` is now **12px** and `3xl`/`4xl` alias it; `--hv-window-radius` and `--hv-radius-card` resolve to it too, leaving **one** surface value plus the control family (4/6/8/10px) and the capsule. **Three assertions updated, none added**: `desktop.spec.ts` `14.5` (window radius 16 → 12), `7.4` (popover + power dialog 24 → 12, title renamed), `login.spec.ts` `13.7` (setup card 16 → 12, title renamed). `widgets.spec.ts` `2.2` already expected 12 and needed no change — which is the point: the widget panels were the only containers already on the right stop. **Verified live** (Chromium, scratch server `:8099`): computed `12px` on the app window, all 11 monitor panels, the topbar account popover, the power dialog, a Users/Groups modal, a launcher tile, and the token set reads `xl/2xl/3xl/4xl/card/window = 12px` with `--hv-radius-control = 8px`; capsules (launcher search bar, category chips) and circles (dock/topbar/header tiles, control trio) unchanged. `7.4`, `14.5`, `2.2`, `13.7` green (Firefox). Counts unchanged ; **+2026-10-18 (i): one control corner too — buttons, inputs and selects take 6px** — the control family carried three stops (6px `default`, 8px `md`/`control`, 10px `lg`), so the shared `Button` (vendored shadcn `rounded-md`), the settings cards' `lg` buttons and the `PathField` inputs did not share a corner, and a button next to the input it submits did not line up. `--hv-radius-md`/`--hv-radius-lg`/`--hv-radius-control` all resolve to **6px** now; the vendored `rounded-[min(var(--radius-md),10px)]` size variants collapse to 6px for free. `--hv-radius-sm` (4px) stays for inline badges, which are not controls. **One assertion updated**: `login.spec.ts` `13.7` (field 8 → 6, title renamed). The stale `var(--hv-radius-md, 8px)` fallbacks in `PathField`/`PathPickerField` were dropped — the token always resolves and a wrong fallback is what the audit tasklist flagged. **Verified live** (Chromium, `:8099`): token set reads `sm=4 default=6 md=6 lg=6 control=6 2xl=12`; in Settings the primary button (123×44) and every input/select compute **6px**, the sidebar nav rows keep their 12px container corner, and the window's control trio stays `50%`. `13.7` green (Firefox). Counts unchanged ; **+2026-10-18 (j): every button on every screen takes the one control corner, and 14.12 enforces it** — the 6px token from (i) only fixed the *shared* control classes: ~25 hand-written buttons still carried a Tailwind `rounded-xl` / `rounded-2xl` (a surface corner on a control), so Storage's disk cards, the RAID wizard's option cards, Settings' category rows, the chat send/history tiles, the VPN row actions and the Users role cards read at 12px while the buttons beside them were 6px. One pass fixed them (`rounded-xl`/`rounded-2xl` → `rounded-lg` **inside `<button>` tags only**, via a brace/quote-aware tag scanner so `onclick={() => …}` could not truncate the match; plus the class *constants* that feed buttons: RAID's `typeCard`/`diskRow`/`fsCard`, Users' `railRow`/`iconBtn`, the launcher's `.lp-card`/`.lp-reset`, the power dialog's `.hv-power-option`, the account menu's `.hv-user-menu-item`, the network popover's `.hv-net-copy`, and `.hv-ic` / `.hv-winhdr-tab` which had no radius at all). **New test `14.12` "every button on every screen carries the one control corner"** walks the 23-app registry like `14.11`, collects the computed corner of every `button, [role="button"]` per app, and accepts only `6px` / `50%` (circular shape language) / `9999px` (capsule chips) / `0px` (hairline-separated table rows and segmented-control children) — every other value fails with the offending classes. It also asserts `--hv-radius-control` really is `6px`, so the test cannot pass on a coincidence. **Audit that motivated it, measured live** (Chromium, `:8099`): before, 250 buttons at 6px but 23 at 12px and 27 at 0px; after, **256 at 6px, 0 stray**, with the remaining `0px` being Explorer's 26 file-list rows and the Journal's 200 log rows (both `role="button"` with `border-b` hairlines) and 2 Rescue segmented-control children. Modals audited separately (175 buttons, all 6px) and the desktop chrome too (account popover, network popover, power dialog, launcher: 6px; dock/topbar buttons 50%; capsule chips 9999px). **14.12 green (Firefox, 10.5s)**; `14.6`/`14.7`/`14.11`, `5.9`/`5.12`, the Docker suite (56 passed) and Storage/Chat stay green. `desktop.spec.ts` count goes 74 → **75** ; **+2026-10-18 (k): the frame footer's glyphs take the header's step, and 14.13 pins it** — the shared 36px strip shipped with 16px help / resize-grip glyphs against the trio's 14px ones, and because the footer assets are full-bleed circles (18.5/24 of their box) their ink measured 13.75px against the trio's 8–12px: the footer read a size larger than the bar above it. Both now clamp to one new token, `--hv-winctrl-glyph` (14px), the footer SVGs drop their `width`/`height` attributes (CSS owns the box, exactly like the header's app icon tile), and **14.13 added** measures the two rows: trio glyphs 14×14, both footer glyphs the same box on 28px buttons, only the grip rotated 45°. **Verified live** (Chromium, scratch server `:8099`, isolated `DATA_DIRECTORY`): before, help / grip 16px (13.75px of ink, rotated grip bbox 22.6px); after, 14px (12px of ink, grip bbox 19.8px) — the maximize glyph is 12×12, so the two rows now match. `14.13` green; `14.5`–`14.8` fail on this working tree for **unrelated, pre-existing** reasons (the in-flight shadow/radius retune, plus a window entrance-scale flake that measures the tile at 27.86–27.96px instead of 28 and the trio inset at 108 instead of 109, with values that move between runs). `grep -cE '^\s*test\('` = **86** ; **+2026-10-19: the launcher's search bar loses its blue ring, and 5.13 pins the replacement** — the brand focus ring sat on screen permanently (the dialog's focus trap lands on the query field when the launcher opens) and was painted twice, since `base.css`'s global `input:focus` (0,1,1) outranks the plain `.lp-search-field` class and stamped a second ring inside the capsule. The bar now takes `inset 0 0 0 2px rgba(15,23,42,0.72)` and the field paints none. **5.13 added**: it reads the computed shadows of the bar and the field, requires no `rgba(30, 98, 174, …)` anywhere, no shadow on the field, an `inset` rim whose composite over the white capsule clears **3:1** (measured 7.1:1), and the rim gone once Tab moves focus to a chip. **Verified live** (Chromium, scratch server `:8099`, isolated `DATA_DIRECTORY`): before, the bar computed `rgba(30, 98, 174, 0.9) 0 0 0 2px, rgba(30, 98, 174, 0.35) 0 0 0 4px` **and** the field carried the same pair; after, the bar carries only the slate inset rim and the field `box-shadow: none`, with a pixel scan of the capsule edge showing `rgb(82,88,101)` over white and no blue ring (the only bluish pixels left in the crop are the wallpaper showing through the scrim). `5.13` green **and proven to bite** — re-run against the pre-change component it fails on the exact old `30, 98, 174` values. The whole launcher category (5.1–5.13) and 15.1–15.7 stay green. ; **+2026-10-22: the launcher grid reads A→Z and the veil hides the desktop** — user feedback on both counts. (a) *Order*: the tiles were sorted by a hand-kept `CAT_ORDER`, then alphabetically inside each category; the first tile was therefore "System" and a user scanning for an app had no alphabetical entry point. `CAT_ORDER`/`catRank()` are gone — the grid is one A→Z list (`Intl.Collator` on `$languageStore`, `sensitivity: 'base'` so case/accents fold and `numeric` so "App 2" precedes "App 10"), the chip filter applied on top, and the category chips are sorted by their **localised** label so the row reads in the same order as the tiles under it. **5.14 added**: it compares the rendered tile labels and the chips (minus the pinned "All apps") against the browser's own `Intl.Collator` on `document.documentElement.lang`, then re-checks the tiles after clicking a chip — the filter must not re-group the survivors. (b) *Veil*: `--hv-launcher-scrim` goes `rgba(15,23,42,0.72)` → **`0.86`** and `--hv-launcher-blur` `2px` → **`6px`**, because the desktop's icons and wallpaper stayed legible behind the launcher and it read as a translucent panel over the desktop instead of an app screen. Contrast only improves (the worst-case tile label tile→veil→white paper goes 5.5:1 → **8.7:1**); `5.7` (translucent dark veil, non-zero blur) and `5.8` (≥ 4.5:1) stay green unmodified. **Verified live** (Chromium, `:8080`, dev server rebuilt so the embedded assets matched): `grep -cE '^\s*test\('` and `npx playwright test -g "5\."` both give **21** for the launcher category, all green, and the French UI renders "Assistant IA, Docker, Edit Widgets, Explorateur, …" with the chips "Productivité, Réseau, Stockage, Supervision, Système". `desktop.spec.ts` count 86 → **87** ; **+2026-10-19 (b): the desktop power menu wears the dock's circular tiles, and 7.5 pins it** — user request: the three actions behind the topbar Power button read as three rounded cards while the dock next to them is a row of circles. `.hv-power-option` is now a transparent button (one control corner, shared focus ring) wrapping a new `.hv-power-tile` — a `--hv-dock-item-size` circle (56px desktop / 48px phone, still above the 44px floor), glyph at half the tile like `.hv-dock-icon`, one gradient per action (red `--hv-error`, blue `--hv-primary`, slate `--hv-neutral-700`→`900`, all ≥ 4.9:1 for the white glyph) and the dock's hover lift + `brightness(1.05)` (flattened under `@media (hover: none)`). The label moves **under** the tile; the 480px block that used to stack the sheet into one column keeps its 3 columns (a vertical column of circles stops reading as an action sheet) and only steps the tiles down. **`7.5` added** — it reads `--hv-dock-item-size` and `--hv-radius-control` off `:root` and requires each tile to be `50%`, that diameter, square, on a `linear-gradient`, the three gradients to be **distinct**, the label below the tile, and the button ≥ 44px on the control corner. It reads the tiles' **computed** width/height, not `getBoundingClientRect()`: the dialog's 200ms `hvPowerAppear` entrance scales the sheet to 0.95×, which is exactly the 53.2px the first version measured. `grep -cE '^\s*test\('` = **88**. **Verified live** (Chromium/Firefox via the Vite dev server on `:5173`, proxied to the seeded `:8080` backend): 7.1–7.5 green; at 1280px the sheet is 380×115 with three 56×56 tiles and 110×81 buttons, at 400px 360×106 with 48×48 tiles and 106×72 buttons, no horizontal overflow in either regime. ; **+2026-10-19 (c): the three topbar circles and their popovers moved onto the theme ladder** — user request after the account-menu pass. The buttons themselves were already one shape (56/44px circle, glyph at half, uniform per width — 15.1/15.2 pin it) but painted a bespoke inset focus `outline` instead of `--hv-focus-ring`; the **network** popover used one-off literals (20px padding, 12px gaps, **84px** rows, 52px icon tiles, a 48px copy button) and a **22px** IP value (`--hv-text-2xl`, the page-title step) for a row value; the **notification** panel titled itself at 17px (`--hv-font-size-lg`, the *section* step) with 12px form text, and — the real bug — its root had **no** `stopPropagation`, so a click on a severity chip, the search field or mark-as-read bubbled to the shell's global `svelte:window onclick` and closed the panel it lived in (**16.2 could never pass**; the other two popovers already carried that guard). Now: content-driven ~60px rows with 40px tiles and a 44px copy button, 15px row values (`--hv-text-md`, mono) and 15px panel title, 13px form text, the shared focus ring everywhere. The power confirmation sheet got the same pass — 18px glyphs (was 19/20), `--hv-radius-control` + 44px buttons, and a focus ring on its close button and footer actions, which had **none** (WCAG 2.4.7). Also fixed: **16.4**'s route glob was `**/api/health/**` while the desktop calls `/api/health`, so the mocked 426 never fired and the banner assertion could not pass (now `**/api/health*`). **Verified live** (Firefox, `:8080`, binary rebuilt so the embedded assets matched): network 440×267 with 67px rows / 40px tiles / 44px copy / 15px IP, notification header 15px + 13px search, the three buttons 56×56 with 28px glyphs and the shared ring under keyboard focus; `4.1`–`4.4`, `16.1`–`16.4`, `15.1`–`15.7` green (**27 passed**), the 4 reds are the pre-existing `14.5`/`14.7`/`14.8`/`14.13` window-frame work (a 27.98px sub-pixel flake), untouched by this pass. `grep -cE '^\s*test\('` unchanged (assertions fixed, none added) |
-| 4 | Account | [x] 2026-07-13 (+09-03, 09-04) | [ ] shared with `auth/` only, nothing specific to Account (the passkey verifier is `src/passkey.rs`, **42 unit**, listed on its own) | [x] `passkey_integration.rs` (**16**, 2026-10-31 P1.3 — a **software authenticator** built in the test (a real P-256 pair, a byte-built attestation object, real signatures) registers through `/api/passkeys/register/{begin,finish}` and then signs in through `/api/passkeys/login/{begin,finish}`, producing a session and persisting the counter; the replay of a consumed challenge, a mismatched credential id, a foreign account's rename/revoke (`404`, never `403`), a bad signature from another key, an unknown credential (one sentence, no enumeration), a locked account (a passkey is not a way around an admin's lock), an expired challenge, the indistinguishable `login/begin` shape for a known vs unknown account, the anonymous discoverable begin, the trimmed/overlong label, and that registering a passkey leaves `user_2fa` untouched) + `account_integration.rs` (**31** — **+2026-10-24 (ROADMAP X.7): `test_security_endpoints_reject_an_expired_session` — an expired session is `401` on `/security/sessions`, `/revoke` and `/revoke-all`, and a refused revoke deletes nothing** ; +5 on 2026-10-22 (ROADMAP 14): `test_my_sessions_never_returns_a_live_session_token` (the payload carries a 12-hex opaque `id` and neither live token), `test_revoke_sessions_is_scoped_to_the_caller` (a foreign token/id is a 404 and the other account stays signed in), `test_revoke_sessions_protects_the_current_session` (current id refused; a mixed list revokes only the others), `test_revoke_sessions_rejects_an_empty_id_list`, `test_revoke_all_sessions_stays_scoped_to_the_caller`) | [x] `account.spec.ts` (75 + **§18 Passkeys, 8 tests (2026-10-31 P1.3)** — the card renders with its add control; an empty list says so; a registered passkey shows its label and the origin it is bound to; revoking asks first and **never fires when cancelled**; a failing list surfaces `passkeys-err` and *not* the empty state; no credential id reaches the URL or localStorage; readable at 360/768/1920; a browser without WebAuthn gets `passkeys-unsupported` instead of a dead button. Written against a **mocked endpoint** — the ceremonies need a real authenticator, which a headless browser has none of, and the crypto is covered by `passkey_integration.rs`. **Not run** in this session — the number `playwright test --list` reports; `grep -cE '^\s*test\('` says 73 because the `10.x` responsive loop declares one `test()` for three viewports, so the grep method undercounts by 2. The 2026-09-14 entry's "72" was that grep count, superseded by the measured 75 on 2026-10-22) ; **+2026-09-12: Appliance design migration — `PageLayout` + `SectionCard`, 2-col grid via Tailwind container queries (`@container`/`@max-*`), selectors `data-testid="account-*"`, zero scoped CSS** ; **+2026-09-14: standardization of headers — 1.2 now verifies `.hv-winhdr-title` alone + `.hv-winhdr-subtitle` `toHaveCount(0)`; test 1.3 "the admin shows the administrator subtitle" is DELETED (the subtitle no longer exists) and the following tests of category 1 renumbered 1.3/1.4 so as not to leave a hole — that is the cause of the −1; 17.1 verifies the same invariant. Specs modified but NOT re-run** ; **+2026-09-22: self-service session management — two `SectionCard` "Active sessions" (list IP/created/expires, "This device" badge, per-session revocation via `POST /api/security/sessions/revoke`, "Log out all others" via `/revoke-all` with `ConfirmDialog`, refresh button) and "Recent logins" (`GET /api/security/login-history/{me}`: IP, success/failure, timestamp, user-agent); 15 i18n keys ×4 locales under `[account]`; existing Account specs not re-run** ; **+2026-10-22 (ROADMAP 14): 14.6 — the sessions list carries 12-hex opaque ids and neither live token in the payload or the DOM; revoking by id kills only that session; a foreign token submitted as an id is a 404 → 75** |
-| 5 | Users | [x] 2026-07-13 (+ 3 bugs found by E2E on 09-04, +1 bug found/fixed by static review/tests on 09-05; +2026-09-08: home directory size slider = `setquota -u` disk quota; +2026-09-08: single-view design redesign in the approved template style — thumbnail grid → settings-list sheet → creation form, markup/CSS only; +2026-09-08: folder picker for the home directory (server validation `validate_custom_home_path`), size slider for all roles, explicit error state when the group list fails, `homevault_admin` displayed as a read-only chip derived from the role) | [x] `groups.rs` (**9** — +4 on 2026-10-21: `normalize_member_list` trim/dedupe, blank-name rejection, the 500-member cap, empty list) + `host_accounts.rs` (**14**, 2026-10-21 — username gate (option-like, shell/path metacharacters, non-ASCII, 32-byte cap), `is_system_uid` boundaries (0/999/1000/65533/65534), `HOST_ADMIN_GROUPS` covers sudo+wheel+homevault_admin, `chpasswd` line + newline-injection rejection, home path, no-op paths for a missing account) + `handlers/users.rs` (13, `is_valid_email`) + `quota.rs` (**20** — **+2026-10-22 (ROADMAP 3.1–3.3), 2 → 21**: the backend matrix for every filesystem (VFS `usrquota`, XFS, ZFS, Btrfs/other → unsupported), `mount_has_usrquota`/`quota_mount_options`, `findmnt -J` parsing (JSON array, missing options, failure), `repquota -p` parsing (grace column, `-`/0 sentinels, hard+soft sum, unknown user), ZFS `userquota@` value and `zfs userspace` parsing, `zfs_quota_value`, `setquota_args` (hard == soft, mount last, no shell metacharacter reachable), `privileged_argv` (`sudo -n`, tool first, no shell), `bytes_to_quota_kb`/`format_size_kb` rounding and clamping, and `reason_code` snake_case wire serialisation) + `handlers/user_homes.rs` (8 — `validate_custom_home_path`: rejects relative/traversal/control characters/root/system dirs/missing parent, `containing_partition` longest-prefix) | [x] `users_integration.rs` (**79** — **+2026-10-21 (host lifecycle, no root needed, 71 → 79)**: `is_host_account` on list + detail, a stale PAM-mirror row is deletable while a live one is not, the home-config row goes with the account even when files are kept, demotion revokes the demoted account's sessions, the 50-group cap, an unknown group in `PUT .../groups` → 400, a blank group name rejected; 71 before — +2026-10-12: `test_user_delete_revokes_its_direct_share_permissions_only`, the regression guard for the direct grants left behind by a deleted account; +2 before: `PUT .../full` with `home_path` rejects a path under a system folder + relative/traversal/control-character paths; **+2026-10-20: 71 — +5 admin per-user sessions: masked list (`total` 2, full token never in the payload), admin-only read, bulk revoke `{"revoked": 2}` → list now 0, revoke is admin-only, unauthenticated refused; +5 account expiry: set/read-back/clear, past date and garbage refused, admin-only, an expired account cannot authenticate (`401 ... expired`), the sweep deletes only the expired account's sessions**) + `quota_integration.rs` (**8**, **2026-10-22** — the truthful home-quota contract: a stored limit is answered `enforced: false` with a `reason_code` from the localisable whitelist plus a non-empty diagnostic `reason` (never the saved value echoed as success), an uninspectable path is deterministically `inspect_failed`, a home that is absent or disabled yields `quota: null`, an unlimited home reports the accounting state, and the auth/negative-size guards hold) | [x] `users.spec.ts` (**94 `test(` / 96 runtime** — **+2026-10-22 (ROADMAP 3.1–3.3): §18 home-quota state, 8 tests** — 18.1 real server: a member with no home folder gets `quota: null`; 18.2/18.3 stubbed `GET .../home`: the card renders **NOT enforced + localised reason + read-back usage** and **enforced on <mount> + used bytes**, never both; 18.4 unlimited → accounting wording, no phantom limit; 18.5 unknown `reason_code` → falls back to the server detail instead of a blank card; 18.6 French card localises the reason and leaks no raw key nor the English sentence; 18.7 `used_bytes: null` renders no usage figure; 18.8 a successful `PUT` followed by a still-unenforced `GET` keeps "NOT enforced" (no false green). **82** before — **+2026-10-21: 5.10b** pins the host-account split from the UI side: a HomeVault account carries no Linux-account badge, no refusal hint, says "Deleting this account also removes its Linux user." and keeps Delete enabled; **81** before — recounted on 2026-09-14 via `grep -cE '^\s*test\('`, the file's method; `npx playwright test --list` remains the reference and has not been re-run), incl. transfer quotas + §16: slider offered for an admin too (16.4 inverted), folder picker opens/closes (16.6) + 4.11 `homevault_admin` chip read-only derived from the role — §16 verified live via Playwright MCP on 2026-09-08; the `beforeAll` of the whole file requires a NOPASSWD sudo for `groupadd`/`useradd`, absent here) ; **+2026-10-20: account expiry (migration 050) — new self-contained spec `tests/e2e/users/account-expiry.spec.ts` (4) green 4/4 (Firefox, scratch server :8099): "No expiry" on a fresh account with no badge, a `datetime-local` horizon persisted as the matching UTC instant (verified through `GET /api/users`), removal clearing it to `null`, and the API refusing a past horizon and a member caller. It caught a duplicate `users-ok` testid (the card's notice collided with the pane-level one) — the card now owns `users-expiry-ok`/`users-expiry-err`** ; **+2026-10-20: admin per-user sessions — new self-contained spec `tests/e2e/users/admin-sessions.spec.ts` (2) green 2/2 (Firefox, scratch server :8099): the detail pane's Security card lists the target's sessions masked to `…` references (the full shared token never reaches the DOM), "Sign out everywhere" empties the list, the server-side truth reads total 0 and the member still signs back in; done OUTSIDE the main users.spec.ts because file's beforeAll needs NOPASSWD sudoabsent here — the sub-spec creates its own throwaway member only; it caught a real spec bug (the init-script payload destructure mismatched, the admin session was never seeded) and drove a UI-behaviour fix: the sessions list reload guard (`sessionsFor` memo, refreshed on open/switch only) so the post-save rail refresh no longer wipes the just-set success notice** ; **+2026-09-12: Appliance design migration — `PageLayout`, grid/thumbnail view + settings sheet + creation in Tailwind-on-tokens, `FolderPicker`/`Modal` kept, selectors `data-testid="users-*"`, zero scoped CSS; the pre-existing TS error (`selectedUser`→`never` reduction in `{:else}`) fixed** ; **+2026-09-13: persistent 2-pane master-detail (Aurora Mail pattern) — grid/thumbnails on the left (360px column), sheet/creation on the right; the list is removed from the DOM when the container goes below 760px AND a detail is open (ResizeObserver on the split, not a viewport media query — the window floats), test 7.4 "one view at a time" preserved** ; **+2026-09-14: Figma mockup redesign (`4pwNRZU5wQjSWQBODFViKz` node `3:99`) — account rail on the left (New user button, search, 4 filters, counter, compact rows avatar/name/badge/state, footer "Quotas view" → Quotas app via `hv-open-app`) + detail pane in **6 `SectionCard divider` cards** at content height (Identity / Role and groups / Home folder / Transfer quotas / Security / Actions); the fixed heights of the mockup (152.69 / 216.23 / 173.09 / 887.26 px) are not copied; the switch threshold goes to ≈ 1065px window width (760px measured on the content column: rail 257px + `p-6` 48px already deducted); **pre-existing bug `canBack` FIXED** — the variable was declared nowhere and the shipped bundle raised a `ReferenceError` in strict mode when opening the creation pane (the "New user" button was broken in production); the notion is removed, not declared (the back bar is always rendered when a pane is open). **Spec not modified and not re-run** ; **2026-09-14 (same day): `npm run check` → 7 errors, none in `Users.svelte`/`Quotas.svelte` (the 7 are pre-existing: `Restic.svelte` 2, `Syncthing.svelte` 2, `Downloader.svelte` 3); `npm run build` OK (32 s, `Users-CCVDHXRe.js` + `Quotas-DbeDd7_t.js` emitted); `cargo build` OK (9 min 55, no warning). The check found and had 2 real defects of `Quotas.svelte` fixed: `t` never imported from `$lib/stores/i18n` (22 cascading errors) and an undeclared `{subtitle}`. The E2E pane remains not run** ; **+2026-09-14: standardization of headers — 1.2 no longer expects the recap "%accounts% accounts · %locked% locked" (`users.summary`) in the subtitle but `.hv-winhdr-title` alone + `.hv-winhdr-subtitle` `toHaveCount(0)`; the counters remain visible, in the filter chips (the test verifies the 4 `[data-testid="users-filter"]` so that the reading does not disappear silently). Number of tests unchanged (81, recounted on 2026-09-14); spec modified but NOT re-run** |
+| 4 | Account | [x] 2026-07-13 (+09-03, 09-04, 11-21) | [ ] shared with `auth/` only, nothing specific to Account (the passkey verifier is `src/passkey.rs`, **42 unit**, listed on its own) | [x] `passkey_integration.rs` (**16**, 2026-10-31 P1.3 — a **software authenticator** built in the test (a real P-256 pair, a byte-built attestation object, real signatures) registers through `/api/passkeys/register/{begin,finish}` and then signs in through `/api/passkeys/login/{begin,finish}`, producing a session and persisting the counter; the replay of a consumed challenge, a mismatched credential id, a foreign account's rename/revoke (`404`, never `403`), a bad signature from another key, an unknown credential (one sentence, no enumeration), a locked account (a passkey is not a way around an admin's lock), an expired challenge, the indistinguishable `login/begin` shape for a known vs unknown account, the anonymous discoverable begin, the trimmed/overlong label, and that registering a passkey leaves `user_2fa` untouched) + `account_integration.rs` (**32** — **+2026-11-21: `test_self_update_profile_rejects_an_invalid_email` (an e-mail the browser's `type="email"` never checked is a `400`, nothing is written, an empty or surrounding-space address still saves) and the two 2FA step-up refusals now assert the **`400`** (was any client error) plus the surviving session** ; **+2026-10-24 (ROADMAP X.7): `test_security_endpoints_reject_an_expired_session` — an expired session is `401` on `/security/sessions`, `/revoke` and `/revoke-all`, and a refused revoke deletes nothing** ; +5 on 2026-10-22 (ROADMAP 14): `test_my_sessions_never_returns_a_live_session_token` (the payload carries a 12-hex opaque `id` and neither live token), `test_revoke_sessions_is_scoped_to_the_caller` (a foreign token/id is a 404 and the other account stays signed in), `test_revoke_sessions_protects_the_current_session` (current id refused; a mixed list revokes only the others), `test_revoke_sessions_rejects_an_empty_id_list`, `test_revoke_all_sessions_stays_scoped_to_the_caller`) | [x] `account.spec.ts` (75 + **§18 Passkeys, 8 tests (2026-10-31 P1.3)** — the card renders with its add control; an empty list says so; a registered passkey shows its label and the origin it is bound to; revoking asks first and **never fires when cancelled**; a failing list surfaces `passkeys-err` and *not* the empty state; no credential id reaches the URL or localStorage; readable at 360/768/1920; a browser without WebAuthn gets `passkeys-unsupported` instead of a dead button. Written against a **mocked endpoint** — the ceremonies need a real authenticator, which a headless browser has none of, and the crypto is covered by `passkey_integration.rs`. **Not run** in this session — the number `playwright test --list` reports; `grep -cE '^\s*test\('` says 73 because the `10.x` responsive loop declares one `test()` for three viewports, so the grep method undercounts by 2. The 2026-09-14 entry's "72" was that grep count, superseded by the measured 75 on 2026-10-22 ; **2026-11-21, live pass: 83 `test(` / 86 runtime, green `--retries=0`** — +1.5 no manual Refresh button (a focus event revalidates the sessions), +4.6 an invalid profile e-mail is refused inline and nothing is saved, +18.9 a ceremony failure renders a localised sentence instead of the raw `DOMException`) ; **+2026-09-12: Appliance design migration — `PageLayout` + `SectionCard`, 2-col grid via Tailwind container queries (`@container`/`@max-*`), selectors `data-testid="account-*"`, zero scoped CSS** ; **+2026-09-14: standardization of headers — 1.2 now verifies `.hv-winhdr-title` alone + `.hv-winhdr-subtitle` `toHaveCount(0)`; test 1.3 "the admin shows the administrator subtitle" is DELETED (the subtitle no longer exists) and the following tests of category 1 renumbered 1.3/1.4 so as not to leave a hole — that is the cause of the −1; 17.1 verifies the same invariant. Specs modified but NOT re-run** ; **+2026-09-22: self-service session management — two `SectionCard` "Active sessions" (list IP/created/expires, "This device" badge, per-session revocation via `POST /api/security/sessions/revoke`, "Log out all others" via `/revoke-all` with `ConfirmDialog`, refresh button) and "Recent logins" (`GET /api/security/login-history/{me}`: IP, success/failure, timestamp, user-agent); 15 i18n keys ×4 locales under `[account]`; existing Account specs not re-run** ; **+2026-10-22 (ROADMAP 14): 14.6 — the sessions list carries 12-hex opaque ids and neither live token in the payload or the DOM; revoking by id kills only that session; a foreign token submitted as an id is a 404 → 75** |
+| 5 | Users | [x] 2026-11-21 (+2026-07-13; 3 bugs found by E2E on 09-04, +1 bug found/fixed by static review/tests on 09-05; +2026-09-08: home directory size slider = `setquota -u` disk quota; +2026-09-08: single-view design redesign in the approved template style — thumbnail grid → settings-list sheet → creation form, markup/CSS only; +2026-09-08: folder picker for the home directory (server validation `validate_custom_home_path`), size slider for all roles, explicit error state when the group list fails, `homevault_admin` displayed as a read-only chip derived from the role) | [x] `groups.rs` (**9** — +4 on 2026-10-21: `normalize_member_list` trim/dedupe, blank-name rejection, the 500-member cap, empty list) + `host_accounts.rs` (**14**, 2026-10-21 — username gate (option-like, shell/path metacharacters, non-ASCII, 32-byte cap), `is_system_uid` boundaries (0/999/1000/65533/65534), `HOST_ADMIN_GROUPS` covers sudo+wheel+homevault_admin, `chpasswd` line + newline-injection rejection, home path, no-op paths for a missing account) + `handlers/users.rs` (13, `is_valid_email`) + `quota.rs` (**20** — **+2026-10-22 (ROADMAP 3.1–3.3), 2 → 21**: the backend matrix for every filesystem (VFS `usrquota`, XFS, ZFS, Btrfs/other → unsupported), `mount_has_usrquota`/`quota_mount_options`, `findmnt -J` parsing (JSON array, missing options, failure), `repquota -p` parsing (grace column, `-`/0 sentinels, hard+soft sum, unknown user), ZFS `userquota@` value and `zfs userspace` parsing, `zfs_quota_value`, `setquota_args` (hard == soft, mount last, no shell metacharacter reachable), `privileged_argv` (`sudo -n`, tool first, no shell), `bytes_to_quota_kb`/`format_size_kb` rounding and clamping, and `reason_code` snake_case wire serialisation) + `handlers/user_homes.rs` (9 — `validate_custom_home_path`: rejects relative/traversal/control characters/root/system dirs/missing parent, `containing_partition` longest-prefix, and `is_home_disk_candidate` keeps `/boot/efi` out of the home-disk picker) | [x] `users_integration.rs` (**79** — **+2026-10-21 (host lifecycle, no root needed, 71 → 79)**: `is_host_account` on list + detail, a stale PAM-mirror row is deletable while a live one is not, the home-config row goes with the account even when files are kept, demotion revokes the demoted account's sessions, the 50-group cap, an unknown group in `PUT .../groups` → 400, a blank group name rejected; 71 before — +2026-10-12: `test_user_delete_revokes_its_direct_share_permissions_only`, the regression guard for the direct grants left behind by a deleted account; +2 before: `PUT .../full` with `home_path` rejects a path under a system folder + relative/traversal/control-character paths; **+2026-10-20: 71 — +5 admin per-user sessions: masked list (`total` 2, full token never in the payload), admin-only read, bulk revoke `{"revoked": 2}` → list now 0, revoke is admin-only, unauthenticated refused; +5 account expiry: set/read-back/clear, past date and garbage refused, admin-only, an expired account cannot authenticate (`401 ... expired`), the sweep deletes only the expired account's sessions**) + `quota_integration.rs` (**8**, **2026-10-22** — the truthful home-quota contract: a stored limit is answered `enforced: false` with a `reason_code` from the localisable whitelist plus a non-empty diagnostic `reason` (never the saved value echoed as success), an uninspectable path is deterministically `inspect_failed`, a home that is absent or disabled yields `quota: null`, an unlimited home reports the accounting state, and the auth/negative-size guards hold) | [x] `users.spec.ts` (**96 `test(` / 98 runtime** — recounted 2026-11-21 evening (`grep -cE '^\s*test\('`; `--list` = 196 across the two projects) — **+2026-11-21 (quota + PAM host pass)**: the quota write path was exercised for the first time on a loopback ext4 mounted `usrquota,grpquota` (quota-tools installed): two real bugs fixed — `setquota` was called with its own binary name as the username (so **no VFS limit was ever applied**, and the card correctly said "not enforced"), and an already-active mount was treated as a failure, with the fallback `quotacheck -f` wiping every per-user limit. After the fix: `enforced:true` + `used_bytes` from `repquota` on an active mount *and* on a fresh one (accounting off), and a write past the limit refused by the kernel. `tests/login_pam_integration.rs` ran as root from its built binary (never `cargo` under sudo): **9 passed**, the destructive `configure_sudoers` case self-skipping without `HOMEVAULT_DESTRUCTIVE_ROOT_TESTS=1`. Also cleaned the host residue of earlier sessions (2 stale Linux accounts + 795 fixture homes under `/home/homevault`). **+2026-11-21 (host pass, sudo granted): 107 passed / 0 skipped** across `users.spec.ts` (97), `admin-sessions.spec.ts` (2), `account-expiry.spec.ts` (4) and `group-access.spec.ts` (4) — the last three used to skip *entirely* on any host without passwordless sudo because their `beforeAll` gated on `hostAccountCreationAvailable()`, although their fixture is a plain member (a DB row, no `sudo useradd`); `fixtureMemberSkipReason()` now skips only when the server actually refuses the account. Three stale/false expectations were corrected: `password_change_integration` `test_admin_self_change_does_not_flag` / `test_unflagged_session_is_not_intercepted` (a self change now proves the current password) and E2E 5.11 (same rule in the UI; the form has a current-password field), and 16.5 now accepts both honest outcomes of a home-folder create (provisioned on `HV_HOST_SYNC=1`, refused with a reason otherwise). Product fix found by the pass: a requested home folder was a silent success over nothing (`handle_user_create` logged the failure), the create now rolls back and names the cause, `users_integration`'s two delete tests now use `unique_fixture_user()` instead of the literal `regular1`: the handler runs `userdel` first, so a fixed fixture name collides with any leftover Linux account of that name on a dev host and the delete is (correctly) refused; and `samba_sync_is_noop` accepts `Failed to find entry for user …` (real wording that made a best-effort Samba delete fail on a Samba host). **+2026-10-22 (ROADMAP 3.1–3.3): §18 home-quota state, 8 tests** — 18.1 real server: a member with no home folder gets `quota: null`; 18.2/18.3 stubbed `GET .../home`: the card renders **NOT enforced + localised reason + read-back usage** and **enforced on <mount> + used bytes**, never both; 18.4 unlimited → accounting wording, no phantom limit; 18.5 unknown `reason_code` → falls back to the server detail instead of a blank card; 18.6 French card localises the reason and leaks no raw key nor the English sentence; 18.7 `used_bytes: null` renders no usage figure; 18.8 a successful `PUT` followed by a still-unenforced `GET` keeps "NOT enforced" (no false green). **82** before — **+2026-10-21: 5.10b** pins the host-account split from the UI side: a HomeVault account carries no Linux-account badge, no refusal hint, says "Deleting this account also removes its Linux user." and keeps Delete enabled; **81** before — recounted on 2026-09-14 via `grep -cE '^\s*test\('`, the file's method; `npx playwright test --list` remains the reference and has not been re-run), incl. transfer quotas + §16: slider offered for an admin too (16.4 inverted), folder picker opens/closes (16.6) + 4.11 `homevault_admin` chip read-only derived from the role — §16 verified live via Playwright MCP on 2026-09-08; the `beforeAll` of the whole file requires a NOPASSWD sudo for `groupadd`/`useradd`, absent here) ; **+2026-10-20: account expiry (migration 050) — new self-contained spec `tests/e2e/users/account-expiry.spec.ts` (4) green 4/4 (Firefox, scratch server :8099): "No expiry" on a fresh account with no badge, a `datetime-local` horizon persisted as the matching UTC instant (verified through `GET /api/users`), removal clearing it to `null`, and the API refusing a past horizon and a member caller. It caught a duplicate `users-ok` testid (the card's notice collided with the pane-level one) — the card now owns `users-expiry-ok`/`users-expiry-err`** ; **+2026-10-20: admin per-user sessions — new self-contained spec `tests/e2e/users/admin-sessions.spec.ts` (2) green 2/2 (Firefox, scratch server :8099): the detail pane's Security card lists the target's sessions masked to `…` references (the full shared token never reaches the DOM), "Sign out everywhere" empties the list, the server-side truth reads total 0 and the member still signs back in; done OUTSIDE the main users.spec.ts because file's beforeAll needs NOPASSWD sudoabsent here — the sub-spec creates its own throwaway member only; it caught a real spec bug (the init-script payload destructure mismatched, the admin session was never seeded) and drove a UI-behaviour fix: the sessions list reload guard (`sessionsFor` memo, refreshed on open/switch only) so the post-save rail refresh no longer wipes the just-set success notice** ; **+2026-09-12: Appliance design migration — `PageLayout`, grid/thumbnail view + settings sheet + creation in Tailwind-on-tokens, `FolderPicker`/`Modal` kept, selectors `data-testid="users-*"`, zero scoped CSS; the pre-existing TS error (`selectedUser`→`never` reduction in `{:else}`) fixed** ; **+2026-09-13: persistent 2-pane master-detail (Aurora Mail pattern) — grid/thumbnails on the left (360px column), sheet/creation on the right; the list is removed from the DOM when the container goes below 760px AND a detail is open (ResizeObserver on the split, not a viewport media query — the window floats), test 7.4 "one view at a time" preserved** ; **+2026-09-14: Figma mockup redesign (`4pwNRZU5wQjSWQBODFViKz` node `3:99`) — account rail on the left (New user button, search, 4 filters, counter, compact rows avatar/name/badge/state, footer "Quotas view" → Quotas app via `hv-open-app`) + detail pane in **6 `SectionCard divider` cards** at content height (Identity / Role and groups / Home folder / Transfer quotas / Security / Actions); the fixed heights of the mockup (152.69 / 216.23 / 173.09 / 887.26 px) are not copied; the switch threshold goes to ≈ 1065px window width (760px measured on the content column: rail 257px + `p-6` 48px already deducted); **pre-existing bug `canBack` FIXED** — the variable was declared nowhere and the shipped bundle raised a `ReferenceError` in strict mode when opening the creation pane (the "New user" button was broken in production); the notion is removed, not declared (the back bar is always rendered when a pane is open). **Spec not modified and not re-run** ; **2026-09-14 (same day): `npm run check` → 7 errors, none in `Users.svelte`/`Quotas.svelte` (the 7 are pre-existing: `Restic.svelte` 2, `Syncthing.svelte` 2, `Downloader.svelte` 3); `npm run build` OK (32 s, `Users-CCVDHXRe.js` + `Quotas-DbeDd7_t.js` emitted); `cargo build` OK (9 min 55, no warning). The check found and had 2 real defects of `Quotas.svelte` fixed: `t` never imported from `$lib/stores/i18n` (22 cascading errors) and an undeclared `{subtitle}`. The E2E pane remains not run** ; **+2026-09-14: standardization of headers — 1.2 no longer expects the recap "%accounts% accounts · %locked% locked" (`users.summary`) in the subtitle but `.hv-winhdr-title` alone + `.hv-winhdr-subtitle` `toHaveCount(0)`; the counters remain visible, in the filter chips (the test verifies the 4 `[data-testid="users-filter"]` so that the reading does not disappear silently). Number of tests unchanged (81, recounted on 2026-09-14); spec modified but NOT re-run** |
 | 6 | Quotas | [x] **2026-10-07 — verified live** (Firefox scratch server, `PORT=8099` + isolated `DATA_DIRECTORY`, `e2eadmin` seeded via `POST /api/auth/setup` as in CI, no real data): opening from the launcher, header [ICON] [TITLE] only, the 3 filter chips (All/Users/Groups) `role="group"` + mutually exclusive `aria-label` (`aria-pressed`), seeded row "USER" + name + "Updated on …", measured `used/limit` bar (50 MB of 100 MB → `aria-valuenow="50"`, `aria-valuemax` 100, track filled at 50%) and "Unlimited" on the disabled direction, "Manage in Users" emits `hv-open-app` (`detail.id='users'`) without leaving `/desktop` or closing Quotas, console without errors. **Compilation acquired on 2026-09-14**: `npm run check` 0 errors (2 real defects fixed: `t` not imported, `{subtitle}` not declared), `npm run build` emits `static/dist/assets/Quotas-*.js`, `cargo build` OK. Detail in the 2026-10-07 addendum of `CLAUDE.md`. | n/a (screen with no backend of its own — reads `GET /transfer-quotas/{type}`) | [x] **`tests/quotas_integration.rs` (15, 2026-10-23)** — the gap is closed: the list endpoint's admin gate, the self-or-admin single read, the period round-trip and the window settlement are asserted against the assembled router (the file was recreated after its 2026-09-09 deletion; see the Transfer quotas sub-feature row) | [x] `tests/e2e/quotas/quotas.spec.ts` (**41 `test(` / 43 runtime**; **38/38 green 2026-10-07** (Firefox, scratch server; reference count `npx playwright test --list --project=firefox` = **38**, `grep -cE '^\s*test\('` = **36**, the difference coming from the responsive loop 360/768/1920, 1 line → 3 tests). Read-only: loading, all/users/groups filters, "Unlimited" row when the direction is disabled, progress bar = `used/limit`, "Manage in Users" (`hv-open-app`), §10 security (no write, no token in the DOM/URL), edge cases (500 → error state, empty backend → empty state), console without errors, memory regression. **No dead selector found** — the spec postdates the Appliance migration of 2026-09-12 and already targets the `data-testid`, it passed as is. **+2026-10-23 (ROADMAP 23)**: 35 → **40** `test(` — new §15 renders the counting period and its reset date per row, re-reads the period/instants from the API, checks a lifetime row carries no reset, and asserts the read scoping at the API level (a member is refused the list and another user's quota, and can still read their own). The seed row is now a **monthly** quota so §15 has a window to show, and `afterAll` restores the period too. Written, not run. |
-| 7 | Groups | [x] 2026-07-13 (+07-18, 07-21) | [x] `groups.rs` (**9** — +4 on 2026-10-21: `normalize_member_list` trim/dedupe, blank-name rejection, the `MAX_GROUP_MEMBERS` (500) cap, empty list allowed) | [x] `groups_integration.rs` (**38** — **+2026-10-21**: a member that is not a HomeVault user is refused on create and on add-member (before any host command), a blank member name is refused, and `purge_group_references` drops all four display-name references (`hv_groups`, `transfer_quotas`, `resource_group_shares`, `share_permissions`); 34 before — **+2026-10-20: 8 rename/description/delete** (`PUT /groups/{name}`): no token, member caller refused, the admin group cannot be renamed (sudoers rule), a rename without sudo is a clean 400 and leaves the mirror untouched, description stored/updated/cleared through the mirror contract, and a rename moving the dependent rows (`hv_groups` name + `full_name`, `resource_group_shares.group_name` — old name empty, new name holds the grant, `gid`/description preserved)) | [x] `groups.spec.ts` (61 `test(` / 63 runtime — **+2026-09-23: 16.1 avatar contrast guard** (white initials ≥4.5:1 on the 6 stops of `$lib/utils/avatars.ts`, row tiles + detail); 60 before this addition to the grep, **63 at `--list`** (2 tests generated in a loop); recounted on 2026-09-14 via `grep -cE '^\s*test\('`, the file's method; incl. transfer quotas) ; **+2026-09-12: Appliance design migration — `PageLayout` (list rail / detail panel), `SectionCard`, `FormRow`, Tailwind-on-tokens, zero scoped CSS, selectors `data-testid="groups-*"`; the 860px breakpoint (stacking of the panels) is driven by `matchMedia` → `sidebarHidden`** |
-| 8 | Dashboard | [x] 2026-07-13 (+07-15, 09-02) | [x] `handlers/dashboard.rs` (**40** — `format_uptime` (6) + **+2026-09-07** `format_bytes`, `parse_size` (incl. fraction + locale comma, **bug fixed**), `calculate_individual_disk_score`, `calculate_disk_summary`, `calculate_disk_score`; **+2026-10-23: 23 → 40, ROADMAP 15** — the 4 disk-score cases were rewritten for the reweighted SMART 40 / temp 20 / usage 40 scoring (the hardcoded `error_score = 10` is gone: a failed disk now scores 0, a perfect one 100) plus `test_individual_disk_score_has_no_unmeasured_component`, `health_status_for_score` (2 — the documented `healthy|warning|unhealthy` vocabulary, never `critical`), `mean_core_usage`, `snapshot_is_fresh` (the 30 s disk-health cache window, backwards clock included), 10 widget-validation cases (`validate_add_widget`: slug charset, over-long id, blank / over-long / control-char title, `size` matrix, grid position and span bounds) and 3 preference cases (`validate_widget_preference`: unsafe key, bounded panel offset)) | [x] `dashboard_integration.rs` (**19**, +2026-09-07 — auth split on the 15 read endpoints + widget-CRUD + widget-preferences, widget add/list/reorder/remove cycle, per-user preferences upsert + partitioning ; **+2026-10-23: 10 → 19, ROADMAP 15** — per-account scoping (a second account sees nothing, cannot delete or reorder the first one's tile, and may reuse the same id; a delete leaves the other account intact), every row is attributed to the session owner, a foreign / unknown id is `404` (not `403`), the field-validation matrix (unsafe and over-long id, blank / over-long title, bad and oversized `size`, row 0, col off the grid, span too large) leaves the table empty while a valid add still trims the title, reorder rejects a non-slug id and 65 ids and treats an empty list as a `200` no-op, the 64-tile cap is per account, an **expired** session on widget-preferences is `401` **and writes no row**, a bogus token is `401` on both methods, `/dashboard/widget/memory` reports self-consistent `/proc/meminfo` numbers, and an unknown widget id is `404` instead of `200` with a placeholder type) | [x] `dashboard.spec.ts` (**48 runtime / 46 `test(`**, 12 categories — recounted on 2026-10-23 with `npx playwright test --list --project=firefox` **and** the file's `grep -cE '^\s*test\('`, the two differing by the §5 responsive loop ; **+2026-10-23 (ROADMAP 15): 2.8** the health hint follows the real `data-health-status` instead of the constant "ok" text, **2.9** the SMART footer prints the healthy/total count and never the literal "last test 2", **2.10** no fabricated `UP TO DATE` badge, **3.6** a hidden tab issues no `server-details` request for a full interval and refreshes on `visibilitychange`, **4.6** a throwaway non-admin sees the admin-only notice instead of the app-usage card and makes no `/docker/containers` request. Previously 37 runtime tests, 12 categories — recounted on 2026-09-14 via `grep -cE '^\s*test\('`, the file's method; the entry said 39, an outdated number, and the "39/39 green" of 2026-09-07 therefore concerns an earlier state; **+2026-09-14: standardization of headers — 1.7 and 7.1 no longer expect the "Live" badge (decorative element removed with the subtitle) but verify `.hv-winhdr-title` alone, `.hv-winhdr-subtitle` and `[data-testid="dashboard-live"]` at `toHaveCount(0)`**; read-only, the screen has no mutating action) ; **+2026-09-12: Appliance design migration — `PageLayout`, 12-col bento-grid via Tailwind container queries, SVG (gauge/core/mem) kept, selectors `data-testid="dashboard-*"`, zero scoped CSS** |
-| 9 | Storage | [x] 2026-07-17 (+09-06 test suites + "Virtual disks" re-scope; +09-07 `impeccable` layout redesign; **+2026-09-07 real test: (a) list/scrub/destroy a real mdadm + ZFS virtual disk — `PoolService::scan_pools` fixed (device_count + mount_point + usage via `df`); (b) full LUKS cycle create/lock/unlock/delete on `/dev/loopN` + real `cryptsetup` — 2 frozen bugs fixed: `handle_encryption_create` did not validate `req.device` (now guarded on `get_available_devices` `!in_use`), `encryption::erase` left the LUKS header (+ `wipefs -a`)**) | [x] `pools.rs` (35), `cache.rs` (**34** — +21 on 2026-10-22 (ROADMAP 2): `parse_df_space`/`sum_sizes`, `PoolMounts` resolution, `MoverResult::status`/`failed_shares`/`outcome_records`, and the whole data-movement path against real temp dirs with real `rsync`/`find`/`df` — a normal move, an empty share, an unmounted target, a failing share followed by a succeeding one (partial), and a destination too small for the payload (refused, nothing deleted, nothing written)), `cache_scheduler.rs` (**4** — the failed-run retry backoff), `encryption.rs` (**24** — +22 on 2026-10-23 (ROADMAP 9): the passphrase policy (`validate_passphrase`: 12 characters, no wordlist entry, not the label, four distinct characters), `change_key_stdin` (old + new twice, the three lines `luksChangeKey` prompts for), the erasure gate (`erase_gate` + `ReleaseBlocker`), the `/proc/self/mounts` parsing (`is_mounted_in`/`unescape_mount_field`, including the `\040` escapes and a sibling mount point that must not match), the fstab pure edits (`with_marked_entry`/`without_marked_entry`), and `run_timed` (a fast command returns its output, stdin is fed to the child, a hung command is killed at the deadline, a non-zero exit keeps the tool's own stderr) — 2 → 24), `handlers/encryption.rs` (**6** — new on 2026-10-23 (ROADMAP 9): the label and filesystem validators, the mount point derived from the label, and both branches of the unlock rollback message), `snapshots.rs` (**6** — +3 on 2026-10-22 (ROADMAP 5): the backend follows the pool's own type instead of the installed binaries, mdadm pools are resolved by the filesystem on top, and the `/proc/mounts` fstype lookup), `handlers/storage.rs` (**9** — `vd_name`, +2026-09-07; **+2026-10-23 (ROADMAP 7.2): +4 — `md_device_candidate` keeps a `/dev` path and expands a bare name, and `mdadm_check_command` runs `sudo mdadm --action check <dev>` with no `-c`/`bash`/`sh` argument, so an mdadm "Scrub" can never fall back to a shell**; the count was 3 in this entry while the file already held 5 `scrub_in_progress` cases), `handlers/cache.rs` (**12** — `validate_cron`/`validate_min_free_percent`/`validate_share_name`/`validate_target_pool`/`normalize_pool_field`) | [x] `storage_integration.rs` (**32**, +2026-09-07 ; **+2026-11-05 (P1-13): the Btrfs layout/rollback routes are in the auth matrix and one test proves the gates run before any mount/subvolume command**; **2026-10-22: `min_free_percent` is now 1–95, so the out-of-range test gained the `0` case**; **2026-10-23 (ROADMAP 9): the encryption write matrix gained `POST /api/encryption/volumes/{id}/passphrase` and every encryption passphrase moved to the 12-character policy — the short-passphrase test now names "at least 12 characters"**), `encryption_integration.rs` (**15** — new on 2026-10-23 (ROADMAP 9), in-memory SQLite + assembled router: the read/write auth split on every route including the new rotation one, the passphrase policy (11 characters, a wordlist entry, and a compliant payload that must get *past* the policy to the device gate), the duplicate-label gate, `DELETE` refusing to erase a volume it could not release **and keeping the metadata row** (the observable form of 9.2), `DELETE` still requiring confirmation, lock/unlock reporting a failure instead of success, the three rotation refusals (weak new passphrase, reuse of the current one, unknown volume) plus a clean failure on a missing device, and the list reporting a stored volume as `unlocked: false` — no real block device is touched, the opt-in E2E owns that), `cache_integration.rs` (**11** — 2026-10-22 (ROADMAP 2): auth split on every cache route, cron/min_free/target-pool rejections, `cache_pool: ""` clearing the designation, a failed run recorded and reported, the stale `running` row closed after a restart, the per-share history round-trip and the empty `shares: []` of a pre-052 run) — includes `GET/DELETE /api/storage/virtual-disks[/{name}]` + `/scrub` + **`POST /api/storage/virtual-disks/{name}/grow` (router + write-matrix entry, 2026-10-19)** (auth split) + `test_encryption_create_rejects_a_device_that_is_not_available` (guards `get_available_devices` before `cryptsetup`); still no real virtual disk / LUKS volume via integration; **+2026-10-10: auth guard strengthened on `POST /storage/disks/{name}/smart/test` — `require_auth` → `require_admin` (launches a real `smartctl -t` on the host) + trace in the event journal; read/write matrix extended to the 3 SMART endpoints** | [x] `storage.spec.ts` (**40 `test(` / 48 at `--list`**, 41 passed + 3 opt-in skipped on 2026-10-23 — **2026-10-23 (ROADMAP 9): 3.5 now pins the passphrase policy (the "12 characters" floor named, a wordlist entry refused, and a compliant payload reaching the device gate with no passphrase complaint) and 3.8 covers the new rotation route on an unknown volume; 13.1 follows the create job (`{job_id}` + `/api/progress/{id}/status`) instead of reading an id off the response, then rotates the passphrase and proves the rotated-away one no longer unlocks**; +2 in §12 "Cache mover history": a stubbed `partial` run renders its status badge, both share names and the failure reason, and a run without per-share rows still renders; 3.2 now also rejects `min_free_percent: 0` and 3.2b pins "an empty `cache_pool` clears the designation"; `gotoDesktop` gained the shared `dismissWhatsNew` helper — without it the once-per-version "What's New" overlay swallowed the first dock click of every fresh run) — the "Virtual disks" tab is covered (nav + count of 6 tabs); **34/34 green 2026-09-07**; no listing/destruction of a real virtual disk; **+2026-09-12: Appliance design migration — `PageLayout` (6 tabs), Tailwind-on-tokens cards, `Modal`/`Toggle`/`Alert` kept, selectors `data-testid="storage-*"`, zero scoped CSS**; **+2026-11-05 (P1-11): 14.6 and 14.7 mock one mdadm array and its level plan — the backup checkbox is required before the action enables and the exact `{target_level, backup_confirmed:true}` payload is sent; an array with no allowed conversion shows its reasons and cannot submit**; **+2026-11-05 (P1-13): 14.8 mocks a legacy Btrfs pool and proves the migration is only posted after the typed pool name; 14.9 mocks a migrated pool + snapshot list and proves the rollback payload `{snapshot, confirm:true}` is only sent after the typed snapshot name** |
-| 10 | RAID | [x] 2026-07-13 (+09-05 creation-only re-scope; **+09-07 layout redesign via `impeccable` — 3-step wizard re-skinned mono + `--hv-*` tokens, 3-dot stepper, per-level disk diagram, touch targets; markup/CSS only; `svelte-check`/`vite`/`cargo` OK; verified live step 1**; **+2026-09-07 real test on 6 loop devices: end-to-end mdadm + native Btrfs + ZFS creation/scrub/destruction via the API; 4 bugs fixed — non-`sudo` `mount`/`umount`/`blkid` in `disk.rs`, argument order `zpool create` (name before the vdev type → all ZFS creation failed), and the wrong disk count / mount point in `scan_pools` for mdadm+ZFS**; **+2026-10-19: `get_available_devices` was broken — `in_use = role != "Available"` against a role string `detect_disk_role` can never produce, every device reported `inUse: true` and the wizard's step 2 was permanently empty (verified live against this machine's disks via a compiled probe); rewritten facts-based (`gather_device_facts` + pure `facts_indicate_in_use`): partitions / filesystem signature / mount points / mdadm superblock / ZFS / Btrfs membership / system disk (whose raw `df /` path is now matched symmetrically — the old trailing-digit trim never matched a partition of an nvme system disk); the same gate moved into `handle_raid_create` as `validate_pool_devices` so a hand-built admin request can no longer `mdadm --create --run` over a mounted/system disk**) | [x] `disk.rs` (**72** — create_raid validation + `parse_size` + `is_pseudo_disk_name` (`zram*`/`ram*`/`mtdblock*`) + `read_sysfs_mmc_identity_from` (`mmcblk*` SD/eMMC sysfs model lookup), **+2026-10-19: +5 `facts_indicate_in_use` (all-clear = free; each of the 7 signals disqualifies), `same_device`/`is_same_disk` (partition-vs-disk: `sda1` of `sda`, `nvme0n1p2` of `nvme0n1`, lookalikes `sdaa`/`nvme1n1` rejected), `in_use_reason`**; **+2026-10-19 (20 points): +8 — `validate_virtual_disk_request` (baseline request accepted; unknown filesystem; spares don't count toward the level minimum; spares/missing refused on native ZFS/Btrfs; degraded-create bounds = level's missing budget and exact-minimum layouts; uneven raid10 refused on mdadm and ZFS), `friendly_tool_error` (known stderr patterns mapped to sentences, empty stderr, last error line kept), `SubProgress` (0-100 window mapped into the parent job; the 6 `create_raid` tests now drive the `MdadmRaidRequest` signature)**; **+2026-10-23 (ROADMAP 7.3): +9 — the pure halves of `delete_raid`'s unmount gate: `mount_targets_matching` (the kernel-node spelling `/dev/md127` vs the `/dev/md/<name>` symlink the caller passes, a literal device match, the `UUID=…` resolver, unrelated filesystems ignored, an octal-escaped mount point) and `not_mounted_error` (only the "nothing was mounted" wording is tolerated — a busy or failed unmount must abort the teardown), plus `unescape_mount_field` (`\040`/`\011`/`\012` decoded, plain and broken escapes left alone) — 25 → 34**; **+2026-10-23 (ROADMAP 7.4): +8 — `is_removable_transport` no longer treats `ata`/`sata`/`scsi`/`nvme` as removable (every internal disk was listed as removable media), `lsblk -P` parsing keeps a label containing a space and reports an unmounted/unlabelled device's empty fields as empty, `parse_smart_attribute` reads the standard row, survives a two-token attribute name (the `parts[9]` regression that read WHEN_FAILED as RAW_VALUE) and ignores header/note lines, and `parse_smart_polling_minutes` picks the Short/Extended/Conveyance duration instead of always returning the Short one, and a RAW_VALUE carrying a `(Min/Max 20/45)` suffix still reads its number — 34 → 42**; **+2026-10-23 (ROADMAP 8): +21 — the create path's safety contract, all pure: `parse_mdadm_detail` (standard body; a `removed`/`missing` slot never becomes a member; no `Name :` line → `None`), `plan_teardown` ×6 (wipes only the intersection of request × current members; foreign UUID; renamed node; unknown identity → stop-without-wipe; array already gone; label fallback when no UUID was printed), `wipe_targets` (basename match, a by-id path stays untouched), `classify_array_state` (`readonly`/`read-write` usable, `clear` = no array), `resync_percent` (only for a running resync, never above 100 %), four `wait_for_array_state` cases against a temporary sysfs (becomes `active`; resync percent mapped into the 10-40 band; `clear` fails fast instead of polling the deadline; a silent kernel times out instead of continuing), `run_timed` (fast command; a hung command is killed at the deadline), the single degraded-create policy table + its refusal wording, and a test proving the API gate and the job return the same refusal, plus three `zfs_create_args` cases pinning the argv that once broke ZFS creation live (pool name before the vdev type, **no `-f`**, one `mirror` group per pair for raid10, bare names expanded to `/dev/…`) — 42 → 66**; **+2026-11-05 (P1-9): +4 — ZFS `spare` group accepted, Btrfs spare refused with the alternative named, raidz3 ZFS-only + four-member minimum, and the argv maps `raidz3` and appends one trailing `spare` group (raid10 mirrors included) — 72 → 76**); **+2026-11-05 (P1-11): +6 — the in-place level-change contract: the documented transition subset (0→5/10, 1→5, 5↔6), refusals with their reason (raid0→raid1 layout, raid0/raid1→raid6 two-step, raid10, already-current, unknown), target minimums (raid1 2→raid5 needs a third disk, raid5 3→raid6 needs four) and even-member RAID 10, the complete option list (every refusal explainable), the backup path confined under `DATA_DIRECTORY` and a hostile name stripped, and `mdadm --detail` parsing of level/count/reshape — 76 → 82**)  | [x] `raid_integration.rs` (6, +2026-09-07 — auth guards on the `/api/storage/raid*` endpoints **+ the new `POST /api/storage/virtual-disks/{name}/grow` (router + write-matrix entry, 2026-10-19)**: read = session, create/rebuild/grow = admin (the legacy `DELETE /api/storage/raid/{name}` left the matrix with the route on 2026-10-23 — destroy lives at `DELETE /api/storage/virtual-disks/{name}`, covered by `storage_integration.rs`); `require_admin` rejects **before** the handler body so `mdadm` is never reached; **+2026-10-23 (ROADMAP 8): +1 — the only creation-path assertion that runs without hardware: `POST /api/storage/raid` with a degraded raid0 and a degraded raid10 answers 400 naming the reason ("no redundancy" / "explicit layout") and starts no job, which also proves the refusal happens before the device gate**); **+2026-11-05 (P1-9): +3 — raidz3 on ext4/xfs/btrfs is a 400 naming "ZFS layout" and starts no job, a ZFS raidz3 + spare passes the shape gate and stops at the device gate, and Btrfs spares name the alternative**; **+2026-11-05 (P1-11): +1 — the level-change plan is `401` without a session, an unknown target (`raidz3`) and a missing `backup_confirmed` are refused `400` before any scan/command, the migrate route joined the admin write matrix, and the plan of a missing array is a clean `400`, never a `500`**; still no real creation/destruction (host required) | [x] `raid.spec.ts` (43 `test(` / **45 runtime**) — **35 passed / 8 skipped 2026-09-07**; real opt-in cycle `RAID_E2E_DEVICES` (create in RAID → see in Storage → destroy); **+2026-10-19: the disk-step tests (2.3/2.4/3.2/4.2/5.1/5.2/8.1) no longer skip silently — `requireFreeDisks` turns a skip into a hard failure on an opt-in run, because silent skipping is exactly what kept the "every disk inUse: true" bug green; +13.2 (the provided devices must appear as selectable step-2 rows in the UI) and +13.3 (once an array exists, its devices are reported `inUse: true` and a second create on them is refused 400 by the server-side gate)**; **+2026-10-19 (20 points): creation is a backend tracked job (POST answers `{job_id}` before the array exists) — 13.1/13.3 now poll `/api/storage/virtual-disks` for the new array (30 s ceiling) instead of racing the response; 14.2's fake-device rejection still hits the synchronous 400 gate before any job starts**; **+2026-09-12: Appliance design migration — `PageLayout` + 3-step wizard in Tailwind-on-tokens (stepper, disk diagrams, capacity, recap), selectors `data-testid="raid-*"`, zero scoped CSS**; **+2026-11-05 (P1-9): 2.1 now expects 6 levels including RAID Z3 (four-disk minimum), 14.4 refuses raidz3+ext4 and accepts a clean rejection for raidz3+zfs — 44 `test(` / 46 runtime** |
+| 7 | Groups | [x] 2026-11-21 (+07-13, 07-18, 07-21) — Playwright-MCP real-user pass on a scratch instance: system group listed read-only, search, create validation, sudo refusal in French, quota save, 390 px layout, live regions | [x] `groups.rs` (**9** — +4 on 2026-10-21: `normalize_member_list` trim/dedupe, blank-name rejection, the `MAX_GROUP_MEMBERS` (500) cap, empty list allowed) | [x] `groups_integration.rs` (**39** — **+2026-11-21**: `GET /users/{u}/groups` answers `200 []` for a HomeVault account with no Linux identity and stays `400` for an account with no row (split out of the old "user not found" assertion); the five privileged-op assertions pin the `503` capability contract (`assert_privileged_op_contract`) instead of the old flat `400`, and the user-groups fixture name is unique so a leftover host account cannot flip the expected status; **+2026-10-21**: a member that is not a HomeVault user is refused on create and on add-member (before any host command), a blank member name is refused, and `purge_group_references` drops all four display-name references (`hv_groups`, `transfer_quotas`, `resource_group_shares`, `share_permissions`); 34 before — **+2026-10-20: 8 rename/description/delete** (`PUT /groups/{name}`): no token, member caller refused, the admin group cannot be renamed (sudoers rule), a rename without sudo is a clean 400 and leaves the mirror untouched, description stored/updated/cleared through the mirror contract, and a rename moving the dependent rows (`hv_groups` name + `full_name`, `resource_group_shares.group_name` — old name empty, new name holds the grant, `gid`/description preserved)) | [x] `groups.spec.ts` (61 `test(` / 63 runtime — **+2026-09-23: 16.1 avatar contrast guard** (white initials ≥4.5:1 on the 6 stops of `$lib/utils/avatars.ts`, row tiles + detail); 60 before this addition to the grep, **63 at `--list`** (2 tests generated in a loop); recounted on 2026-09-14 via `grep -cE '^\s*test\('`, the file's method; incl. transfer quotas) ; **+2026-09-12: Appliance design migration — `PageLayout` (list rail / detail panel), `SectionCard`, `FormRow`, Tailwind-on-tokens, zero scoped CSS, selectors `data-testid="groups-*"`; the 860px breakpoint (stacking of the panels) is driven by `matchMedia` → `sidebarHidden`** |
+| 8 | Dashboard | [x] 2026-11-20 (+07-13, 07-15, 09-02) | [x] `handlers/dashboard.rs` (**40** — `format_uptime` (6) + **+2026-09-07** `format_bytes`, `parse_size` (incl. fraction + locale comma, **bug fixed**), `calculate_individual_disk_score`, `calculate_disk_summary`, `calculate_disk_score`; **+2026-10-23: 23 → 40, ROADMAP 15** — the 4 disk-score cases were rewritten for the reweighted SMART 40 / temp 20 / usage 40 scoring (the hardcoded `error_score = 10` is gone: a failed disk now scores 0, a perfect one 100) plus `test_individual_disk_score_has_no_unmeasured_component`, `health_status_for_score` (2 — the documented `healthy|warning|unhealthy` vocabulary, never `critical`), `mean_core_usage`, `snapshot_is_fresh` (the 30 s disk-health cache window, backwards clock included), 10 widget-validation cases (`validate_add_widget`: slug charset, over-long id, blank / over-long / control-char title, `size` matrix, grid position and span bounds) and 3 preference cases (`validate_widget_preference`: unsafe key, bounded panel offset)) ; **+2026-11-20 (Dashboard real-user pass)**: `src/utils/proc.rs` **+6** — `gpu_line_reports_the_device_name_not_the_pci_address` / `gpu_line_keeps_an_nvidia_dedicated_card_classification` / `gpu_line_without_a_class_suffix_is_kept_as_is` (the card used to print `00:02.0 VGA compatible controller [0300]: … [8086:3e92]`, the raw `lspci -nn -D` line, because the parser split on the first colon — i.e. inside the PCI address) and `sensor_tiles_carry_the_sensor_name_not_the_adapter` / `sensor_parser_keeps_motherboard_and_fan_readings_apart` / `sensor_parser_falls_back_to_the_adapter_without_a_name` (every sensor tile read "ISA adapter", the adapter header, instead of `Package id 0` / `Core 0`…; and `parse_fan_line` only matched a `1200RPM` shape `sensors` never prints, so fan speeds were always empty) | [x] `dashboard_integration.rs` (**19**, +2026-09-07 — auth split on the 15 read endpoints + widget-CRUD + widget-preferences, widget add/list/reorder/remove cycle, per-user preferences upsert + partitioning ; **+2026-10-23: 10 → 19, ROADMAP 15** — per-account scoping (a second account sees nothing, cannot delete or reorder the first one's tile, and may reuse the same id; a delete leaves the other account intact), every row is attributed to the session owner, a foreign / unknown id is `404` (not `403`), the field-validation matrix (unsafe and over-long id, blank / over-long title, bad and oversized `size`, row 0, col off the grid, span too large) leaves the table empty while a valid add still trims the title, reorder rejects a non-slug id and 65 ids and treats an empty list as a `200` no-op, the 64-tile cap is per account, an **expired** session on widget-preferences is `401` **and writes no row**, a bogus token is `401` on both methods, `/dashboard/widget/memory` reports self-consistent `/proc/meminfo` numbers, and an unknown widget id is `404` instead of `200` with a placeholder type) | [x] `dashboard.spec.ts` (**52 runtime / 49 `test(`**, 12 categories — **+2026-11-20 (same day, 2nd pass): 52 runtime / 49 `test(`** — the silent-failure class the Docker pass exposed was found here too: the API resolves `{success:false}`, so the loaders' `catch` never ran and a 500 on `/dashboard/server-details` or `/docker/containers` produced zeroed cards / a false "no app" state. New **2.11** (usage card shows `dashboard-usage-error`, never the empty state) and **11.4** (server-details 500 → `data-testid="dashboard-error"` with the reason, no raw key); the error band gained `role="alert"` and moved onto the `--hv-error-*` tokens. Previously, same day: **3.7** Escape, an outside click and the arrow keys drive the app action menu, and closing it resumes the poll it froze; **3.8** a refused restart/stop/uninstall surfaces the `role="alert"` band (the API resolves `{success:false}` instead of throwing, so the old code showed nothing); **2.7 / 3.4 / 3.5 no longer skip on a false negative** — they counted rows before the card's first poll landed and reported "no running app on this host" on a host running nine, so they now wait for the card's list-or-empty state first — recounted on 2026-10-23 with `npx playwright test --list --project=firefox` **and** the file's `grep -cE '^\s*test\('`, the two differing by the §5 responsive loop ; **+2026-10-23 (ROADMAP 15): 2.8** the health hint follows the real `data-health-status` instead of the constant "ok" text, **2.9** the SMART footer prints the healthy/total count and never the literal "last test 2", **2.10** no fabricated `UP TO DATE` badge, **3.6** a hidden tab issues no `server-details` request for a full interval and refreshes on `visibilitychange`, **4.6** a throwaway non-admin sees the admin-only notice instead of the app-usage card and makes no `/docker/containers` request. Previously 37 runtime tests, 12 categories — recounted on 2026-09-14 via `grep -cE '^\s*test\('`, the file's method; the entry said 39, an outdated number, and the "39/39 green" of 2026-09-07 therefore concerns an earlier state; **+2026-09-14: standardization of headers — 1.7 and 7.1 no longer expect the "Live" badge (decorative element removed with the subtitle) but verify `.hv-winhdr-title` alone, `.hv-winhdr-subtitle` and `[data-testid="dashboard-live"]` at `toHaveCount(0)`**; read-only, the screen has no mutating action) ; **+2026-09-12: Appliance design migration — `PageLayout`, 12-col bento-grid via Tailwind container queries, SVG (gauge/core/mem) kept, selectors `data-testid="dashboard-*"`, zero scoped CSS** |
+| 9 | Storage | [x] 2026-07-17 (+09-06 test suites + "Virtual disks" re-scope; +09-07 `impeccable` layout redesign; **+2026-09-07 real test: (a) list/scrub/destroy a real mdadm + ZFS virtual disk — `PoolService::scan_pools` fixed (device_count + mount_point + usage via `df`); (b) full LUKS cycle create/lock/unlock/delete on `/dev/loopN` + real `cryptsetup` — 2 frozen bugs fixed: `handle_encryption_create` did not validate `req.device` (now guarded on `get_available_devices` `!in_use`), `encryption::erase` left the LUKS header (+ `wipefs -a`)**) | [x] `pools.rs` (**38** — +3 on 2026-11-22: `parse_mdadm_examine_scan` takes the assembled UUIDs as well as the sysfs names and an assembled *named* array (`/dev/md/hvtest1` vs `/dev/md127`) is no longer offered as a foreign pool, the UUID comparison is case-insensitive, and `mdadm_health_label` reads the kernel's `degraded`/`array_state` view so a healthy native-metadata array stops reporting an empty health), `cache.rs` (**34** — +21 on 2026-10-22 (ROADMAP 2): `parse_df_space`/`sum_sizes`, `PoolMounts` resolution, `MoverResult::status`/`failed_shares`/`outcome_records`, and the whole data-movement path against real temp dirs with real `rsync`/`find`/`df` — a normal move, an empty share, an unmounted target, a failing share followed by a succeeding one (partial), and a destination too small for the payload (refused, nothing deleted, nothing written)), `cache_scheduler.rs` (**4** — the failed-run retry backoff), `encryption.rs` (**24** — +22 on 2026-10-23 (ROADMAP 9): the passphrase policy (`validate_passphrase`: 12 characters, no wordlist entry, not the label, four distinct characters), `change_key_stdin` (old + new twice, the three lines `luksChangeKey` prompts for), the erasure gate (`erase_gate` + `ReleaseBlocker`), the `/proc/self/mounts` parsing (`is_mounted_in`/`unescape_mount_field`, including the `\040` escapes and a sibling mount point that must not match), the fstab pure edits (`with_marked_entry`/`without_marked_entry`), and `run_timed` (a fast command returns its output, stdin is fed to the child, a hung command is killed at the deadline, a non-zero exit keeps the tool's own stderr) — 2 → 24), `handlers/encryption.rs` (**6** — new on 2026-10-23 (ROADMAP 9): the label and filesystem validators, the mount point derived from the label, and both branches of the unlock rollback message), `snapshots.rs` (**6** — +3 on 2026-10-22 (ROADMAP 5): the backend follows the pool's own type instead of the installed binaries, mdadm pools are resolved by the filesystem on top, and the `/proc/mounts` fstype lookup), `handlers/storage.rs` (**9** — `vd_name`, +2026-09-07; **+2026-10-23 (ROADMAP 7.2): +4 — `md_device_candidate` keeps a `/dev` path and expands a bare name, and `mdadm_check_command` runs `sudo mdadm --action check <dev>` with no `-c`/`bash`/`sh` argument, so an mdadm "Scrub" can never fall back to a shell**; the count was 3 in this entry while the file already held 5 `scrub_in_progress` cases), `handlers/cache.rs` (**12** — `validate_cron`/`validate_min_free_percent`/`validate_share_name`/`validate_target_pool`/`normalize_pool_field`) | [x] `storage_integration.rs` (**32**, +2026-09-07 ; **+2026-11-05 (P1-13): the Btrfs layout/rollback routes are in the auth matrix and one test proves the gates run before any mount/subvolume command**; **2026-10-22: `min_free_percent` is now 1–95, so the out-of-range test gained the `0` case**; **2026-10-23 (ROADMAP 9): the encryption write matrix gained `POST /api/encryption/volumes/{id}/passphrase` and every encryption passphrase moved to the 12-character policy — the short-passphrase test now names "at least 12 characters"**), `encryption_integration.rs` (**15** — new on 2026-10-23 (ROADMAP 9), in-memory SQLite + assembled router: the read/write auth split on every route including the new rotation one, the passphrase policy (11 characters, a wordlist entry, and a compliant payload that must get *past* the policy to the device gate), the duplicate-label gate, `DELETE` refusing to erase a volume it could not release **and keeping the metadata row** (the observable form of 9.2), `DELETE` still requiring confirmation, lock/unlock reporting a failure instead of success, the three rotation refusals (weak new passphrase, reuse of the current one, unknown volume) plus a clean failure on a missing device, and the list reporting a stored volume as `unlocked: false` — no real block device is touched, the opt-in E2E owns that), `cache_integration.rs` (**11** — 2026-10-22 (ROADMAP 2): auth split on every cache route, cron/min_free/target-pool rejections, `cache_pool: ""` clearing the designation, a failed run recorded and reported, the stale `running` row closed after a restart, the per-share history round-trip and the empty `shares: []` of a pre-052 run) — includes `GET/DELETE /api/storage/virtual-disks[/{name}]` + `/scrub` + **`POST /api/storage/virtual-disks/{name}/grow` (router + write-matrix entry, 2026-10-19)** (auth split) + `test_encryption_create_rejects_a_device_that_is_not_available` (guards `get_available_devices` before `cryptsetup`); still no real virtual disk / LUKS volume via integration; **+2026-10-10: auth guard strengthened on `POST /storage/disks/{name}/smart/test` — `require_auth` → `require_admin` (launches a real `smartctl -t` on the host) + trace in the event journal; read/write matrix extended to the 3 SMART endpoints** | [x] `storage.spec.ts` (**40 `test(` / 48 at `--list`**, 41 passed + 3 opt-in skipped on 2026-10-23 — **2026-10-23 (ROADMAP 9): 3.5 now pins the passphrase policy (the "12 characters" floor named, a wordlist entry refused, and a compliant payload reaching the device gate with no passphrase complaint) and 3.8 covers the new rotation route on an unknown volume; 13.1 follows the create job (`{job_id}` + `/api/progress/{id}/status`) instead of reading an id off the response, then rotates the passphrase and proves the rotated-away one no longer unlocks**; +2 in §12 "Cache mover history": a stubbed `partial` run renders its status badge, both share names and the failure reason, and a run without per-share rows still renders; 3.2 now also rejects `min_free_percent: 0` and 3.2b pins "an empty `cache_pool` clears the designation"; `gotoDesktop` gained the shared `dismissWhatsNew` helper — without it the once-per-version "What's New" overlay swallowed the first dock click of every fresh run) — the "Virtual disks" tab is covered (nav + count of 6 tabs); **34/34 green 2026-09-07**; no listing/destruction of a real virtual disk; **+2026-09-12: Appliance design migration — `PageLayout` (6 tabs), Tailwind-on-tokens cards, `Modal`/`Toggle`/`Alert` kept, selectors `data-testid="storage-*"`, zero scoped CSS**; **+2026-11-05 (P1-11): 14.6 and 14.7 mock one mdadm array and its level plan — the backup checkbox is required before the action enables and the exact `{target_level, backup_confirmed:true}` payload is sent; an array with no allowed conversion shows its reasons and cannot submit**; **+2026-11-05 (P1-13): 14.8 mocks a legacy Btrfs pool and proves the migration is only posted after the typed pool name; 14.9 mocks a migrated pool + snapshot list and proves the rollback payload `{snapshot, confirm:true}` is only sent after the typed snapshot name** |
+| 10 | RAID | [x] 2026-07-13 (+09-05 creation-only re-scope; **+09-07 layout redesign via `impeccable` — 3-step wizard re-skinned mono + `--hv-*` tokens, 3-dot stepper, per-level disk diagram, touch targets; markup/CSS only; `svelte-check`/`vite`/`cargo` OK; verified live step 1**; **+2026-09-07 real test on 6 loop devices: end-to-end mdadm + native Btrfs + ZFS creation/scrub/destruction via the API; 4 bugs fixed — non-`sudo` `mount`/`umount`/`blkid` in `disk.rs`, argument order `zpool create` (name before the vdev type → all ZFS creation failed), and the wrong disk count / mount point in `scan_pools` for mdadm+ZFS**; **+2026-10-19: `get_available_devices` was broken — `in_use = role != "Available"` against a role string `detect_disk_role` can never produce, every device reported `inUse: true` and the wizard's step 2 was permanently empty (verified live against this machine's disks via a compiled probe); rewritten facts-based (`gather_device_facts` + pure `facts_indicate_in_use`): partitions / filesystem signature / mount points / mdadm superblock / ZFS / Btrfs membership / system disk (whose raw `df /` path is now matched symmetrically — the old trailing-digit trim never matched a partition of an nvme system disk); the same gate moved into `handle_raid_create` as `validate_pool_devices` so a hand-built admin request can no longer `mdadm --create --run` over a mounted/system disk**) | [x] `disk.rs` (**72** — create_raid validation + `parse_size` + `is_pseudo_disk_name` (`zram*`/`ram*`/`mtdblock*`) + `read_sysfs_mmc_identity_from` (`mmcblk*` SD/eMMC sysfs model lookup), **+2026-10-19: +5 `facts_indicate_in_use` (all-clear = free; each of the 7 signals disqualifies), `same_device`/`is_same_disk` (partition-vs-disk: `sda1` of `sda`, `nvme0n1p2` of `nvme0n1`, lookalikes `sdaa`/`nvme1n1` rejected), `in_use_reason`**; **+2026-10-19 (20 points): +8 — `validate_virtual_disk_request` (baseline request accepted; unknown filesystem; spares don't count toward the level minimum; spares/missing refused on native ZFS/Btrfs; degraded-create bounds = level's missing budget and exact-minimum layouts; uneven raid10 refused on mdadm and ZFS), `friendly_tool_error` (known stderr patterns mapped to sentences, empty stderr, last error line kept), `SubProgress` (0-100 window mapped into the parent job; the 6 `create_raid` tests now drive the `MdadmRaidRequest` signature)**; **+2026-10-23 (ROADMAP 7.3): +9 — the pure halves of `delete_raid`'s unmount gate: `mount_targets_matching` (the kernel-node spelling `/dev/md127` vs the `/dev/md/<name>` symlink the caller passes, a literal device match, the `UUID=…` resolver, unrelated filesystems ignored, an octal-escaped mount point) and `not_mounted_error` (only the "nothing was mounted" wording is tolerated — a busy or failed unmount must abort the teardown), plus `unescape_mount_field` (`\040`/`\011`/`\012` decoded, plain and broken escapes left alone) — 25 → 34**; **+2026-10-23 (ROADMAP 7.4): +8 — `is_removable_transport` no longer treats `ata`/`sata`/`scsi`/`nvme` as removable (every internal disk was listed as removable media), `lsblk -P` parsing keeps a label containing a space and reports an unmounted/unlabelled device's empty fields as empty, `parse_smart_attribute` reads the standard row, survives a two-token attribute name (the `parts[9]` regression that read WHEN_FAILED as RAW_VALUE) and ignores header/note lines, and `parse_smart_polling_minutes` picks the Short/Extended/Conveyance duration instead of always returning the Short one, and a RAW_VALUE carrying a `(Min/Max 20/45)` suffix still reads its number — 34 → 42**; **+2026-10-23 (ROADMAP 8): +21 — the create path's safety contract, all pure: `parse_mdadm_detail` (standard body; a `removed`/`missing` slot never becomes a member; no `Name :` line → `None`), `plan_teardown` ×6 (wipes only the intersection of request × current members; foreign UUID; renamed node; unknown identity → stop-without-wipe; array already gone; label fallback when no UUID was printed), `wipe_targets` (basename match, a by-id path stays untouched), `classify_array_state` (`readonly`/`read-write` usable, `clear` = no array), `resync_percent` (only for a running resync, never above 100 %), four `wait_for_array_state` cases against a temporary sysfs (becomes `active`; resync percent mapped into the 10-40 band; `clear` fails fast instead of polling the deadline; a silent kernel times out instead of continuing), `run_timed` (fast command; a hung command is killed at the deadline), the single degraded-create policy table + its refusal wording, and a test proving the API gate and the job return the same refusal, plus three `zfs_create_args` cases pinning the argv that once broke ZFS creation live (pool name before the vdev type, **no `-f`**, one `mirror` group per pair for raid10, bare names expanded to `/dev/…`) — 42 → 66**; **+2026-11-05 (P1-9): +4 — ZFS `spare` group accepted, Btrfs spare refused with the alternative named, raidz3 ZFS-only + four-member minimum, and the argv maps `raidz3` and appends one trailing `spare` group (raid10 mirrors included) — 72 → 76**); **+2026-11-05 (P1-11): +6 — the in-place level-change contract: the documented transition subset (0→5/10, 1→5, 5↔6), refusals with their reason (raid0→raid1 layout, raid0/raid1→raid6 two-step, raid10, already-current, unknown), target minimums (raid1 2→raid5 needs a third disk, raid5 3→raid6 needs four) and even-member RAID 10, the complete option list (every refusal explainable), the backup path confined under `DATA_DIRECTORY` and a hostile name stripped, and `mdadm --detail` parsing of level/count/reshape — 76 → 82**; **+2026-11-22: +2 — RAID 1 → RAID 5 is refused for any array that is not exactly two members (mdadm: "Can only convert a 2-device array to RAID5", verified live on 4.3 — the plan used to offer it for 3+ and the action failed after the backup box was ticked), and the option list proves both shapes — 82 → 84**)  | [x] `raid_integration.rs` (6, +2026-09-07 — auth guards on the `/api/storage/raid*` endpoints **+ the new `POST /api/storage/virtual-disks/{name}/grow` (router + write-matrix entry, 2026-10-19)**: read = session, create/rebuild/grow = admin (the legacy `DELETE /api/storage/raid/{name}` left the matrix with the route on 2026-10-23 — destroy lives at `DELETE /api/storage/virtual-disks/{name}`, covered by `storage_integration.rs`); `require_admin` rejects **before** the handler body so `mdadm` is never reached; **+2026-10-23 (ROADMAP 8): +1 — the only creation-path assertion that runs without hardware: `POST /api/storage/raid` with a degraded raid0 and a degraded raid10 answers 400 naming the reason ("no redundancy" / "explicit layout") and starts no job, which also proves the refusal happens before the device gate**); **+2026-11-05 (P1-9): +3 — raidz3 on ext4/xfs/btrfs is a 400 naming "ZFS layout" and starts no job, a ZFS raidz3 + spare passes the shape gate and stops at the device gate, and Btrfs spares name the alternative**; **+2026-11-05 (P1-11): +1 — the level-change plan is `401` without a session, an unknown target (`raidz3`) and a missing `backup_confirmed` are refused `400` before any scan/command, the migrate route joined the admin write matrix, and the plan of a missing array is a clean `400`, never a `500`**; still no real creation/destruction (host required) | [x] `raid.spec.ts` (43 `test(` / **45 runtime**) — **35 passed / 8 skipped 2026-09-07**; real opt-in cycle `RAID_E2E_DEVICES` (create in RAID → see in Storage → destroy); **+2026-10-19: the disk-step tests (2.3/2.4/3.2/4.2/5.1/5.2/8.1) no longer skip silently — `requireFreeDisks` turns a skip into a hard failure on an opt-in run, because silent skipping is exactly what kept the "every disk inUse: true" bug green; +13.2 (the provided devices must appear as selectable step-2 rows in the UI) and +13.3 (once an array exists, its devices are reported `inUse: true` and a second create on them is refused 400 by the server-side gate)**; **+2026-10-19 (20 points): creation is a backend tracked job (POST answers `{job_id}` before the array exists) — 13.1/13.3 now poll `/api/storage/virtual-disks` for the new array (30 s ceiling) instead of racing the response; 14.2's fake-device rejection still hits the synchronous 400 gate before any job starts**; **+2026-09-12: Appliance design migration — `PageLayout` + 3-step wizard in Tailwind-on-tokens (stepper, disk diagrams, capacity, recap), selectors `data-testid="raid-*"`, zero scoped CSS**; **+2026-11-05 (P1-9): 2.1 now expects 6 levels including RAID Z3 (four-disk minimum), 14.4 refuses raidz3+ext4 and accepts a clean rejection for raidz3+zfs — 44 `test(` / 46 runtime** |
 | 11 | Health | [x] 2026-07-16 (**+2026-09-07 complete test suites — the last screen without coverage**; **+2026-10-22 ROADMAP-1 pass — the 5 findings fixed, see the Summary addendum of that date**; **+2026-10-24: every host probe bounded (ROADMAP X.2) — see the 2026-10-24 addendum**; **+2026-10-31: Security Advisor card (QW-10 / DSM-18) added to the screen — see the 2026-10-31 addendum**) | [x] `src/health.rs` (**22**, +2026-09-07 — `determine_overall_status` precedence (incl. the empty case vacuously-`all()`), PascalCase serde of `HealthStatus` (the handler's lowercase mapping depends on it), `check_storage` Healthy/Warning depending on `DATA_DIRECTORY`, bounded `check_memory` %, `check_network_interfaces` always lists `lo`; **+2026-10-19: the aggregate became 9 checks** — `raid_arrays` degraded → Warning, failed/inactive → Error, nothing defined → Healthy, mdadm unavailable → Unknown; **+2026-10-22 ROADMAP-1: `run_all_checks`/`run_check` went async + self-offloading (`spawn_blocking` inside the service), so the DB-dependent tests moved to `health_integration.rs`** and the remaining 17 unit tests cover the pure contracts — `degrade` passes a check through / turns any `Err` into a well-formed `Unknown` slot ("Check unavailable: …", slot name kept), `run_system_check` rejects an unknown name, `link_is_up` operstate matrix (`up` is the only up-state, loopback special-cased, an unreadable operstate never counts as up), `check_network_interfaces` lists `lo` + carries `operstate` in every details entry, `parse_cgroup_unit` slice-path / non-service units / any slice depth, `service_names` adds the derived own unit without duplicates; **+2026-10-24: +5 deadlines (ROADMAP X.2)** — source guard, kill path, exit-as-data, missing tool, probe-budget ordering) + **`src/smart.rs` (2, 2026-10-22)** — the shared sudo-wrapped `smartctl` argv builder (`sudo smartctl <args> <device>`, std and tokio variants agree) + **`src/security_advisor.rs` (27, 2026-10-31, QW-10)** — every one of the 19 findings in both directions (clean box = 100 / nothing actionable; admins without 2FA, the default account name, a pending forced password change, HTTPS off, expired vs expiring vs valid certificate, a self-signed certificate as `info`, the `tls-*`/`firewall-rules`/`smb-*` checks correctly *skipped* when their premise is absent, a missing reachability rule as `fail`, guest access and SMB1 as `fail` vs signing as `warn`, world-writable shares, quotas as `info`, missing snapshots / config backup, the optional auto-block, an available update), the three design rules (an unreadable signal is never a `pass` and always says where to look; the score is the weighted percentage **floored**; a warning costs half a point; findings are worst-first and stable within a severity), the severity weights and ordering, and the four collection helpers (`is_default_account_name`, `allowed_ports` over the ufw `22/tcp` / `8080` / range / empty shapes, `mandatory_rules_present` for SSH + the web port, `smb_signing_required` on the exact directive) | [x] `health_integration.rs` (**16**, +2026-09-07 — `GET /api/health` **always responds 200** and reports the auth failure in the body (`success:false`, no `data`); valid **non-admin** session → `success:true`; **9** named checks (`EXPECTED_CHECKS` grew 8 → 9 with `raid_arrays`, 2026-10-19) + valid lowercase statuses + non-empty messages; `overall_status` = `status`; no leak of PascalCase status; aggregate consistent with its checks; `cpu_usage`/`memory_usage` ∈ 0..=100; never a 500; no credential/hash/token returned; **+2026-10-22 ROADMAP-1, 5 new**: the nine checks run **in order with `authentication` first** (the order test moved here, `test_all_checks_run_in_order_authentication_first`), every `run_check` arm dispatches against a real pool, `check_authentication` performs a **real account-table read** (`details.accounts` is an i64), and — via an `ALTER TABLE users RENAME TO users_parked` — one unreadable check **degrades to `unknown`** ("Check unavailable") while the other eight still run and the endpoint **still answers `success:true`** with all nine slots and a consistent aggregate; **+2026-10-24: +1 slow-probe (ROADMAP X.2)** — a shim `df` sleeping 250 ms is waited out, the endpoint still answers `200`) + **`security_advisor_integration.rs` (10, 2026-10-31, QW-10)** — the admin matrix on `GET /api/security/advisor` (`401` with no token, `401` with an unknown token, `403` for a signed-in non-admin), the complete report on a fresh box (score ≤ 100, `app_version`, RFC 3339 stamp, ≥ 10 findings, counts summing to `total`, findings sorted worst-first), every finding carrying a known severity + a title + evidence and a `fix` whenever it is actionable, the default-account-name finding present for `admin` and absent for `owner`, an admin without 2FA as `warn` **clearing to `pass` on the very next call** once the `user_2fa` row exists (the acceptance criterion — no restart, no cache), a plain member without 2FA **not** turning that check into a finding, the config-backup finding going `warn` → `pass` when a `.hvbak` lands in `data/config-backups/` and back to `warn` for a non-archive file, the unreadable-signal rule (no default `pass`), and a payload that contains no `argon2` / `totp_secret` / `password_hash` / `csrf` string. Each test runs on a **current-thread** runtime built inside a plain `#[test]` — the `ENV_LOCK` guard is not `Send`, so a `#[tokio::test]` body holding it across an `await` hangs the multi-threaded flavor; the sessions are inserted directly instead of going through Argon2 | [x] `health.spec.ts` (35 `test(` / 37 runtime tests, 12 categories — **36/36 green 2026-09-07**; read-only; +2026-09-08: manual Refresh button removed, auto revalidation on focus (`onAppVisible`); opening via the launcher + via the dock "Security" icon (`handleDockAppClick('health')`, historical mislabel, asserted); 8 cards; the global badge follows the worst check (read from the raw API); Refresh is GET-only without its own polling; 500/malformed payload → empty state, never a white window *—"empty state on failure" superseded on 2026-10-22, see 11.1 below*) ; **+2026-09-12: Appliance design migration — `PageLayout` + `EmptyState`, Tailwind-on-tokens, zero scoped CSS, selectors on `data-testid="health-*"`** ; **+2026-09-14: standardization of headers + moving a real reading** — 1.3 no longer expects a subtitle but `.hv-winhdr-title` alone + `.hv-winhdr-subtitle` `toHaveCount(0)`; the global status is no longer a header badge but the `data-testid="health-overall"` band at the top of the body, which keeps the former `data-testid="health-badge"`: 1.5 therefore verifies the band **and** the badge. The label goes through the renamed i18n key `health.overall_status` (ex-`health.subtitle`, now orphaned) — renaming rather than deletion to keep the parity of the 4 locales. Number of tests unchanged; **spec modified but NOT re-run** ; **+2026-10-22 ROADMAP-1: 11.1 rewritten — a failing payload now surfaces the explicit error state (`data-testid="health-error"`) with a Retry button (`health-retry`), never the empty state and never a blank window** (error state visible, retry visible, `health-empty`/`health-card`/`health-loading` = 0), and **new 11.3 — retrying against the real backend recovers** (unroute → click retry → 9 cards + the overall band back, error state gone). **Spec re-run green 2026-10-22: 37/37 on Firefox AND 37/37 on Chromium** against the rebuilt binary on a scratch server (`PORT=8099`, isolated `DATA_DIRECTORY`, `e2eadmin` seeded via `POST /api/auth/setup`) — including the two new/rewritten edge cases; **+2026-10-31 (QW-10): §13 Security Advisor, 10 tests** — the card renders above the checks with a real `role="progressbar"` score (0–100) in DOM order before the cards; the summary/score match the raw `/api/security/advisor` payload and every finding carries a known severity; actionable findings list their severity + fix + a deep-link button, or the card says there is nothing to fix; the full checklist is a closed native `<details>` that opens on click; "Re-check" issues one more request and never coexists with an error state; a failing call surfaces `advisor-error` and **drops the stale score** while the health cards stay; the DOM/storage/URL contain no credential; a deep link dispatches `hv-open-app` with `source: "security-advisor"` (and the Settings category when it targets Settings); the card holds no horizontal overflow at 360/768/1920 px; the deep-link button is keyboard-activatable. `health.spec.ts` goes 35 → **45 `test(`** (47 runtime) and the whole file is green: **47/47 on Firefox**, 2026-10-31, rebuilt binary on a scratch server (`PORT=8097`, isolated `DATA_DIRECTORY`, `e2eadmin` seeded via `POST /api/auth/setup`) |
 | 12 | Terminal | [x] 2026-07-13 (+ ~6 follow-ups up to 09-02, +09-06 Rust tests; **+2026-10-20: full suite re-run green against a production bundle — the four "pre-existing" failures were ornamental (see the addendum above); 81/81 on firefox AND chromium**) | [x] `handlers/terminal_pty.rs` (13 — `is_valid_tab_id`, `resolve_tab_id`, `generate_ticket`, `PtyManager` ticket cycle, `kill_session` purges the tickets, cleanup no-ops) | [x] `terminal_integration.rs` (10 — admin auth matrix on `/ticket` + `/close` + `/cwd` + `/ls`, tab id validation, `close_tab` no-op) | [x] `terminal.spec.ts` (**77 `test(` / 81 runtime tests**, recounted on 2026-09-17 via `npx playwright test tests/e2e/terminal/terminal.spec.ts --list --project=firefox` — 77 by `grep -cE '^\s*test\('`, the difference of 4 coming from the tests parameterized in a loop; the entry said 74 before 2026-09-16) ; **+2026-09-17: `terminal-tabs` no longer scrolls vertically (`overflow-y-hidden` — a lone `overflow-x: auto` computes `overflow-y` as `auto`, and the 1px that the `min-h-11` leaves under its content box was enough; test 2.9) and `terminal-body` paints the same background as the xterm theme (test 2.10 — the container had stayed in `#1e1e1e`, so the sub-cell remainder of the `FitAddon` painted a black band under the last line)** ; **+2026-09-12: Appliance design migration — `WindowHeader` header (and not `PageLayout`, the entry was wrong) + xterm tabs + infobar in Tailwind-on-tokens, selectors `data-testid="terminal-*"`, zero scoped CSS** ; **+2026-09-12: client completion (ghost text + clickable Tab popup, `section 19`)** ; **+2026-09-16: the tab strip leaves the `WindowHeader` — `terminal-tabs` is now a window content bar, between the header and `terminal-infobar` (new test 2.8: the strip is not a descendant of `.hv-winhdr` and its vertical order places it between the two bars); the header receives its `title`; 3.2/3.4/7.3/7.4 repaired (outdated selectors, **already red before**) ; sections 1/2/3/4/7/8/9/10/11/12/13/14/15/16/17/18 re-run on a fresh instance — all green except 4.2/10.3/19.1/19.2, **proven pre-existing by `git stash` of the modified file** (4.2 monospace family; 10.3 "< 80 requests" is an artifact of the Vite dev server, which serves non-bundled ES modules; 19.1/19.2 = completion popup, untouched area); **+2026-10-20: those four + 14.2 + 2.8 + 2.10 resolved/closed against a production bundle (`:8099` scratch server) — `dismissWhatsNew` helper added to the spec (the once-per-version modal intercepted the dock click), 2.10 repointed from `.xterm-viewport` (v5 surface, styled inline) to `.xterm-scrollable-element` (v6 surface, inline theme background — the refresh of 2026-10-19), 14.1's exact-count invariant relaxed to the survival invariants it was meant to test, 2.8 settles 400 ms before measuring. Full suite: 81/81 firefox, 81/81 chromium** |
-| 13 | System journal | [x] 2026-07-18 (**+2026-09-07 real test: `system`/`syslog`/`auth`/`kern` source via real `sudo journalctl`/`tail`, unit/priority/search filters OK; 1 major bug fixed — the auto-cleanup scheduler wiped the active application log at each startup → "app" source permanently empty**) | [x] `handlers/journal.rs` (**20** — `priority_text`, `is_app_log_filename`, `text_log_path` (whitelist / anti-traversal), `strip_target_prefix`, `parse_app_log_line` (timestamp+level+target / fallback), `seconds_to_iso`; **+2026-10-23 (ROADMAP 20)**: `source_kind` (the per-source privilege level — `app` session, `system`/`syslog`/`auth`/`kern`/`daemon` admin, anything else `None`), `scan_limit` (the search window is wider than the page, hard-capped at `MAX_SCAN_LINES`), `validate_unit_filter` (real systemd unit names only, 256-char ceiling, shell metacharacters refused), `clear_outcome` (a partial clear is reported as a failure, never as done), `run_timed` ×3 (fast command output, failing exit code + stderr preserved, a hung child killed at the deadline) and `read_file_tail` ×3 (whole file when it fits, the seek-cut first line dropped, an unreadable file is an error not an empty log)) + `src/journal_cleanup_scheduler.rs` (**4** — the module's first tests, on `plan_tick`: disabled, a baseline instead of cleaning a first run, the interval boundary, and a zero interval treated as one day) | [x] `journal_integration.rs` (**17** — auth split (read=session, `clear`+`cleanup-settings` PUT=admin), `/sources` filtered per role (`app` only for a non-admin, `app`+`system` for an admin), `app` source read **for real** from `DATA_DIRECTORY/logs` (parsing + `search` filter + empty), **+2026-10-23 (ROADMAP 20)**: a non-admin is **403** on every host source (`auth`/`system`/`syslog`/`kern`/`daemon`) while still reading `app`, an admin reaches `system` (never refused by the gate, never a 500), search reaches an entry older than the page (needle on line 150 of 300 with `limit=10`), `meta.scanned`/`meta.limit`/`meta.search_truncated` when the scan window fills and `search_truncated=false` without a search, an invalid unit filter → 400 naming the accepted characters, unknown source → clean 400 `{success:false}`, `clear` deletes only `homevault.log*`, default cleanup settings (on/90d) + round-trip + `interval_days≥1` clamp) | [x] `journal.spec.ts` (**30 `test(`** / 32 runtime tests, 15 categories — **28/28 green 2026-09-07**; read-only, never empties the real logs nor durably modifies the cleanup setting) ; **+2026-09-12: Appliance design migration — `PageLayout` (filter toolbar + status footer), priorities → tokens, selectors `data-testid="journal-*"`, zero scoped CSS** ; **+2026-09-14: standardization of headers — 1.2 no longer expects a subtitle but `.hv-winhdr-title` alone + `.hv-winhdr-subtitle` `toHaveCount(0)`; the real actions of the bar (auto-refresh, Clear, Cleanup settings) remain, only the decorative elements were removed. Number of tests unchanged; spec modified but NOT re-run** ; **+2026-10-23 (ROADMAP 20)**: 3.3 a bounded search says so (`meta.search_truncated` → `journal-search-truncated`, mocked route), 8.3 a failed read is an error + Retry and **never** the empty state (mocked `{success:false}`, then the real endpoint after Retry), 10.4 a non-admin session is 403 on `auth`/`system`/`syslog`, still reads `app`, gets `/sources = ["app"]`, and finds no "System Journal" tile in the launcher (created and deleted through `/api/users`). **Written, NOT executed** |
-| 14 | Network | [x] 2026-07-14 (+07-15 ; **+2026-09-07: reads re-verified live; frozen `src/network.rs` fixed — *mutation* `ip`/`dhclient` wrapped in `sudo` (`ip_sudo`), `/etc/resolv.conf` + `/proc/sys/net/ipv6/*` toggles via `sudo tee` (`write_as_root`), DNS only rewrites the `nameserver` lines (`build_resolv_conf`, keeps `search`/`options`)**; **+2026-10-20: config persistence implemented (the deliberate follow-up is closed) — see the addendum above**; **+2026-10-21: persisted config is applied, verified and rolled back in the same request (production-ready) — see the 2026-10-21 addendum**; **+2026-10-24: every host command bounded (ROADMAP X.2) — see the 2026-10-24 addendum**; the READ paths below stay untouched) | [x] `network.rs` (63 — +3 `build_resolv_conf`; **+2026-10-20: +11 persistence** — netplan yaml DHCP / merged v4+v6 / mirrored renderer / bare iface key, `netplan_renderer` last-declared-wins + unknown-ignored + empty-dir (tempdir-injected), file-name namespacing, ifupdown stanzas static/dhcp/inet6 auto|static|disabled; **+2026-10-21: +9 `check_live_state_matches`** — down interface, wrong/absent static v4, DHCP any-lease, missing v4 route, multi-default-route needle, static v6 address then route, no-v6-intent unverified; **+2026-10-24: +6 deadlines (ROADMAP X.2)** — source guard, kill path, exit-as-data, missing tool, deadline ordering, privilege-helper argv) | [x] `network_integration.rs` (24) | [x] `network.spec.ts` (48 `test(` / 50 runtime ; **2026-11-06: 46 passed / 4 conditionally skipped on Firefox AND Chromium** — the last seven reds are fixed) ; standardization note: 1.2 no longer expects a subtitle but `.hv-winhdr-title` alone (07-14 assumptions); selectors `data-testid="network-*"`, zero scoped CSS |
-| 15 | VPN | [x] 2026-07-16 | [x] `vpn.rs` (47 — **+2026-11-05 (P1-17): 13 on the imported WireGuard client — allowlist parser (fields, multi-peer route merge, hook/unknown/invalid-value refusals, missing sections), canonical render/round-trip, fixed kill-switch hooks, bounded interface naming, stored-interface validation, exact argv, rollback order, confined config path** ; **+2026-10-21**: 16 on the OpenVPN profile deny list, the log parsers (`Initialization Sequence Completed` marker, fatal/transport extraction, summary timestamp stripping); **+2026-10-24: +5 deadlines (ROADMAP X.2)** — source guard (incl. the detached daemon path), kill path, exit-as-data, missing tool, deadline ordering) | [x] `vpn_integration.rs` (34 — **+2026-11-05 (P1-17): 9 on WireGuard client import/list — 401/403, empty name, invalid config, `PostUp` refusal, empty list, 404 on start/stop/update/delete, id traversal** ; **+2026-10-21**: three 400 profile-content tests, admin-guarded) | [x] `vpn.spec.ts` (44 `test(` / 46 runtime) ; **+2026-11-05 (P1-17): +5 §15 — client tab + import modal fields, import-button gating, `.conf` upload population, invalid config 400, `PostUp` 400** ; **+2026-09-12: Appliance design migration — `PageLayout` (WireGuard/OpenVPN), selectors `data-testid="vpn-*"`, zero scoped CSS** ; **+2026-10-21: production-ready pass per `CLAUDE.md`'s dated addendum — verified OpenVPN start (start → verify → rollback), profile deny list + 409 overwrite guard, `spawn_blocking` in the OpenVPN handlers, `PublicIpCache`, connecting spinner (`vpn.connecting` ×4)** ; **+2026-10-24: every host command bounded (ROADMAP X.2) — see the 2026-10-24 addendum** |
-| 16 | Explorer | [x] 2026-07-14 (+07-17, +09-06: **5 robustness bugs fixed** + 8 Explorer-extra features; compiled & tested **2026-09-07**) ; **+2026-10-13 (b): Rewind (per-file ZFS snapshot timeline), server-side recents, fuzzy search, marquee-select, virtualized listing, internal drag & drop, SMB/network discovery, ext4/exfat formatting** | [x] **+2026-10-31 (QW-13 — transfer visibility): `checksum.rs` (16 — the three algorithms against their known vectors for `""`/`"abc"`, the parse matrix incl. `md5`/`crc32` refused, `hex_len`, a cumulative progress callback, `NotAFile` vs `Io`, `digests_match` case/whitespace, a `false` from the per-block callback stopping the run with no digest, the bounded `JobOutcomeStore` TTL + eviction + a clock that went backwards); `transfer_history.rs` (11 — slug round-trips, strict parses, filters that refuse an unknown value instead of unfiltering, limit clamping, the hourly prune guard, the 90-day cutoff, the builder); `upload_session.rs` (5 — idle-based expiry, a backwards clock, progress clamped to 100, ETA from the last chunk); `handlers/transfers.rs` (5 — `zone_for_kind` per kind and `None` for a non-Explorer job, `is_live` incl. the 60 s failure grace and a backwards clock, the message label); `sse::progress` +8 (TransferDetail on the event/snapshot, `SpeedTracker`: two samples before a rate, the window slope not the run average, pruning, a backwards counter, ETA rounding, the wire field names); `handlers::activity` +2 (the structured detail and the aria2 counters carried as fields)** ; `browser.rs` (**45** — **+2026-10-29 (instant copy): +19 in the new `browser::reflink` submodule — the cascade's method/byte contract (`clone` when the filesystem shares extents, `kernel_copy` when `FICLONE` is refused and the range copy fills the placeholder, `stream` under `mode=off`, an empty file, a missing source as a real error, "never claims a clone it did not get"), `CopyMethod` slugs/ranks/instantness, `CopyStats` (one counter per rank, `slowest` = the fold, `all_instant` only when every file was shared), `summarize_methods`, `InstantCopyMode` (lenient stored parse vs strict request parse), `is_unsupported_errno` (EXDEV/EOPNOTSUPP/ENOTTY/EINVAL/EBADF fall back, EIO/ENOSPC/EPERM do not), `/proc/self/mounts` parsing (octal escapes, longest-prefix mount, a sibling path not confused, btrfs yes / xfs only with `reflink=1` / ZFS never claimed), and `describe_mounts` (dedupe, `/` fallback)** ; 26 — **+2026-10-29 (trash retention): +9 `trash_policy_tests` — default 30 d / 10 GiB bounds, "keep everything" policy, age-only, size-cap oldest-first, age+size combined without double-purging, an unparsable `DeletionDate` never aged out, recursive `path_size`, `purge_trash` reports purged/bytes, missing-root no-op** ; 17 — +6 collision-strategy on 2026-09-07, +1 on 2026-09-13: `copy_dir_all_tracked` records only the created paths ; **+4 on 2026-10-13 (b): `fuzzy_score` — exact/prefix, non-contiguous subsequence, rejection of non-subsequence/empty, contiguous-and-short preference** ; **+2026-10-24 (ROADMAP X.2): 16 → 17 — `test_every_subprocess_carries_a_deadline`, the source guard that keeps `zip`/`tar`/`df` under `run_timed`**), `config/explorer_config.rs` (**9** — +5 on 2026-10-24 (ROADMAP 10.5): a new file comes back under its resolved parent with no `..`; a symlink leaf pointing outside the roots is refused; one inside resolves to its target; a `.`/`..` leaf is refused; the relative branch), `handlers/explorer.rs` (**52** — **+2 on 2026-10-30 (admin-delete scratch exemption): `is_under_temp_root` matches the OS scratch areas and never a string sibling like `/tmpfoo`, and it rejects `/etc`, `/`, `/usr/local` and `/home`** ; 50 — **+4 on 2026-10-29 (instant copy): the tracked-job summary says "instantly" only when the slowest method of the whole tree is instant, the same summary says "N cloned, M copied" for a mixed tree and never the word "instant", a kernel copy is never called instant, and the request/stored parsers differ (strict rejects `on`-style typos while a stored row falls back to the default)** ; 46 — +8 on 2026-10-24 (ROADMAP 10.5/10.6): the admin branch normalises but does not confine, unusable shapes, an existing symlink resolves, a chunk from a 3-frame stream, an over-cap chunk rolls the file back, an empty stream writes nothing, the route cap stays below the router limit; 38 — +5 on 2026-09-07: `kind_for_root`, `resolve_dest`; +5 on 2026-09-13: `parse_range` — absent/suffix/clamping/416/malformed ; **+2026-10-13 (b): `smbtree` + Avahi/mDNS parsers and the `ext4`/`exfat` allow-list** ; **+16 on 2026-10-22 (ROADMAP 10): member-name/link-target validators, tar/zip/7z listing parses, the staging-confinement walker and the staged merge/replace semantics — 17 → 33** ; **+2026-10-24 (ROADMAP X.1/X.2): 34 → 38 — `path_exists`/`path_is_file`/`path_is_dir` on a file, a directory and a missing path, the module deadline ordering, and two source guards: no blocking token inside an `async fn` outside a `spawn_blocking` closure, and no `.output()`/`.spawn()`/`.status()` in production code**), `media_ticket.rs` (5, 2026-09-13), `sse/file_watcher.rs` (**4** — 2026-10-22 (ROADMAP 10): the watch ticket is bound to (user, path) incl. prefix-sibling refusal, redeemable after refused attempts, single-use, unknown/empty), `trash.rs` (**6**, 2026-10-29 — `root_for` prefers the containing allowed root / first match / falls back outside every root; `roots_from` covers roots + the app fallback for admins, adds SMB share recycle folders for everyone, dedups a share under a root), `trash_scheduler.rs` (**4**, 2026-10-29 — a 0/0 policy skips with no baseline, the first run records a baseline, due exactly at the cadence boundary, a size-only policy still runs) | [x] `explorer_integration.rs` (**98** — **+16 on 2026-10-31 (QW-13): checksum inline digest against the known SHA-256 of `abc`, every algorithm (SHA-512 length, BLAKE3 vector), `md5` refused with a `400` naming it, `compare_with` match and mismatch, an `async` job whose digest is read back from `/checksum/result`, an outside-root subject **and** comparison path refused, no session = `401`; a copy recorded in the history with bytes/method/status, the owner-or-admin scoping (a member never sees another user's row, an admin sees every row), an unknown filter refused, `has_more` paging; the active transfers endpoint (`401` without a session, an open upload listed with its declared size and badge then gone after the tray cancels it); and the HV-UX-03 durability path — a session row inserted straight into the database (what a restart leaves behind) accepts the next chunk at the stored offset and completes, an orphan row whose temp file is gone is swept instead of answered, and the per-user cap counts durable rows** ; 82 — **+1 on 2026-10-30 (admin-delete scratch exemption): `test_admin_delete_allows_scratch_outside_roots_only` — a `mkdir`→`delete` round-trip outside the PathGuard root now succeeds, a non-scratch path outside the roots stays refused, and the browsing-root refusal still wins** ; 81 — **+6 on 2026-10-29 (instant copy): a single-file copy reports its strategy and an `instant` flag consistent with it (`instant` iff `clone`/`kernel_clone`), the reply's byte count matches, `mode=off` forces `stream`, a directory copy still returns a tracked job under both modes, `GET` is readable by any signed-in user while `PUT` is admin-only, an unknown mode is refused with nothing stored, and a same-filesystem move reports `method: null` because an atomic rename copied nothing** ; **75** — **+5 on 2026-10-29 (trash retention): policy defaults readable by any signed-in user, `PUT` refused for a non-admin, an admin saves and reads it back (`0` preserved as "off"), `purge-now` refused for a non-admin, and `purge-now` is a clean no-op under a 0/0 policy** ; **70** — **+5 on 2026-10-24 (ROADMAP 10.5/10.6): a streamed multi-frame chunk lands byte for byte and completes, a chunk past the declared size is `413` without moving the offset (and the session still completes with the accepted bytes), an admin `..` path lists the resolved directory, an admin path outside the added roots still works, a non-admin traversal is still `400`** ; 65 — **+1 on 2026-10-24 (ROADMAP X.1): `test_disk_scan_does_not_block_the_runtime` — a shim `lsblk` sleeping 2 s on `PATH`, and a second request that must be served before the scan returns on the single-threaded test runtime** ; **+6 on 2026-10-13 (b): `/explorer/recents` list/touch/clear, `/explorer/history`, `/explorer/network-discovery`, `/explorer/format` (auth split + `fstype` allow-list + non-available device refused)**. **+9 on 2026-10-22 (ROADMAP 10): traversal tar + traversal zip + symlink zip refused with nothing extracted (evil archives crafted with `python3` — GNU tar sanitises member names on the way in), `.gz` streaming round-trip, admin delete confined (`refuses the root`, `inside-root` still ok), watch ticket bound/single-use and streaming, upload ownership end-to-end, per-user cap, compress dash-name regression**; +11 on 2026-09-07 — `/roots` (roots + `kind`), `/save` (write/overwrite/outside-root/folder/giant payload), `/eject` (admin only + refusal of a non-mount-point), `/snapshots` (empty outside ZFS), favorites (add/list/remove), `?strategy=keep_both\|skip` on `/copy`) ; **+9 on 2026-09-13 — transfers v2: `Range` (206/416/suffix), `X-Content-Sha256` digest, download ticket (single-use, without session), thumbnail ticket (multi-use, without session), resumable upload (chunks round-trip → complete, offset mismatch 409, abort without debris), outside-root rename refused, admin-only delete — **49/49 green 2026-09-13** ; **+2026-09-12: `share_links_integration.rs` (12 — auth matrix, create/list, refusal of folder/missing file/invalid mode, non-admin `PathGuard` guard, public download + unknown/revoked/expired token, `signed_in` without/with session, owner-only + admin revoke, `/share/{token}` reachable via the real `create_app` router)** ; **+2026-09-13: `share_links_integration.rs` (12) — `Range` on `/share/{token}`** | [x] `explorer.spec.ts` (**78 runtime tests / 76 `test(` at the grep** — **+2026-10-31 (QW-13): section 18, 7 tests — 18.1 the tray opens from the toolbar with three zones, `aria-pressed` state and the empty state, 18.2 an open chunked upload is listed with `1 KB / 2 KB` and a cancel that removes it server-side with no partial file left, 18.3 a finished copy appears in the history section with its destination and method, 18.4 the checksum endpoint returns SHA-256("abc"), compares two files (match and mismatch), refuses MD5, 18.5 a non-admin is refused on a private path and an anonymous call is `401`, 18.6 keyboard open (Enter) + Space on a zone + Escape closing with focus restored to the toolbar button, 18.7 no horizontal overflow at 360/768/1920 px. **Written, not run yet** — 71 runtime tests / 69 `test(` at the grep** — the two extra come from a responsive loop; `npx playwright test tests/e2e/explorer/explorer.spec.ts --list --project=firefox` = 71 on 2026-10-29. **+2026-10-29 (instant copy): section 17, 5 tests — 17.1 a copy reports its strategy and the byte length is exact, and `instant` matches both the slug and the server's own mount evidence (never a hardcoded clone claim, so the test holds on ext4 and on Btrfs), 17.2 `mode=off` forces `stream` and restores the policy afterwards, 17.3 the admin toolbar opens the policy modal, both radios and the mounts list render, and each choice is persisted server-side, 17.4 an unknown mode is refused with nothing stored and a non-admin `PUT` is `403`, 17.5 a same-filesystem move reports `method: null`. The section runs against a live seeded server and was **run live on 2026-10-30: 17.1–17.5 all pass** (Firefox, scratch instance `:8099`); that run found and fixed the policy modal's design-system leak (global `input` styles sizing `<input type="radio">` to full width → 1246 px dialog with the option text one word per line) and the `openWork` stale-favorite accumulation, both recorded in the QW-03 section below** ; **62 `test(` before — **+2026-10-29 (trash retention): 4.5 the admin-only retention panel (collapsed → expand, 4 age options, reads the real policy), 10.1 now pins `/explorer/trash/policy` on the no-token matrix, 10.7 a non-admin reads the policy (200) but its `PUT` is refused — **all three green live 2026-10-30** (Firefox, scratch `:8099`)** ; **64 at `--list` on 2026-09-24** — +8.5 "Space activates a focused folder row, not just Enter" (W18), written but **not executed**) — **49/49 green 2026-09-07** ; **+2026-09-12: Appliance design migration — `PageLayout` (locations sidebar + breadcrumb + list/grid view + trash), selectors `data-testid="explorer-*"`, zero scoped CSS** + **section 15 "Explorer extras" added on 2026-09-08 (9 tests, 3 isolated runs `-g "15"` green on a fresh server)**: inline editor (the modal exposes Edit → pre-filled textarea), `POST /api/explorer/save` (writes / overwrites / rejects > 5 MiB), favorites (toolbar star ⇄ sidebar ⇄ server, opening from a new window), collision strategies `skip`/`keep_both`/`overwrite` on `/copy` and `/move` (via in-page `fetch`), Snapshots menu ("no snapshot" outside ZFS + endpoint), `/eject` (admin only + refusal of a non-mount-point), "Share this folder" hand-off → the Shares app opens with the pre-filled form. `apiDownloadLen` goes to `cache: 'no-store'` (the only change of a shared helper). **+2026-09-12: section 16 — link sharing (create → anonymous public GET → revoke → 401/400), `signed_in` link (anonymous 401 / session header 200), editor close guard (unsaved changes → confirm "Discard/Save")**. **+2026-09-13: standardization — sidebar refactored onto `WindowSidebarItem`/`WindowSidebarSection` (`.disk-btn`/`.disk-name` kept as test hooks), **icon-rail collapse** (`sidebarCollapseable` + `bind:sidebarCollapsed` → 64px rail instead of disappearing), status footer via `WindowFooter mode="status"` (folder summary + total size + live selection) + **drop of an OS file onto a sidebar destination (root/favorite/mounted disk → upload in place, `is-drop-active` ring)** ; tests **1.6** (collapse ⇄ expanded: `hv-winsidebar--collapsed` class, hidden labels, tooltips, width) and **1.7** (status footer + selection counter) added** ; **the same status footer (Puter `explorer-footer` pattern) is generalized to the data screens: `Syncthing` (folders/devices/connected), `Storage` (disks/virtual/partitions/removable), `Shares` (accounts per protocol), `Downloader` (active/completed), `Network` (interfaces/links/IP)**.** **+2026-09-13 (transfers v2, to re-run live)** : download via ticket → anchor (no more `fetch`→`blob`), thumbnails authenticated by directory ticket (no more `?token=`), resumable chunked upload. **Not covered**: navigation *inside* a real ZFS snapshot (host required). **Pre-existing flakiness/stale locators**: `navigateTo`/`currentPath` rely on `.bc-item` (class absent from the current breadcrumb → intermittent sections 2/3/6/8/10/11) and 1.3/1.4 use obsolete selectors (nested `[data-testid="explorer-page"]`, `…"]2`). Re-run on a fresh server or with `-g`. **+2026-10-30: the whole file is green — 71/71 on Firefox against a live seeded server — and two of the reds were fixed at the cause: 13.1 by the admin-delete scratch exemption (see the QW-03 section), and 1.6, which sampled `boundingBox()` on the first frame of a 180 ms `transition: width` and intermittently read 72 px (both width assertions now `expect.poll`).** |
-| 17 | Shares/Protocols | [x] 2026-07-13 (+07-18 real SFTP ; **+2026-10-21 production-ready pass: config-injection validators on every share field (name/comment/path/NFS options/SMB global/FTP banner), `/etc/exports` rewritten through one parser+generator (durable `# homevault-nfs-disabled:` toggle, line-exact delete/update, 400 on ambiguous basenames), all service calls on `spawn_blocking` with 30 s/120 s timeouts (the outer timeout stops waiting but does not kill the child — the child itself is bounded since ROADMAP X.2, 2026-10-24); every mutation now reports a refused call through `notifyError` (ROADMAP X.3, 2026-10-24)** ; **+2026-09-07 end-to-end real test: real SMB share create/toggle/update/delete + service start/stop ; SFTP key → Linux account + group, `setfacl` ACL grant on the root dir, `rebuild_jails` → bind-mount + `/etc/fstab`, revoke, `purge_user`. 5 bugs fixed — SMB toggle no-op on the last section of `smb.conf`, writing `/etc/homevault/*.json` without `sudo`, all `setfacl` without `sudo`, revoke that left the default ACL, `set key` that did `useradd` for a nonexistent name**) | [x] `permissions.rs` (10), `shares.rs` (**41** — **+4 on 2026-10-29 (SMB recycle): the block targets the Explorer trash folder, enabling twice is idempotent, disabling removes the block and keeps every directive, a hand-added `veto files` survives the round-trip** ; +22 on 2026-10-21: the six validators' accept/reject matrices, `/etc/exports` line + disabled-tag round-trips, the SMB section shape; **+2026-10-24: +5 deadlines (ROADMAP X.2)** — source guard, kill path, exit-as-data, missing tool, deadline ordering), `sftp.rs` (**9** — +3 on 2026-10-21: `/etc/fstab` column/line injection, path-fragment usernames) | [x] `shares_integration.rs` (**28** — **+2 on 2026-10-29 (SMB recycle): the recycle map is a name→bool object, a forged `..` share name is a clean 4xx before any write** ; +6 on 2026-10-21: name/comment/path/NFS-option injection, multiline SMB global config, FTP banner + port shape, all 400 before any `sudo`) | [x] `shares.spec.ts` (53 `test(` / 55 runtime ; **+2026-10-29 (SMB recycle): 3.8 a forged `..` share name is refused (400, not 500), 4.8 the SMB tab shows one recycle row per SMB share — written, not re-run live this pass** ; **+2026-10-24: 15.1/15.2 — a mocked refused share delete / SMB config save shows the server reason in a `[data-sonner-toast][data-type="error"]` (ROADMAP X.3)**) ; **+2026-09-14: standardization of headers — 1.2 no longer expects a subtitle but `.hv-winhdr-title` alone + `.hv-winhdr-subtitle` `toHaveCount(0)`; the recap "%total% shares · %active% active" (`shares.summary`) disappeared with the subtitle — the protocol tabs remain. Number of tests unchanged; spec modified but NOT re-run** ; **+2026-09-12: Appliance design migration — `PageLayout` + protocol tabs, `SectionCard`-like forms, `PathField`/`Toggle`/`Modal` kept, selectors `data-testid="shares-*"` (modal → `[data-slot="dialog-content"]`), zero scoped CSS** |
-| 18 | Cloud Sync (rclone) | [x] 2026-07-14 (+09-06 test suites, +10-23 ROADMAP 16) | [x] `handlers/rclone.rs` (**44** — +1 on 2026-10-26: `rclone_command()` passes `--config <rclone_config_path()>` explicitly to subprocesses (`mount`, `sync`, `copy`, `listremotes`) so subprocesses resolve the same configuration file as the backend ; +4 on 2026-10-24 (ROADMAP 16.4): the scheduler loop exists and is spawned at startup, the run core returns a plain `SyncOutcome` (so the scheduler can call it), one job cannot run twice at once (`JobRunGuard`), and a saved job replays as a non-destructive sync ; 39 — `build_rclone_path`, `get_provider_description`, `rclone.conf` parser, `MountRequest` defaults; **+2026-10-12**: 3 on `rclone_config_path()` — honours a non-empty `RCLONE_CONFIG`, ignores an empty one, falls back to the default when none exists — and 1 proving the parser and the handlers resolve the same file) ; **+2026-10-23 (ROADMAP 16), 24 new**: the four input validators — `validate_remote_name` (plain name, empty, `:`/`[`/`]`/`/`/`\\`/space/control/leading-`-` refused, 64-char bound), `validate_provider_slug` (known slugs, `s3\ntoken = attacker` and `[evil]` refused — the INI-injection class), `validate_mount_point` (child of `RCLONE_MOUNT_BASE`, trailing slash normalised, nested folder, base itself / `/mnt` / `/tmp/evil` / `..` / `.` / relative / newline / leading-`-` refused) and `validate_remote_subpath` (empty → `None`, leading-slash and traversal refused) ; `config_has_section` (whole trimmed header only — `[mydrive]` is not `[my]`) and `remove_section` (removes the exact section, keeps the prefixing one and comments, does **not** cut on a bracketed value like `patterns = [a-z]`, handles first/last, reports a missing section) ; `parse_mounts_for` + `decode_mount_escape` (whole-field match, `\040`/`\011` octals) ; `parse_rclone_config_text` is now pure (empty file → `None`) and the parser no longer needs a tempfile ; the deadline ordering (`PROBE < MOUNT_READY < UMOUNT < TRANSFER`, 1 h ≤ transfer ≤ 24 h), `CONFIG_FILE_MODE == 0o600`, and the `RcloneStatus` payload (it carries `mount_base`)) | [x] `rclone_integration.rs` (**29** — +3 on 2026-10-24 (ROADMAP 16.4): create-with-interval schedules the row and reports empty state columns, a run records `last_status: failed` with its reason and rolls `next_run_at` forward (visible on the list), switching to `none` clears the due time but keeps the history, an unusable cadence is refused at create time with nothing written, and the schedule route is admin-only ; 26 — +2026-10-12: `config_endpoints_use_the_rclone_config_override`, `save_config_writes_the_overridden_file_and_keeps_a_backup` and `add_list_delete_remote_round_trip_on_the_overridden_file`: the full admin cycle now runs for real against `RCLONE_CONFIG` pointed at a tempdir, which the hardcoded `/etc/rclone.conf` made impossible ; **+2026-10-23 (ROADMAP 16), 9 new**: `add_remote_writes_the_config_and_backup_0600` (a fresh config is 0600, an existing 0644 one is **repaired**, and the dated backup is 0600 — `mode_of` helper ; the existing save test also asserts both modes), `delete_remote_removes_only_the_exact_section` (`[mydrive]` + `scope = drive` survive deleting `my`, only `my`'s keys go), `add_remote_allows_a_name_that_prefixes_an_existing_section` (and a real duplicate is still refused), `add_remote_refuses_a_provider_that_injects_ini_lines` (four payloads, and the guard runs **before** the file is touched), `mount_start_refuses_a_mount_point_outside_the_rclone_base` (nothing is created outside `/mnt/rclone`), `mount_start_refuses_a_remote_that_is_not_configured` (no directory either — the guard precedes `create_dir_all`), `mount_start_refuses_a_remote_name_that_is_not_a_plain_slug` (`gd:other`, `a/../b`, `-oallow-other`, `has space`), `mount_stop_accepts_the_body_the_ui_sends` (`{ mount_point }` alone is **not** a 422 and the refusal names both `fusermount` and `umount`) and `mount_stop_refuses_a_mount_point_outside_the_base` ; the status test now also asserts the `mount_base` field) | [x] `cloudsync.spec.ts` (**29 `test(` / 33 runtime** — "credentials leak" guard on `GET /config` ; real remote cycle **opt-in** `CLOUDSYNC_E2E_WRITABLE_CONF=1`) ; **+2026-09-12: Appliance design migration — `PageLayout` (3 tabs + sync/config modals), selectors `data-testid="cloudsync-*"`, zero scoped CSS** ; **+2026-09-22: sync jobs persisted server-side (`sync_jobs`, migration 036) — the frontend abandoned localStorage (`api.listSyncJobs/createSyncJob/deleteSyncJob/runSyncJob`)** ; **+2026-10-23 (ROADMAP 16): 5 new — 3.6 mount start refuses `/tmp/hv-e2e-escape`, `/mnt` and `/mnt/rclone` itself, 3.7 add remote refuses an INI-injecting provider (`s3\ntoken = attacker`, `drive\n[evil]…`), 3.8 unmount accepts the `{ mount_point }`-only body (not a 422, error names the unmount), and section 7 "Failure surface" stubs one failing `/mount/start` to assert the page alert shows the server's reason (7.1) and that its icon-only dismiss has an accessible name and clears it (7.2)** |
-| 19 | Docker | [x] 2026-07-16 (+ ~8 follow-ups up to 09-04) ; **+2026-10-20 — production-ready pass**: volumes tab + `docker system df` + prune, inspect, pause/unpause, kill (whitelisted signals), rename, in-place limit updates, exec, live logs over a single-use SSE ticket, image builds (path-guarded context), private registries (`--password-stdin`), `daemon.json` editor (validated before write), container update-to-newest-image (pull + recreate with rename rollback), Compose `pull` + `up -d`. Every CLI call is now time-bounded (`run_docker`/`run_command`/`wait_with_timeout`, `DockerError::Timeout`) and every mutation runs on the blocking pool | [x] `docker.rs` (**17** — +8 on 2026-10-20: `PruneTarget` round-trip + unknown-target rejection, `parse_reclaimed` (all three shapes, incl. the builder-prune table), `parse_system_df` (real output + header/junk), `parse_container_detail` (fields + garbage), `run_args_from_inspect` (replays settings, skips the default `bridge` network)), `compose.rs` (6), `app_catalog/*` (22 — mod 7, manifest 8, store 3, updates 4), `app_proxy/*` (28 — +2026-10-23: `app_proxy::origin` **8** on the trusted-host resolver (host normalisation, forged-`Host` fallback, IPv6 authority), `app_auth` 6 → **8** (a session is bound to the app it was minted for; `revoke_app` leaves other apps signed in), `serve` 4 → **5** (the `app_auth_location` builder brackets an IPv6 origin) and `handlers/docker_catalog.rs` **4** on the install-marker contract (round-trip, proxy-less marker, a reported write failure, missing marker); +2026-10-21: cookie 6, `mod` 1) | [x] `app_catalog_integration.rs` (10), `app_proxy_integration.rs` (1 end-to-end flow, +2026-10-21 step 7: with `TLS_ACTIVE` up the gate redirects to `https://…:8443/app-auth?app=…` and both auth-minting redirects carry `no-store`; **+2026-10-23 steps 8–10: a forged `Host` never reaches the `Location`, a session minted for `test:echo` is refused on `test:other`, and stopping `test:echo` leaves `test:other`'s session valid**), `compose_integration.rs` (6), **`docker_integration.rs` (10, 2026-10-20 — auth sweep over every new endpoint (no token / non-admin → 403), log-ticket rejection (unknown ticket, ticket minted for another container), unknown prune target rejected before the daemon is contacted, volume-name and container-name validation, `daemon.json` validation (malformed JSON, array, string, empty) + the read shape on a fresh install, build-context rejected outside the `PathGuard` roots)** | [x] `docker.spec.ts` (**67 `test(` / 69 runtime** — +2026-10-24 (ROADMAP 31.1): §17 "API client consolidation" (3 tests, no docker daemon needed) — 17.1 every `/api/docker` request carries `X-Session-Token`, `X-CSRF-Token` **and** `X-HomeVault-Contract` (the deleted local `authedFetch` sent no contract header), 17.2 no served JS chunk contains a raw `fetch('/api…)`, 17.3 a container action is not answered from the 3 s `GET /docker/containers` cache (the stubbed list differs before/after the action) ; 64 `test(` / 66 runtime, incl. real opt-in cycle §13 on a disposable `hello-world` container, + "Edit" compose button §4.8) ; **+2026-09-12: Appliance design migration — nav rail + metrics + 6 tabs (incl. catalog + compose) + inline modals, selectors `data-testid="docker-*"` (modal → `[data-slot="dialog-content"]`, toggle → `[role="switch"]`), zero scoped CSS** ; **+2026-09-13: nav rail + metrics section refactored onto `WindowSidebarItem`/`WindowSidebarSection` (`role="tab"`, `aria-selected`, roving `tabindex`, `docker-nav-item` kept)** ; **+2026-10-13: catalog phase B (feature parity with the reference design — `implements` alternatives, `[[environment]]` settings, `min_homevault_version`, install-review, update-all queue, per-app logs) + MCP `apps.*` sharing the install core — `docker.spec.ts` 51 → 56 `test(` / 58 runtime (§15: review shape, badge/button states, dialog resolve-and-cancel, update-all + logs gates, bad-alternative rejection), full suite 55 passed / 3 conditional skips / 0 failed (Firefox, scratch `:8099`). Two adjacent fixes in the same run: 4.5 was red on a stale selector (the stores toggle never exposed `aria-expanded`, missing even at HEAD — now a native `hv-btn-secondary` button with `aria-expanded`, same skin) and 5.1 raced the async `compose/available` probe (now waits for its response before reading `disabled`)** ; **+2026-10-20: the screen grows 6 → 7 tabs (new **Volumes**: `docker system df` table + 4 prune buttons + volume list/create/delete), a "more actions" menu per container card (details, pause/resume, kill, rename, limits, exec, update image), a rebuilt logs modal (live SSE tail, tail size 100–5000, timestamps, follow, status pill, download, restart stream) and 8 new modals (volume, inspect, exec, rename, limits, build, registries, `daemon.json`). New §16 "Production surface" (**56 → 64 `test(` / 66 runtime per browser**; 8 tests: disk-usage table + 4 prune buttons, volume modal validation, build/registries modals, `daemon.json` editor, the "more actions" menu + Escape, the live-log SSE modal, a real `exec`). `npm run check` 0 errors / 0 warnings, `npm run build` OK (Docker chunk 126.7 kB). **Re-run 2026-10-20 against a live daemon (scratch server `:8098`, `e2eadmin`): 123 passed / 9 skipped / 0 failed across firefox + chromium.** Three real defects were found and fixed by that run: (a) both card popover menus were clipped away by the card's `overflow-hidden` — they are now `position: fixed` with a viewport-anchored position, so they are visible and clickable on a short card; (b) Escape did not close them while focus sat on the trigger — now a `window` keydown listener; (c) 5.2 compared a container count taken before the list settled (false failure on a loaded machine) — it now asserts the absent name instead. The suite also acknowledges the release notes in `beforeAll` (`POST /api/whats-new/seen`), without which the What's New overlay swallows the first dock click on a fresh server |
+| 13 | System journal | [x] 2026-07-18 (**+2026-09-07 real test: `system`/`syslog`/`auth`/`kern` source via real `sudo journalctl`/`tail`, unit/priority/search filters OK; 1 major bug fixed — the auto-cleanup scheduler wiped the active application log at each startup → "app" source permanently empty**) ; **+2026-11-28 (real-user pass on a scratch instance, unprivileged `:8094` + root `:8096`, French UI)**: opened from the launcher, all six sources read (app / audit / systemd / syslog / auth.log / kern.log), the unit filter, the priority filter, search + Enter, the audit structured filters (severity/actor/action/from/to), Clear-filters, the 200-per-page pager (Page 1 of 2 → 2 → 1), auto-refresh (4 polls in 12 s, stops cleanly), the Clear confirmation (cancelled, focus trapped, Escape restores focus) and the cleanup-settings round-trip (90 → 30 → 90) all driven for real. **2 real bugs found and fixed: (1) `/journal/export` refused its own documented numeric filters (`priority`/`limit`/`offset`) with the framework's generic `400 The request is not valid.` because `JournalExportQuery` flattens `JournalQuery` and `serde_urlencoded` buffers a flattened map as strings — the Journal's Export button sends `priority` for the systemd source, so exporting the system journal always failed; fixed with `src/utils/query.rs::deserialize_opt_number` on every numeric field of a flattened query struct (also `/audit/export`). (2) the Clear dialog told the operator new activity would not appear until the next rotation or a restart, which is the opposite of what `clear_app_logs` does (it truncates in place) — and the French text read "Ceci supprimé" for "Ceci supprime"; corrected in all four locales, and `copyEntry()` now confirms itself (`journal.copied` / the new `journal.copy_failed`) instead of swallowing its result in an empty `catch`** — the host sources refused with a translated reason + Retry on the unprivileged instance (the documented degradation, not a bug). No console error, no 5xx | [x] `handlers/journal.rs` (**24** — `priority_text`, `is_app_log_filename`, `text_log_path` (whitelist / anti-traversal), `strip_target_prefix`, `parse_app_log_line` (timestamp+level+target / fallback), `seconds_to_iso`; **+2026-10-23 (ROADMAP 20)**: `source_kind` (the per-source privilege level — `app` session, `system`/`syslog`/`auth`/`kern`/`daemon` admin, anything else `None`), `scan_limit` (the search window is wider than the page, hard-capped at `MAX_SCAN_LINES`), `validate_unit_filter` (real systemd unit names only, 256-char ceiling, shell metacharacters refused), `clear_outcome` (a partial clear is reported as a failure, never as done), `run_timed` ×3 (fast command output, failing exit code + stderr preserved, a hung child killed at the deadline) and `read_file_tail` ×3 (whole file when it fits, the seek-cut first line dropped, an unreadable file is an error not an empty log); **+2026-11-28: the CSV writer and the two audit helpers — `structured_filter_used` / `audit_query_from_journal` — bring the module to 24**; the numeric-query annotation itself is covered by `src/utils/query.rs` (**6** — the flattened `Content::String` wire shape, absent/empty as "not set", a non-numeric and an out-of-range value refused, a negative count refused, a real JSON number still accepted)) + `src/journal_cleanup_scheduler.rs` (**4** — the module's first tests, on `plan_tick`: disabled, a baseline instead of cleaning a first run, the interval boundary, and a zero interval treated as one day) | [x] `journal_integration.rs` (**25** — **+2026-11-28**: `journal_export_accepts_the_numeric_filters_it_documents` (the export refuses `priority`/`limit`/`offset` no more; a typo still 400s) and `test_a_logged_event_appears_immediately_after_a_clear` (the invariant the Clear dialog's copy describes) — 17 → 25 with the audit-source cases counted) — auth split (read=session, `clear`+`cleanup-settings` PUT=admin), `/sources` filtered per role (`app` only for a non-admin, `app`+`system` for an admin), `app` source read **for real** from `DATA_DIRECTORY/logs` (parsing + `search` filter + empty), **+2026-10-23 (ROADMAP 20)**: a non-admin is **403** on every host source (`auth`/`system`/`syslog`/`kern`/`daemon`) while still reading `app`, an admin reaches `system` (never refused by the gate, never a 500), search reaches an entry older than the page (needle on line 150 of 300 with `limit=10`), `meta.scanned`/`meta.limit`/`meta.search_truncated` when the scan window fills and `search_truncated=false` without a search, an invalid unit filter → 400 naming the accepted characters, unknown source → clean 400 `{success:false}`, `clear` deletes only `homevault.log*`, default cleanup settings (on/90d) + round-trip + `interval_days≥1` clamp) | [x] `journal.spec.ts` (**42 `test(`** / **45 runtime tests**, 15 categories — **28/28 green 2026-09-07**; read-only, never empties the real logs nor durably modifies the cleanup setting) ; **+2026-09-12: Appliance design migration — `PageLayout` (filter toolbar + status footer), priorities → tokens, selectors `data-testid="journal-*"`, zero scoped CSS** ; **+2026-09-14: standardization of headers — 1.2 no longer expects a subtitle but `.hv-winhdr-title` alone + `.hv-winhdr-subtitle` `toHaveCount(0)`; the real actions of the bar (auto-refresh, Clear, Cleanup settings) remain, only the decorative elements were removed. Number of tests unchanged; spec modified but NOT re-run** ; **+2026-10-23 (ROADMAP 20)**: 3.3 a bounded search says so (`meta.search_truncated` → `journal-search-truncated`, mocked route), 8.3 a failed read is an error + Retry and **never** the empty state (mocked `{success:false}`, then the real endpoint after Retry), 10.4 a non-admin session is 403 on `auth`/`system`/`syslog`, still reads `app`, gets `/sources = ["app"]`, and finds no "System Journal" tile in the launcher (created and deleted through `/api/users`). **Written, NOT executed** ; **+2026-11-28**: 3.1c the export accepts its numeric filters (`priority=6` on the request, the extractor's "The request is not valid." never returned, and a `200` CSV on the `app` source — the `system` source is host-gated, so asserting a `200` there would depend on passwordless sudo), and 11.3 copying an entry confirms itself (a success toast + the clipboard content, then an error toast when the clipboard rejects). **Verified live: 41/41 on Firefox and 41/41 on Chromium** (scratch `:8094`); **+2026-11-29 (production pass on the live `:8098` instance, Firefox + Chromium)**: the screen was driven beyond the suite — the real Clear (confirm → `DELETE` 200 → list empties → a fresh login reappears on the next query, the invariant the dialog describes), the cleanup round-trip (90 → 45 → 90), the CSV export download, the 200-per-page audit pager (Page 1 of 2 → 2 → 1, filter resets to page 1), auto-refresh, copy, the French UI, the non-admin gates (a real member: `/sources = ["app"]`, 403 on `system`/`audit`/`auth`, 403 on Clear and the cleanup PUT, no Journal tile in the launcher) and 8 concurrent `system` reads (all 200 in <1 s). **2 real bugs found and fixed**: (1) the admin toolbar overflowed a **320px** window by 12px — the shared `WindowToolbar` clusters could not wrap, so the page scrolled sideways and "Auto-cleanup" lost 12px of its 48px target (WCAG 2.2 §1.4.10); both clusters now wrap, verified with no regression on Shares/Docker/Downloader/Network/VPN/iSCSI at 320/360/768/1280. (2) an empty result from a **bounded** search (`meta.search_truncated: true`, e.g. `source=auth&search=<unused>`) rendered the plain "No log entries match the current filters." — a claim the bounded read cannot make; the empty state now names the window (`journal.empty_truncated`, 4 locales) and a fully-scanned source keeps the plain sentence. Spec 41 → **42 `test(` / 45 runtime** (7.320 extended to 320px + a new per-button containment test, 3.4/3.5 the two empty states) — **45/45 green on Firefox AND 45/45 on Chromium**, plus the 3 visual baselines (w360/w768/w1280) and the `journal.*` unit suites (24 + the new i18n parity test). |
+| 14 | Network | [x] 2026-07-14 (**+2026-11-26: real-user pass on a root instance — WiFi status + scan + `wpa_cli` paths, a real DHCP lease on a veth pair served by `dnsmasq`, a static config, a static route add/list/delete, the apply-verify-rollback chain, and the session-safety refusal, all exercised live; no bug left open** ; **+2026-09-07: reads re-verified live; frozen `src/network.rs` fixed — *mutation* `ip`/`dhclient` wrapped in `sudo` (`ip_sudo`), `/etc/resolv.conf` + `/proc/sys/net/ipv6/*` toggles via `sudo tee` (`write_as_root`), DNS only rewrites the `nameserver` lines (`build_resolv_conf`, keeps `search`/`options`)**; **+2026-10-20: config persistence implemented (the deliberate follow-up is closed) — see the addendum above**; **+2026-10-21: persisted config is applied, verified and rolled back in the same request (production-ready) — see the 2026-10-21 addendum**; **+2026-10-24: every host command bounded (ROADMAP X.2) — see the 2026-10-24 addendum**; the READ paths below stay untouched) | [x] `network.rs` (**79** on 2026-11-26 — +4 `lease_interfaces`/`line_names_interface`, +2 `dhcp_acquire`, +3 `refuse_if_moves_session_address`; formerly 63 — +3 `build_resolv_conf`; **+2026-10-20: +11 persistence** — netplan yaml DHCP / merged v4+v6 / mirrored renderer / bare iface key, `netplan_renderer` last-declared-wins + unknown-ignored + empty-dir (tempdir-injected), file-name namespacing, ifupdown stanzas static/dhcp/inet6 auto|static|disabled; **+2026-10-21: +9 `check_live_state_matches`** — down interface, wrong/absent static v4, DHCP any-lease, missing v4 route, multi-default-route needle, static v6 address then route, no-v6-intent unverified; **+2026-10-24: +6 deadlines (ROADMAP X.2)** — source guard, kill path, exit-as-data, missing tool, deadline ordering, privilege-helper argv) | [x] `network_integration.rs` (**31** on 2026-11-26 — +1 session-refusal, +1 Wi-Fi scan capability, +1 routable-interface contract) | [x] `network.spec.ts` (48 `test(` / 50 runtime ; **2026-11-06: 46 passed / 4 conditionally skipped on Firefox AND Chromium** — the last seven reds are fixed) ; standardization note: 1.2 no longer expects a subtitle but `.hv-winhdr-title` alone (07-14 assumptions); selectors `data-testid="network-*"`, zero scoped CSS |
+| 15 | VPN | [x] 2026-07-16 | [x] `vpn.rs` (**52** — **+2026-11-26: +5 — the `pgrep -f --` pattern guard (the `--` separator pinned at the source, numeric pids only) and the `/etc/openvpn` ownership filter on the running-daemon list** ; **+2026-11-05 (P1-17): 13 on the imported WireGuard client — allowlist parser (fields, multi-peer route merge, hook/unknown/invalid-value refusals, missing sections), canonical render/round-trip, fixed kill-switch hooks, bounded interface naming, stored-interface validation, exact argv, rollback order, confined config path** ; **+2026-10-21**: 16 on the OpenVPN profile deny list, the log parsers (`Initialization Sequence Completed` marker, fatal/transport extraction, summary timestamp stripping); **+2026-10-24: +5 deadlines (ROADMAP X.2)** — source guard (incl. the detached daemon path), kill path, exit-as-data, missing tool, deadline ordering) | [x] `vpn_integration.rs` (**35** — **+2026-11-05 (P1-17): 9 on WireGuard client import/list — 401/403, empty name, invalid config, `PostUp` refusal, empty list, 404 on start/stop/update/delete, id traversal** ; **+2026-10-21**: three 400 profile-content tests, admin-guarded) | [x] `vpn.spec.ts` (**45 `test(` / 47 runtime**) ; **+2026-11-26: the whole file is green — 47 passed / 0 failed / 0 skipped on a privileged scratch instance (root deployment with `wireguard-tools` + `openvpn`), after three stale-selector defects were fixed: the add-device guard matched a retired "New WireGuard" label (11 tests had been skipping themselves silently on a working host), the `/WireGuard/` tab selector became ambiguous once the "WireGuard client" tab existed, and 11.1 now revokes the peer it creates (the suite had been leaking `e2e-kbd-*` devices)** ; **+2026-11-05 (P1-17): +5 §15 — client tab + import modal fields, import-button gating, `.conf` upload population, invalid config 400, `PostUp` 400** ; **+2026-09-12: Appliance design migration — `PageLayout` (WireGuard/OpenVPN), selectors `data-testid="vpn-*"`, zero scoped CSS** ; **+2026-10-21: production-ready pass per `CLAUDE.md`'s dated addendum — verified OpenVPN start (start → verify → rollback), profile deny list + 409 overwrite guard, `spawn_blocking` in the OpenVPN handlers, `PublicIpCache`, connecting spinner (`vpn.connecting` ×4)** ; **+2026-10-24: every host command bounded (ROADMAP X.2) — see the 2026-10-24 addendum** |
+| 16 | Explorer | [x] 2026-07-14 (+07-17, +09-06: **5 robustness bugs fixed** + 8 Explorer-extra features; compiled & tested **2026-09-07**) ; **+2026-11-22 real-user pass (FR UI):** browse/search/upload/edit/save/permissions/compress→extract/trash→restore/recents/network discovery/shares/transfers; fixed wrong chmod default, path-like folder names, stale recents, English errors, empty-search copy, missing-discovery-tools ambiguity, and deleted-open-folder error visibility (details in `docs/guides/explorer.md`) ; **+2026-11-24 real-user continuation:** the French mkdir refusal is readable and its alert is closable above the still-open form; trash retention persists server-side; transfers, empty-search and permission-denied states are localised. The pass also found and fixed the SSE open-event request loop, the root-watch descendant fan-out, and the Instant-copy success modal that blocked the radio group. ; **+2026-10-13 (b): Rewind (per-file ZFS snapshot timeline), server-side recents, fuzzy search, marquee-select, virtualized listing, internal drag & drop, SMB/network discovery, ext4/exfat formatting** | [x] **+2026-10-31 (QW-13 — transfer visibility): `checksum.rs` (16 — the three algorithms against their known vectors for `""`/`"abc"`, the parse matrix incl. `md5`/`crc32` refused, `hex_len`, a cumulative progress callback, `NotAFile` vs `Io`, `digests_match` case/whitespace, a `false` from the per-block callback stopping the run with no digest, the bounded `JobOutcomeStore` TTL + eviction + a clock that went backwards); `transfer_history.rs` (11 — slug round-trips, strict parses, filters that refuse an unknown value instead of unfiltering, limit clamping, the hourly prune guard, the 90-day cutoff, the builder); `upload_session.rs` (5 — idle-based expiry, a backwards clock, progress clamped to 100, ETA from the last chunk); `handlers/transfers.rs` (5 — `zone_for_kind` per kind and `None` for a non-Explorer job, `is_live` incl. the 60 s failure grace and a backwards clock, the message label); `sse::progress` +8 (TransferDetail on the event/snapshot, `SpeedTracker`: two samples before a rate, the window slope not the run average, pruning, a backwards counter, ETA rounding, the wire field names); `handlers::activity` +2 (the structured detail and the aria2 counters carried as fields)** ; `browser.rs` (**47** — **+2026-10-29 (instant copy): +19 in the new `browser::reflink` submodule — the cascade's method/byte contract (`clone` when the filesystem shares extents, `kernel_copy` when `FICLONE` is refused and the range copy fills the placeholder, `stream` under `mode=off`, an empty file, a missing source as a real error, "never claims a clone it did not get"), `CopyMethod` slugs/ranks/instantness, `CopyStats` (one counter per rank, `slowest` = the fold, `all_instant` only when every file was shared), `summarize_methods`, `InstantCopyMode` (lenient stored parse vs strict request parse), `is_unsupported_errno` (EXDEV/EOPNOTSUPP/ENOTTY/EINVAL/EBADF fall back, EIO/ENOSPC/EPERM do not), `/proc/self/mounts` parsing (octal escapes, longest-prefix mount, a sibling path not confused, btrfs yes / xfs only with `reflink=1` / ZFS never claimed), and `describe_mounts` (dedupe, `/` fallback)** ; 26 — **+2026-11-22: +2 `format_octal_mode` (real mode, owner-triad summary remains unchanged, special bits masked) ; +2026-10-29 (trash retention): +9 `trash_policy_tests` — default 30 d / 10 GiB bounds, "keep everything" policy, age-only, size-cap oldest-first, age+size combined without double-purging, an unparsable `DeletionDate` never aged out, recursive `path_size`, `purge_trash` reports purged/bytes, missing-root no-op** ; 17 — +6 collision-strategy on 2026-09-07, +1 on 2026-09-13: `copy_dir_all_tracked` records only the created paths ; **+4 on 2026-10-13 (b): `fuzzy_score` — exact/prefix, non-contiguous subsequence, rejection of non-subsequence/empty, contiguous-and-short preference** ; **+2026-10-24 (ROADMAP X.2): 16 → 17 — `test_every_subprocess_carries_a_deadline`, the source guard that keeps `zip`/`tar`/`df` under `run_timed`**), `config/explorer_config.rs` (**11** — **+2 on 2026-11-30 (effective `DATA_DIRECTORY` is a managed root): `default_roots` lists the base it is given, so a Syncthing folder under an overridden `DATA_DIRECTORY` passes `PathGuard`; the compiled-in default is listed exactly once** ; 9 — +5 on 2026-10-24 (ROADMAP 10.5): a new file comes back under its resolved parent with no `..`; a symlink leaf pointing outside the roots is refused; one inside resolves to its target; a `.`/`..` leaf is refused; the relative branch), `handlers/explorer.rs` (**52** — **+2 on 2026-10-30 (admin-delete scratch exemption): `is_under_temp_root` matches the OS scratch areas and never a string sibling like `/tmpfoo`, and it rejects `/etc`, `/`, `/usr/local` and `/home`** ; 50 — **+4 on 2026-10-29 (instant copy): the tracked-job summary says "instantly" only when the slowest method of the whole tree is instant, the same summary says "N cloned, M copied" for a mixed tree and never the word "instant", a kernel copy is never called instant, and the request/stored parsers differ (strict rejects `on`-style typos while a stored row falls back to the default)** ; 46 — +8 on 2026-10-24 (ROADMAP 10.5/10.6): the admin branch normalises but does not confine, unusable shapes, an existing symlink resolves, a chunk from a 3-frame stream, an over-cap chunk rolls the file back, an empty stream writes nothing, the route cap stays below the router limit; 38 — +5 on 2026-09-07: `kind_for_root`, `resolve_dest`; +5 on 2026-09-13: `parse_range` — absent/suffix/clamping/416/malformed ; **+2026-10-13 (b): `smbtree` + Avahi/mDNS parsers and the `ext4`/`exfat` allow-list** ; **+16 on 2026-10-22 (ROADMAP 10): member-name/link-target validators, tar/zip/7z listing parses, the staging-confinement walker and the staged merge/replace semantics — 17 → 33** ; **+2026-10-24 (ROADMAP X.1/X.2): 34 → 38 — `path_exists`/`path_is_file`/`path_is_dir` on a file, a directory and a missing path, the module deadline ordering, and two source guards: no blocking token inside an `async fn` outside a `spawn_blocking` closure, and no `.output()`/`.spawn()`/`.status()` in production code**), `media_ticket.rs` (5, 2026-09-13), `sse/file_watcher.rs` (**4** — 2026-10-22 (ROADMAP 10): the watch ticket is bound to (user, path) incl. prefix-sibling refusal, redeemable after refused attempts, single-use, unknown/empty), `trash.rs` (**6**, 2026-10-29 — `root_for` prefers the containing allowed root / first match / falls back outside every root; `roots_from` covers roots + the app fallback for admins, adds SMB share recycle folders for everyone, dedups a share under a root), `trash_scheduler.rs` (**4**, 2026-10-29 — a 0/0 policy skips with no baseline, the first run records a baseline, due exactly at the cadence boundary, a size-only policy still runs) | [x] `explorer_integration.rs` (**105** — **+2026-11-22: +2 — `/permissions` GET returns the real octal mode as well as the list triad; recent folders are flagged available/unavailable; network discovery reports helper availability** ; **+16 on 2026-10-31 (QW-13): checksum inline digest against the known SHA-256 of `abc`, every algorithm (SHA-512 length, BLAKE3 vector), `md5` refused with a `400` naming it, `compare_with` match and mismatch, an `async` job whose digest is read back from `/checksum/result`, an outside-root subject **and** comparison path refused, no session = `401`; a copy recorded in the history with bytes/method/status, the owner-or-admin scoping (a member never sees another user's row, an admin sees every row), an unknown filter refused, `has_more` paging; the active transfers endpoint (`401` without a session, an open upload listed with its declared size and badge then gone after the tray cancels it); and the HV-UX-03 durability path — a session row inserted straight into the database (what a restart leaves behind) accepts the next chunk at the stored offset and completes, an orphan row whose temp file is gone is swept instead of answered, and the per-user cap counts durable rows** ; 82 — **+1 on 2026-10-30 (admin-delete scratch exemption): `test_admin_delete_allows_scratch_outside_roots_only` — a `mkdir`→`delete` round-trip outside the PathGuard root now succeeds, a non-scratch path outside the roots stays refused, and the browsing-root refusal still wins** ; 81 — **+6 on 2026-10-29 (instant copy): a single-file copy reports its strategy and an `instant` flag consistent with it (`instant` iff `clone`/`kernel_clone`), the reply's byte count matches, `mode=off` forces `stream`, a directory copy still returns a tracked job under both modes, `GET` is readable by any signed-in user while `PUT` is admin-only, an unknown mode is refused with nothing stored, and a same-filesystem move reports `method: null` because an atomic rename copied nothing** ; **75** — **+5 on 2026-10-29 (trash retention): policy defaults readable by any signed-in user, `PUT` refused for a non-admin, an admin saves and reads it back (`0` preserved as "off"), `purge-now` refused for a non-admin, and `purge-now` is a clean no-op under a 0/0 policy** ; **70** — **+5 on 2026-10-24 (ROADMAP 10.5/10.6): a streamed multi-frame chunk lands byte for byte and completes, a chunk past the declared size is `413` without moving the offset (and the session still completes with the accepted bytes), an admin `..` path lists the resolved directory, an admin path outside the added roots still works, a non-admin traversal is still `400`** ; 65 — **+1 on 2026-10-24 (ROADMAP X.1): `test_disk_scan_does_not_block_the_runtime` — a shim `lsblk` sleeping 2 s on `PATH`, and a second request that must be served before the scan returns on the single-threaded test runtime** ; **+6 on 2026-10-13 (b): `/explorer/recents` list/touch/clear, `/explorer/history`, `/explorer/network-discovery`, `/explorer/format` (auth split + `fstype` allow-list + non-available device refused)**. **+9 on 2026-10-22 (ROADMAP 10): traversal tar + traversal zip + symlink zip refused with nothing extracted (evil archives crafted with `python3` — GNU tar sanitises member names on the way in), `.gz` streaming round-trip, admin delete confined (`refuses the root`, `inside-root` still ok), watch ticket bound/single-use and streaming, upload ownership end-to-end, per-user cap, compress dash-name regression**; +11 on 2026-09-07 — `/roots` (roots + `kind`), `/save` (write/overwrite/outside-root/folder/giant payload), `/eject` (admin only + refusal of a non-mount-point), `/snapshots` (empty outside ZFS), favorites (add/list/remove), `?strategy=keep_both\|skip` on `/copy`) ; **+9 on 2026-09-13 — transfers v2: `Range` (206/416/suffix), `X-Content-Sha256` digest, download ticket (single-use, without session), thumbnail ticket (multi-use, without session), resumable upload (chunks round-trip → complete, offset mismatch 409, abort without debris), outside-root rename refused, admin-only delete — **49/49 green 2026-09-13** ; **+2026-09-12: `share_links_integration.rs` (12 — auth matrix, create/list, refusal of folder/missing file/invalid mode, non-admin `PathGuard` guard, public download + unknown/revoked/expired token, `signed_in` without/with session, owner-only + admin revoke, `/share/{token}` reachable via the real `create_app` router)** ; **+2026-09-13: `share_links_integration.rs` (12) — `Range` on `/share/{token}`** | [x] `explorer.spec.ts` (**85 test declarations / 174 tests across Firefox+Chromium** — `npx playwright test --list --project=firefox` = 87; full verified run **172 passed / 2 skipped / 0 failed** — **+2026-11-22: 3.3 blank-name behavior pinned; 3.3b slash refusal; 14.4 deleted-open-folder requires a localized error banner; 15.1b chmod dialog uses and restores the actual mode** ; **+2026-11-24: 3.4 refusal alert stays above and closable from the open action dialog; 12.2 opening request budget stays bounded after the SSE open-event loop fix; 17.3 Instant-copy saves use non-blocking toast feedback** ; **+2026-10-31 (QW-13): section 18, 7 tests — 18.1 the tray opens from the toolbar with three zones, `aria-pressed` state and the empty state, 18.2 an open chunked upload is listed with `1 KB / 2 KB` and a cancel that removes it server-side with no partial file left, 18.3 a finished copy appears in the history section with its destination and method, 18.4 the checksum endpoint returns SHA-256("abc"), compares two files (match and mismatch), refuses MD5, 18.5 a non-admin is refused on a private path and an anonymous call is `401`, 18.6 keyboard open (Enter) + Space on a zone + Escape closing with focus restored to the toolbar button, 18.7 no horizontal overflow at 360/768/1920 px. **Written, not run yet** — 71 runtime tests / 69 `test(` at the grep** — the two extra come from a responsive loop; `npx playwright test tests/e2e/explorer/explorer.spec.ts --list --project=firefox` = 71 on 2026-10-29. **+2026-10-29 (instant copy): section 17, 5 tests — 17.1 a copy reports its strategy and the byte length is exact, and `instant` matches both the slug and the server's own mount evidence (never a hardcoded clone claim, so the test holds on ext4 and on Btrfs), 17.2 `mode=off` forces `stream` and restores the policy afterwards, 17.3 the admin toolbar opens the policy modal, both radios and the mounts list render, and each choice is persisted server-side, 17.4 an unknown mode is refused with nothing stored and a non-admin `PUT` is `403`, 17.5 a same-filesystem move reports `method: null`. The section runs against a live seeded server and was **run live on 2026-10-30: 17.1–17.5 all pass** (Firefox, scratch instance `:8099`); that run found and fixed the policy modal's design-system leak (global `input` styles sizing `<input type="radio">` to full width → 1246 px dialog with the option text one word per line) and the `openWork` stale-favorite accumulation, both recorded in the QW-03 section below** ; **62 `test(` before — **+2026-10-29 (trash retention): 4.5 the admin-only retention panel (collapsed → expand, 4 age options, reads the real policy), 10.1 now pins `/explorer/trash/policy` on the no-token matrix, 10.7 a non-admin reads the policy (200) but its `PUT` is refused — **all three green live 2026-10-30** (Firefox, scratch `:8099`)** ; **64 at `--list` on 2026-09-24** — +8.5 "Space activates a focused folder row, not just Enter" (W18), written but **not executed**) — **49/49 green 2026-09-07** ; **+2026-09-12: Appliance design migration — `PageLayout` (locations sidebar + breadcrumb + list/grid view + trash), selectors `data-testid="explorer-*"`, zero scoped CSS** + **section 15 "Explorer extras" added on 2026-09-08 (9 tests, 3 isolated runs `-g "15"` green on a fresh server)**: inline editor (the modal exposes Edit → pre-filled textarea), `POST /api/explorer/save` (writes / overwrites / rejects > 5 MiB), favorites (toolbar star ⇄ sidebar ⇄ server, opening from a new window), collision strategies `skip`/`keep_both`/`overwrite` on `/copy` and `/move` (via in-page `fetch`), Snapshots menu ("no snapshot" outside ZFS + endpoint), `/eject` (admin only + refusal of a non-mount-point), "Share this folder" hand-off → the Shares app opens with the pre-filled form. `apiDownloadLen` goes to `cache: 'no-store'` (the only change of a shared helper). **+2026-09-12: section 16 — link sharing (create → anonymous public GET → revoke → 401/400), `signed_in` link (anonymous 401 / session header 200), editor close guard (unsaved changes → confirm "Discard/Save")**. **+2026-09-13: standardization — sidebar refactored onto `WindowSidebarItem`/`WindowSidebarSection` (`.disk-btn`/`.disk-name` kept as test hooks), **icon-rail collapse** (`sidebarCollapseable` + `bind:sidebarCollapsed` → 64px rail instead of disappearing), status footer via `WindowFooter mode="status"` (folder summary + total size + live selection) + **drop of an OS file onto a sidebar destination (root/favorite/mounted disk → upload in place, `is-drop-active` ring)** ; tests **1.6** (collapse ⇄ expanded: `hv-winsidebar--collapsed` class, hidden labels, tooltips, width) and **1.7** (status footer + selection counter) added** ; **the same status footer (Puter `explorer-footer` pattern) is generalized to the data screens: `Syncthing` (folders/devices/connected), `Storage` (disks/virtual/partitions/removable), `Shares` (accounts per protocol), `Downloader` (active/completed), `Network` (interfaces/links/IP)**.** **+2026-09-13 (transfers v2, to re-run live)** : download via ticket → anchor (no more `fetch`→`blob`), thumbnails authenticated by directory ticket (no more `?token=`), resumable chunked upload. **Not covered**: navigation *inside* a real ZFS snapshot (host required). **+2026-10-30: the whole file was green — 71/71 on Firefox against a live seeded server — and two of the reds were fixed at the cause: 13.1 by the admin-delete scratch exemption (see the QW-03 section), and 1.6, which sampled `boundingBox()` on the first frame of a 180 ms `transition: width` and intermittently read 72 px (both width assertions now `expect.poll`).** |
+| 17 | Shares/Protocols | [x] 2026-07-13 (+07-18 real SFTP ; **2026-11-25 real-host pass: SMB guest/auth + CIFS mount RW, read-only, recycle and real disable; NFSv4.1 mount RW/RO, named-export round-trip, disable/enable and v3/v4.2 refusal; WebDAV PUT/GET/DELETE with ACL-only grant; FTP and SFTP jailed upload/download/delete. Six product defects fixed (NFS version rendering, NFS identity loss, SMB disable, recursive ACL vs private recycle, WebDAV legacy grant fallback, FTP shell-less auth/home), plus French quota reasons and create-form feedback** ; **+2026-10-21 production-ready pass: config-injection validators on every share field (name/comment/path/NFS options/SMB global/FTP banner), `/etc/exports` rewritten through one parser+generator (durable `# homevault-nfs-disabled:` toggle, line-exact delete/update, 400 on ambiguous basenames), all service calls on `spawn_blocking` with 30 s/120 s timeouts (the outer timeout stops waiting but does not kill the child — the child itself is bounded since ROADMAP X.2, 2026-10-24); every mutation now reports a refused call through `notifyError` (ROADMAP X.3, 2026-10-24)** ; **+2026-09-07 end-to-end real test: real SMB share create/toggle/update/delete + service start/stop ; SFTP key → Linux account + group, `setfacl` ACL grant on the root dir, `rebuild_jails` → bind-mount + `/etc/fstab`, revoke, `purge_user`. 5 bugs fixed — SMB toggle no-op on the last section of `smb.conf`, writing `/etc/homevault/*.json` without `sudo`, all `setfacl` without `sudo`, revoke that left the default ACL, `set key` that did `useradd` for a nonexistent name**) | [x] `permissions.rs` (10), `shares.rs` (**80** — **+4 on 2026-10-29 (SMB recycle): the block targets the Explorer trash folder, enabling twice is idempotent, disabling removes the block and keeps every directive, a hand-added `veto files` survives the round-trip** ; +22 on 2026-10-21: the six validators' accept/reject matrices, `/etc/exports` line + disabled-tag round-trips, the SMB section shape; **+2026-10-24: +5 deadlines (ROADMAP X.2)** — source guard, kill path, exit-as-data, missing tool, deadline ordering), `sftp.rs` (**9** — +3 on 2026-10-21: `/etc/fstab` column/line injection, path-fragment usernames), `ftp.rs` (**4**), `acl.rs::recursive_tests` (**2**), `webdav::serve::tests` (**5**) | [x] `shares_integration.rs` (**34** — **+2 on 2026-10-29 (SMB recycle): the recycle map is a name→bool object, a forged `..` share name is a clean 4xx before any write** ; +6 on 2026-10-21: name/comment/path/NFS-option injection, multiline SMB global config, FTP banner + port shape, all 400 before any `sudo`) | [x] `shares.spec.ts` (61 `test(` / 63 runtime ; **2026-11-25: 2.4 missing-field feedback, 15.1b localized quota reason; full spec 126/126 Firefox + Chromium** ; **+2026-10-29 (SMB recycle): 3.8 a forged `..` share name is refused (400, not 500), 4.8 the SMB tab shows one recycle row per SMB share — written, not re-run live this pass** ; **+2026-10-24: 15.1/15.2 — a mocked refused share delete / SMB config save shows the server reason in a `[data-sonner-toast][data-type="error"]` (ROADMAP X.3)**) ; **+2026-09-14: standardization of headers — 1.2 no longer expects a subtitle but `.hv-winhdr-title` alone + `.hv-winhdr-subtitle` `toHaveCount(0)`; the recap "%total% shares · %active% active" (`shares.summary`) disappeared with the subtitle — the protocol tabs remain. Number of tests unchanged; spec modified but NOT re-run** ; **+2026-09-12: Appliance design migration — `PageLayout` + protocol tabs, `SectionCard`-like forms, `PathField`/`Toggle`/`Modal` kept, selectors `data-testid="shares-*"` (modal → `[data-slot="dialog-content"]`), zero scoped CSS** |
+| 18 | Cloud Sync (rclone) | [x] 2026-07-14 (+09-06 test suites, +10-23 ROADMAP 16) | [x] `handlers/rclone.rs` (**47** — +3 on 2026-11-29: `deleting_extra_files_selects_sync_and_leaving_it_clear_copies` (the subcommand, not a nonexistent `--delete`, encodes the choice), `no_transfer_argv_contains_the_nonexistent_delete_flag`, and `a_saved_job_replays_its_own_delete_choice` (+1 on 2026-10-26: `rclone_command()` passes `--config <rclone_config_path()>` explicitly to subprocesses (`mount`, `sync`, `copy`, `listremotes`) so subprocesses resolve the same configuration file as the backend ; +4 on 2026-10-24 (ROADMAP 16.4): the scheduler loop exists and is spawned at startup, the run core returns a plain `SyncOutcome` (so the scheduler can call it), one job cannot run twice at once (`JobRunGuard`), and a saved job replays as a non-destructive sync ; 39 — `build_rclone_path`, `get_provider_description`, `rclone.conf` parser, `MountRequest` defaults; **+2026-10-12**: 3 on `rclone_config_path()` — honours a non-empty `RCLONE_CONFIG`, ignores an empty one, falls back to the default when none exists — and 1 proving the parser and the handlers resolve the same file) ; **+2026-10-23 (ROADMAP 16), 24 new**: the four input validators — `validate_remote_name` (plain name, empty, `:`/`[`/`]`/`/`/`\\`/space/control/leading-`-` refused, 64-char bound), `validate_provider_slug` (known slugs, `s3\ntoken = attacker` and `[evil]` refused — the INI-injection class), `validate_mount_point` (child of `RCLONE_MOUNT_BASE`, trailing slash normalised, nested folder, base itself / `/mnt` / `/tmp/evil` / `..` / `.` / relative / newline / leading-`-` refused) and `validate_remote_subpath` (empty → `None`, leading-slash and traversal refused) ; `config_has_section` (whole trimmed header only — `[mydrive]` is not `[my]`) and `remove_section` (removes the exact section, keeps the prefixing one and comments, does **not** cut on a bracketed value like `patterns = [a-z]`, handles first/last, reports a missing section) ; `parse_mounts_for` + `decode_mount_escape` (whole-field match, `\040`/`\011` octals) ; `parse_rclone_config_text` is now pure (empty file → `None`) and the parser no longer needs a tempfile ; the deadline ordering (`PROBE < MOUNT_READY < UMOUNT < TRANSFER`, 1 h ≤ transfer ≤ 24 h), `CONFIG_FILE_MODE == 0o600`, and the `RcloneStatus` payload (it carries `mount_base`)) | [x] `rclone_integration.rs` (**29** — +3 on 2026-10-24 (ROADMAP 16.4): create-with-interval schedules the row and reports empty state columns, a run records `last_status: failed` with its reason and rolls `next_run_at` forward (visible on the list), switching to `none` clears the due time but keeps the history, an unusable cadence is refused at create time with nothing written, and the schedule route is admin-only ; 26 — +2026-10-12: `config_endpoints_use_the_rclone_config_override`, `save_config_writes_the_overridden_file_and_keeps_a_backup` and `add_list_delete_remote_round_trip_on_the_overridden_file`: the full admin cycle now runs for real against `RCLONE_CONFIG` pointed at a tempdir, which the hardcoded `/etc/rclone.conf` made impossible ; **+2026-10-23 (ROADMAP 16), 9 new**: `add_remote_writes_the_config_and_backup_0600` (a fresh config is 0600, an existing 0644 one is **repaired**, and the dated backup is 0600 — `mode_of` helper ; the existing save test also asserts both modes), `delete_remote_removes_only_the_exact_section` (`[mydrive]` + `scope = drive` survive deleting `my`, only `my`'s keys go), `add_remote_allows_a_name_that_prefixes_an_existing_section` (and a real duplicate is still refused), `add_remote_refuses_a_provider_that_injects_ini_lines` (four payloads, and the guard runs **before** the file is touched), `mount_start_refuses_a_mount_point_outside_the_rclone_base` (nothing is created outside `/mnt/rclone`), `mount_start_refuses_a_remote_that_is_not_configured` (no directory either — the guard precedes `create_dir_all`), `mount_start_refuses_a_remote_name_that_is_not_a_plain_slug` (`gd:other`, `a/../b`, `-oallow-other`, `has space`), `mount_stop_accepts_the_body_the_ui_sends` (`{ mount_point }` alone is **not** a 422 and the refusal names both `fusermount` and `umount`) and `mount_stop_refuses_a_mount_point_outside_the_base` ; the status test now also asserts the `mount_base` field) | [x] `cloudsync.spec.ts` (**31 `test(` / 37 runtime** — +4 on 2026-11-29, section 15 "Transfer semantics (opt-in, real rclone)": a dry run no longer launches a bare rclone (15.1), `delete: true` never reaches a `--delete` argv (15.2), a saved job round-trips its name + cadence + `delete_extras` and is due one interval after creation (15.3), an unparseable cron is refused before anything is written (15.4). Opt-in for the same reason as section 13: they exercise the real binary — "credentials leak" guard on `GET /config` ; real remote cycle **opt-in** `CLOUDSYNC_E2E_WRITABLE_CONF=1`) ; **+2026-09-12: Appliance design migration — `PageLayout` (3 tabs + sync/config modals), selectors `data-testid="cloudsync-*"`, zero scoped CSS** ; **+2026-09-22: sync jobs persisted server-side (`sync_jobs`, migration 036) — the frontend abandoned localStorage (`api.listSyncJobs/createSyncJob/deleteSyncJob/runSyncJob`)** ; **+2026-10-23 (ROADMAP 16): 5 new — 3.6 mount start refuses `/tmp/hv-e2e-escape`, `/mnt` and `/mnt/rclone` itself, 3.7 add remote refuses an INI-injecting provider (`s3\ntoken = attacker`, `drive\n[evil]…`), 3.8 unmount accepts the `{ mount_point }`-only body (not a 422, error names the unmount), and section 7 "Failure surface" stubs one failing `/mount/start` to assert the page alert shows the server's reason (7.1) and that its icon-only dismiss has an accessible name and clears it (7.2)** |
+| 19 | Docker | [x] 2026-11-20 (+2026-07-16, ~8 follow-ups up to 09-04) ; **+2026-10-20 — production-ready pass**: volumes tab + `docker system df` + prune, inspect, pause/unpause, kill (whitelisted signals), rename, in-place limit updates, exec, live logs over a single-use SSE ticket, image builds (path-guarded context), private registries (`--password-stdin`), `daemon.json` editor (validated before write), container update-to-newest-image (pull + recreate with rename rollback), Compose `pull` + `up -d`. Every CLI call is now time-bounded (`run_docker`/`run_command`/`wait_with_timeout`, `DockerError::Timeout`) and every mutation runs on the blocking pool | [x] `docker.rs` (**17** — +8 on 2026-10-20: `PruneTarget` round-trip + unknown-target rejection, `parse_reclaimed` (all three shapes, incl. the builder-prune table), `parse_system_df` (real output + header/junk), `parse_container_detail` (fields + garbage), `run_args_from_inspect` (replays settings, skips the default `bridge` network)), `compose.rs` (6), `app_catalog/*` (22 — mod 7, manifest 8, store 3, updates 4), `app_proxy/*` (28 — +2026-10-23: `app_proxy::origin` **8** on the trusted-host resolver (host normalisation, forged-`Host` fallback, IPv6 authority), `app_auth` 6 → **8** (a session is bound to the app it was minted for; `revoke_app` leaves other apps signed in), `serve` 4 → **5** (the `app_auth_location` builder brackets an IPv6 origin) and `handlers/docker_catalog.rs` **4** on the install-marker contract (round-trip, proxy-less marker, a reported write failure, missing marker); +2026-10-21: cookie 6, `mod` 1) | [x] `app_catalog_integration.rs` (10), `app_proxy_integration.rs` (1 end-to-end flow, +2026-10-21 step 7: with `TLS_ACTIVE` up the gate redirects to `https://…:8443/app-auth?app=…` and both auth-minting redirects carry `no-store`; **+2026-10-23 steps 8–10: a forged `Host` never reaches the `Location`, a session minted for `test:echo` is refused on `test:other`, and stopping `test:echo` leaves `test:other`'s session valid**), `compose_integration.rs` (6), **`docker_integration.rs` (10, 2026-10-20 — auth sweep over every new endpoint (no token / non-admin → 403), log-ticket rejection (unknown ticket, ticket minted for another container), unknown prune target rejected before the daemon is contacted, volume-name and container-name validation, `daemon.json` validation (malformed JSON, array, string, empty) + the read shape on a fresh install, build-context rejected outside the `PathGuard` roots)** | [x] `docker.spec.ts` (**74 `test(` / 77 runtime** — **+2026-11-20 (real-user pass, 2nd pass): 77 passed / 0 skipped** — the untested surfaces were exercised live (rename, limits, pause/resume, kill, inspect, update-to-newest, real pull, image build, registry refusal, prune dialogs, and a full Compose lifecycle). New tests: **2.4** the Compose tab states there is no stack; **11b.1** the pull dialog opens and refuses a malformed reference in the interface language; **15.7** the catalog card's description follows the UI language; **16.9** the details dialog translates the daemon's vocabulary; a real catalog install/uninstall was exercised live (uptime-kuma: install → running container + marker + proxy 47000 + `/app-auth` round-trip, uninstall → container/project gone, data kept) and the install dialog's new `catalog-installing` state was checked during a cold image pull; **18.1** deploy → stop (container kept) → start → restart → delete (containers gone). Unit: `docker.rs` **25** (+3 `update_container_args_*`, +1 fixture assertion on `MemorySwap` replay), `compose.rs` **6**; `app_catalog_integration.rs` **17** (+1 language); `serverMessages.test.ts` **5** (the Docker refusal rules). New: **1.7** a slow `docker ps` shows a loading skeleton, never a false "no containers"; **11b.1** the Images tab's pull dialog opens and refuses a malformed reference in the interface language; **2.4** the Compose tab states there is no stack instead of rendering a blank area. Eight tests used to skip themselves on a false negative — six counted cards right after the tab switch, before the list landed (`settleContainers`/`settleCatalog` now wait for the skeleton to clear), and 16.8 opened the first alphabetical card, often a stopped one, so "Run a command" was never present; it now targets `[data-ctr-state="Running"]` and activates the item by keyboard. **16.7 was too weak to catch a real defect**: it only rejected "Connecting", so "Disconnected" passed while the live log never worked (the session gate answered the ticket stream with 401). It now requires live/ended **and** a 200 on `/logs/stream` — +2026-10-24 (ROADMAP 31.1): §17 "API client consolidation" (3 tests, no docker daemon needed) — 17.1 every `/api/docker` request carries `X-Session-Token`, `X-CSRF-Token` **and** `X-HomeVault-Contract` (the deleted local `authedFetch` sent no contract header), 17.2 no served JS chunk contains a raw `fetch('/api…)`, 17.3 a container action is not answered from the 3 s `GET /docker/containers` cache (the stubbed list differs before/after the action) ; 64 `test(` / 66 runtime, incl. real opt-in cycle §13 on a disposable `hello-world` container, + "Edit" compose button §4.8) ; **+2026-09-12: Appliance design migration — nav rail + metrics + 6 tabs (incl. catalog + compose) + inline modals, selectors `data-testid="docker-*"` (modal → `[data-slot="dialog-content"]`, toggle → `[role="switch"]`), zero scoped CSS** ; **+2026-09-13: nav rail + metrics section refactored onto `WindowSidebarItem`/`WindowSidebarSection` (`role="tab"`, `aria-selected`, roving `tabindex`, `docker-nav-item` kept)** ; **+2026-10-13: catalog phase B (feature parity with the reference design — `implements` alternatives, `[[environment]]` settings, `min_homevault_version`, install-review, update-all queue, per-app logs) + MCP `apps.*` sharing the install core — `docker.spec.ts` 51 → 56 `test(` / 58 runtime (§15: review shape, badge/button states, dialog resolve-and-cancel, update-all + logs gates, bad-alternative rejection), full suite 55 passed / 3 conditional skips / 0 failed (Firefox, scratch `:8099`). Two adjacent fixes in the same run: 4.5 was red on a stale selector (the stores toggle never exposed `aria-expanded`, missing even at HEAD — now a native `hv-btn-secondary` button with `aria-expanded`, same skin) and 5.1 raced the async `compose/available` probe (now waits for its response before reading `disabled`)** ; **+2026-10-20: the screen grows 6 → 7 tabs (new **Volumes**: `docker system df` table + 4 prune buttons + volume list/create/delete), a "more actions" menu per container card (details, pause/resume, kill, rename, limits, exec, update image), a rebuilt logs modal (live SSE tail, tail size 100–5000, timestamps, follow, status pill, download, restart stream) and 8 new modals (volume, inspect, exec, rename, limits, build, registries, `daemon.json`). New §16 "Production surface" (**56 → 64 `test(` / 66 runtime per browser**; 8 tests: disk-usage table + 4 prune buttons, volume modal validation, build/registries modals, `daemon.json` editor, the "more actions" menu + Escape, the live-log SSE modal, a real `exec`). `npm run check` 0 errors / 0 warnings, `npm run build` OK (Docker chunk 126.7 kB). **Re-run 2026-10-20 against a live daemon (scratch server `:8098`, `e2eadmin`): 123 passed / 9 skipped / 0 failed across firefox + chromium.** Three real defects were found and fixed by that run: (a) both card popover menus were clipped away by the card's `overflow-hidden` — they are now `position: fixed` with a viewport-anchored position, so they are visible and clickable on a short card; (b) Escape did not close them while focus sat on the trigger — now a `window` keydown listener; (c) 5.2 compared a container count taken before the list settled (false failure on a loaded machine) — it now asserts the absent name instead. The suite also acknowledges the release notes in `beforeAll` (`POST /api/whats-new/seen`), without which the What's New overlay swallows the first dock click on a fresh server |
 | 20 | Syncthing | [x] 2026-07-16 (+09-06 test suites, +10-23 ROADMAP 18.2, +10-24 ROADMAP 18.1) | [x] `handlers/syncthing.rs` (**34** — `extract_api_key`, deserialization of the REST responses + `certName`/`deviceID`/`myID` aliases ; **+2026-10-24 (ROADMAP 18.1), 16 new**: 3 for `validate_folder_id` (accepted ids, each way an id can be unsafe — blank/`.`/`..`/`/`/NUL/length —, the trim), 3 for `validate_folder_path` (inside a managed root; relative/`..`/root/outside-roots/no-roots, the last one refusing **everything**), one each for the label (trim/control characters/128), the mode allowlist (`receiveencrypted` included among the refusals), `normalize_device_id` (pasted with spaces, lower-case, undashed → canonical; wrong length, non-base-32, empty), the name fallback to the first group, the device dedupe/cap, the config duplicate checks, `folder_devices_with_self`, and the two request bodies compared against the daemon's own schema ; **+2026-10-23 (ROADMAP 18.2), 7 new**: the API-key → header matrix — a realistic key, the indented value of a pretty-printed `config.xml` (the newline that used to panic), newline/CR/NUL/DEL rejected as a named error that never echoes the key, non-ASCII rejected, a blank key meaning "no key" (no header, not an error), the `build_headers` matrix, and a source guard that fails if `danger_accept_invalid_certs` comes back on the daemon client) | [x] `syncthing_integration.rs` (**12** — **admin** guard on the **14** endpoints (the four management routes included, in both directions), 422 body, `status` shape ; **+2026-10-24 (ROADMAP 18.1), 4 new**: `POST /folders` refuses eight malformed bodies (blank id, `/` in the id, relative path, `..`, outside the roots, path over the cap, `receiveencrypted`, an unpaired share target) with the field's own reason and **no** `Failed to connect` (so validation provably runs first), `POST /devices` refuses five (empty, wrong length, non-base-32, control characters, and a valid id whose name is bad), both `DELETE`s refuse a `..`/`a%2Fb`/malformed segment after URL decoding, and a body that passes every rule still reaches the transport on a host with no daemon — which is what proves the rules are not refusing valid input ; **+2026-10-23 (ROADMAP 18.2), 3 new**: a `config.xml` under `DATA_DIRECTORY` with a newline in the key makes `/config` (and `/status`, when the binary exists) answer a *named* `success:false` error instead of panicking the task, an indented key is accepted, and a blank key is never reported as a key error) | [x] `syncthing.spec.ts` (**34** runtime / **30** `test(` — "unavailable" state, guards, daemon-off error path ; **+2026-10-24 (ROADMAP 18.1), 7 new in §7 against a mocked daemon** (fixtures for the reads, every write recorded, so no real daemon config is ever mutated): 7.1 the *Add folder* dialog keeps Create disabled until the id **and** the path are filled and sends nothing on typing alone, 7.2 the payload is the trimmed form with the pre-ticked device and the list refreshes under a success banner, 7.3 a refused create stays **inside** the dialog with the typed values intact and no page banner, 7.4 a malformed device ID is explained in the pairing dialog, 7.5 a folder removal names its consequence, sends **nothing** on Cancel, then deletes on confirm, 7.6 the same for a device (files stay on disk), 7.7 both *Add* actions are labelled buttons reachable with Enter and the dialog closes on Escape — **written, not run** (per instruction) — live read **opt-in** `SYNCTHING_E2E=1` ; **+2026-10-23 (ROADMAP 18.2): 4.4 a stubbed unsendable-key status renders `syncthing-error` *and* suppresses the "install Syncthing" panel, 4.5 a stubbed refused scan surfaces the server reason instead of doing nothing**) ; **+2026-09-12: Appliance design migration — `PageLayout` (3 tabs), selectors `data-testid="syncthing-*"`, zero scoped CSS** ; **+2026-09-13: 2-pane master-detail for the Devices/Folders tabs (compact list on the left, detail pane on the right; `syncthing-device-list-row`/`syncthing-folder-list-row`, `ResizeObserver` split < 720px → a single pane) ; the Overview tab remains unchanged ; `syncthing-btn-primary`/`syncthing-empty`/`syncthing-stats` kept (E2E unchanged)** |
-| 21 | Downloader | [x] 2026-07-16 (+07-17, +09-06, +10-23 test suites) | [x] `handlers/downloader.rs` (**32** — serde mapping of the real aria2 camelCase format ↔ snake_case JSON returned to the frontend ; request bodies ; `ApiResponse` envelope ; **+2026-10-23, 17 new**: `validate_uri` scheme allowlist (`http`/`https`/`ftp`/`sftp`/`magnet` accepted ; `file://`/`data:`/`javascript:`/`vbscript:`/`smb:`/`ssh:`/bare paths refused), empty/whitespace/control/over-long links, host requirement, magnet `xt=` ; `validate_subfolder` relative/absolute/traversal/backslash/control/oversize matrix ; `validate_output_name` bare-name vs path matrix ; `resolve_download_dir` root confinement incl. a **symlink that leaves the root** and a missing root ; `redact_userinfo` on links carrying `user:pass@` ; the per-process `rpc-secret` shape/uniqueness) | [x] `downloader_integration.rs` (**13** — admin guard on the 10 endpoints, 422 body validation, safe `GET /status` path ; **+2026-10-23, 5 new**: `dir` lives under `DATA_DIRECTORY` (not `/tmp`), `/status` never serialises the RPC secret, a crashed child is reaped and reported `running: false`, and three refusal tests — non-allowlisted scheme, destination outside the root, path-like `out` — each asserting aria2 was **never spawned**) | [x] `downloader.spec.ts` (**46** `test(` / 48 runtime — incl. a **real download** of a file served by the app, through to `complete` on disk, then deletion) ; **+2026-09-12: Appliance design migration — `PageLayout`, selectors `data-testid="downloader-*"`, zero scoped CSS** ; **+2026-09-13: 2-pane master-detail — compact list of the downloads (active + completed) on the left, detail pane of the selected task on the right (re-resolved by gid at each poll to follow live progress ; `ResizeObserver` split < 720px → a single pane) ; `downloader-card`/`downloader-card-name`/`downloader-action-danger`/`downloader-section-title` kept on the rows (E2E 10.x unchanged)** ; **+2026-10-23 (ROADMAP 17): 6 new — 1.7 opening the app no longer starts the daemon (no `/downloader/start` request, the explicit start panel is shown and works), 3.4 a `file://` link is refused with a visible reason and adds no task, 3.5 a `../etc` sub-folder is refused, 5.3 a stubbed failed `add` surfaces the server reason and keeps the form open, 8.4 a task card is selectable with Enter (real `<button>`, not `role="button"`), 10.6 the API refuses `file://` even for an admin and never echoes the secret ; 2.1/4.2/8.1 rewritten for the sub-folder field (`downloader-subfolder`, `downloader-destination`) and the no-nested-controls rule ; the real download of section 13 now lands in `<DATA_DIRECTORY>/downloads/hv-dl-e2e-*` instead of `/tmp`** |
-| 22 | Backup (Restic) | [x] 2026-07-14 (+07-17, +09-06 test suites ; **3 bugs found and fixed** incl. the entire page dead in the browser, cf. below) ; **+2026-10-13 (b): backup reminders banner, split-view restore dialog with a debounced pre-flight space check, floating progress island** ; **+2026-10-21: production-ready pass — backup/restore are background jobs with real streaming progress and real cancellation, every argv value is validated, one run per repository, stale jobs reaped at startup, `max_size_gb` actually applied** | [x] `restic_scheduler.rs` (**16** — `compute_next_run` + `normalize_crontab_dow`, **+4 on 2026-10-21: `plan_keep_last_for_size`**), `restic.rs` (**35** — `parse_backup_summary` NDJSON, snapshot deserialization, `restore_size`; **+21 on 2026-10-21: every `validate_*` helper, `parse_check_output`, `parse_backup_line`/`ResticProgress`, `RepoRunLock`, `cancel_run`, `forget` refuses an empty rule set**; **+2026-11-05 (P1-10): +6 — derived mount point confinement, deterministic path-free slug, exact `restic mount` argv, `/proc/mounts` parsing (incl. the real restic `ro,nosuid,nodev` line), only read-only mounts under the root advertised, unmount id traversal refused — 29 → 35**), `handlers/restic.rs` (**+3 on 2026-10-13 (b): `days_since`, `parse_df_available`, and the restore-plan size/space comparison** ; **+3 on 2026-10-21: `validate_retention_limits`**) | [x] `restic_integration.rs` (**26** — **+2026-11-05 (P1-10): +2 — a mount of an unknown repo is a clean 400/503 never a 500, the mounts list is an array, and an id with `..`/`/` is a 400 before any host command — 24 → 26**; **+3 on 2026-10-13 (b): `GET /restic/reminders` (per-repo `last_backup_at`/`days_since`/`stale`, auth-guarded), `GET /restic/restore-plan` (size vs. available, auth-guarded), and the `include_password` guard still holds** ; **+7 on 2026-10-21: repo-create validation before the availability probe, relative source path, busy repository, `forget` without a rule / bad `keep_within`, option injection on `snapshot_id` and the restore target, `read_data` admin, zero + second-default policy, stale-job reaper and `snapshot_id` recorded on completion**; auth split, schedule + retention cycles 100% DB, never `restic`) | [x] `backup.spec.ts` (30 `test(` / 32 runtime — incl. a **real restic backup** in a disposable repository + verification of the cron day of the week ; **+2026-09-22: 14.3 — "Restore" regression audit: the modal acts on the snapshot whose button was clicked (2nd row), never the first anymore — restic API entirely mocked in the browser, runs without restic**) ; **+2026-09-12: Appliance design migration — `PageLayout` (repos / creation / detail, snapshots-jobs-schedules, retention policies), selectors `data-testid="restic-*"`, zero scoped CSS** ; **+2026-09-13: the snapshots/jobs/schedules tabs go from the hand-made inline bar to the single tab row of the `WindowHeader` (`tabs`/`bind:activeTab` on `PageLayout`, counters kept)** ; **+2026-09-13: 2-pane master-detail — repository cards on the left (420px column, stats at the top), repository detail / creation form on the right (`ResizeObserver` split < 720px → a single pane), `restic-repo-name` still rendered on the list pane** ; **+2026-10-13 (b): the restore dialog is now split-view with a pre-flight space check, and the reminders banner + floating progress island are new. Spec not re-run** ; **+2026-11-05 (P1-10): +2 — 2.3 the selected repo shows Browse, the mounted path or the FUSE-missing note; 3.7 mounting an unknown repo is 400/503 and an unsafe unmount id is 400 — 30 `test(` / 32 runtime** |
+| 21 | Downloader | [x] 2026-07-16 (+07-17, +09-06, +10-23 test suites) | [x] `handlers/downloader.rs` (**32** — serde mapping of the real aria2 camelCase format ↔ snake_case JSON returned to the frontend ; request bodies ; `ApiResponse` envelope ; **+2026-10-23, 17 new**: `validate_uri` scheme allowlist (`http`/`https`/`ftp`/`sftp`/`magnet` accepted ; `file://`/`data:`/`javascript:`/`vbscript:`/`smb:`/`ssh:`/bare paths refused), empty/whitespace/control/over-long links, host requirement, magnet `xt=` ; `validate_subfolder` relative/absolute/traversal/backslash/control/oversize matrix ; `validate_output_name` bare-name vs path matrix ; `resolve_download_dir` root confinement incl. a **symlink that leaves the root** and a missing root ; `redact_userinfo` on links carrying `user:pass@` ; the per-process `rpc-secret` shape/uniqueness) | [x] `downloader_integration.rs` (**13** — admin guard on the 10 endpoints, 422 body validation, safe `GET /status` path ; **+2026-10-23, 5 new**: `dir` lives under `DATA_DIRECTORY` (not `/tmp`), `/status` never serialises the RPC secret, a crashed child is reaped and reported `running: false`, and three refusal tests — non-allowlisted scheme, destination outside the root, path-like `out` — each asserting aria2 was **never spawned**) | [x] `downloader.spec.ts` (**48** `test(` / 51 runtime — incl. a **real download** of a file served by the app, through to `complete` on disk, then deletion) ; **+2026-09-12: Appliance design migration — `PageLayout`, selectors `data-testid="downloader-*"`, zero scoped CSS** ; **+2026-09-13: 2-pane master-detail — compact list of the downloads (active + completed) on the left, detail pane of the selected task on the right (re-resolved by gid at each poll to follow live progress ; `ResizeObserver` split < 720px → a single pane) ; `downloader-card`/`downloader-card-name`/`downloader-action-danger`/`downloader-section-title` kept on the rows (E2E 10.x unchanged)** ; **+2026-10-23 (ROADMAP 17): 6 new — 1.7 opening the app no longer starts the daemon (no `/downloader/start` request, the explicit start panel is shown and works), 3.4 a `file://` link is refused with a visible reason and adds no task, 3.5 a `../etc` sub-folder is refused, 5.3 a stubbed failed `add` surfaces the server reason and keeps the form open, 8.4 a task card is selectable with Enter (real `<button>`, not `role="button"`), 10.6 the API refuses `file://` even for an admin and never echoes the secret ; 2.1/4.2/8.1 rewritten for the sub-folder field (`downloader-subfolder`, `downloader-destination`) and the no-nested-controls rule ; the real download of section 13 now lands in `<DATA_DIRECTORY>/downloads/hv-dl-e2e-*` instead of `/tmp`** |
+| 22 | Backup (Restic) | [x] 2026-07-14 (+07-17, +09-06 test suites ; **3 bugs found and fixed** incl. the entire page dead in the browser, cf. below) ; **+2026-10-13 (b): backup reminders banner, split-view restore dialog with a debounced pre-flight space check, floating progress island** ; **+2026-10-21: production-ready pass — backup/restore are background jobs with real streaming progress and real cancellation, every argv value is validated, one run per repository, stale jobs reaped at startup, `max_size_gb` actually applied** | [x] `restic_scheduler.rs` (**17** — `compute_next_run` + `normalize_crontab_dow`, **+4 on 2026-10-21: `plan_keep_last_for_size`**), `restic.rs` (**40** — `parse_backup_summary` NDJSON, snapshot deserialization, `restore_size`; **+21 on 2026-10-21: every `validate_*` helper, `parse_check_output`, `parse_backup_line`/`ResticProgress`, `RepoRunLock`, `cancel_run`, `forget` refuses an empty rule set**; **+2026-11-05 (P1-10): +6 — derived mount point confinement, deterministic path-free slug, exact `restic mount` argv, `/proc/mounts` parsing (incl. the real restic `ro,nosuid,nodev` line), only read-only mounts under the root advertised, unmount id traversal refused — 29 → 35**), `handlers/restic.rs` (**+3 on 2026-10-13 (b): `days_since`, `parse_df_available`, and the restore-plan size/space comparison** ; **+3 on 2026-10-21: `validate_retention_limits`**) | [x] `restic_integration.rs` (**31** — **+2026-11-25: +1 — `test_manual_check_records_the_verdict_on_the_repository`: a manual `POST /restic/check` writes `last_check_ok`/`at`/`error` exactly like the scheduled run, so the card leaves *Never checked*; and a lock held by another restic process is a **busy** repository (`--retry-lock=30s`, then `400` + a fixed sentence, nothing recorded) — never a failed verdict** ; **+2026-11-05 (P1-10): +2 — a mount of an unknown repo is a clean 400/503 never a 500, the mounts list is an array, and an id with `..`/`/` is a 400 before any host command — 24 → 26**; **+3 on 2026-10-13 (b): `GET /restic/reminders` (per-repo `last_backup_at`/`days_since`/`stale`, auth-guarded), `GET /restic/restore-plan` (size vs. available, auth-guarded), and repository passwords remain redacted for every session** ; **+7 on 2026-10-21: repo-create validation before the availability probe, relative source path, busy repository, `forget` without a rule / bad `keep_within`, option injection on `snapshot_id` and the restore target, `read_data` admin, zero + second-default policy, stale-job reaper and `snapshot_id` recorded on completion**; auth split, schedule + retention cycles 100% DB, never `restic`) | [x] `backup.spec.ts` (35 `test(` / 37 runtime — incl. a **real restic backup** in a disposable repository + verification of the cron day of the week ; **+2026-09-22: 14.3 — "Restore" regression audit: the modal acts on the snapshot whose button was clicked (2nd row), never the first anymore — restic API entirely mocked in the browser, runs without restic**) ; **+2026-09-12: Appliance design migration — `PageLayout` (repos / creation / detail, snapshots-jobs-schedules, retention policies), selectors `data-testid="restic-*"`, zero scoped CSS** ; **+2026-09-13: the snapshots/jobs/schedules tabs go from the hand-made inline bar to the single tab row of the `WindowHeader` (`tabs`/`bind:activeTab` on `PageLayout`, counters kept)** ; **+2026-09-13: 2-pane master-detail — repository cards on the left (420px column, stats at the top), repository detail / creation form on the right (`ResizeObserver` split < 720px → a single pane), `restic-repo-name` still rendered on the list pane** ; **+2026-10-13 (b): the restore dialog is now split-view with a pre-flight space check, and the reminders banner + floating progress island are new. Spec not re-run** ; **+2026-11-05 (P1-10): +2 — 2.3 the selected repo shows Browse, the mounted path or the FUSE-missing note; 3.7 mounting an unknown repo is 400/503 and an unsafe unmount id is 400 — 30 `test(` / 32 runtime** ; **+2026-11-24: real restore content check, backup while a FUSE mount is open, repository tag/exclude inheritance, reattach with password verification, and edit-window persistence; creation failures no longer skip when Restic is installed — 35 `test(` / 37 runtime ; **2026-11-24 Firefox targeted run: 49 passed / 1 skipped, including the real lifecycle cases** |
 | 23 | Rescue | [x] 2026-07-17 (+07-17, +09-05 ; **+2026-09-07: 1st real run on 4 loop devices + disposable RAID1 — ddrescue clone / testdisk analyze / photorec / mdadm diagnose+repair end to end ; 6 frozen bugs fixed — sudo-wrap ddrescue/testdisk/photorec, `lsblk -P -b` (model/transport/removable/size), `/dev/md127:` header in `mdadm_diagnose`, "clean, degraded" health→healthy, `parse_testdisk_output` offsets, `testdisk_rebuild` no-op + anti-hang**) | [x] `rescue/validator.rs` (8 → **25**) + `rescue/models.rs` (**7** — option matrices) + `rescue/service.rs` (8 — `parse_ddrescue_mapfile` ×5, `parse_testdisk_output` ×3) + `rescue/jobs.rs` (**4** — registry + cancel flag) + `sse::progress` cancel hooks (**+6**) | [x] `rescue_integration.rs` (28 → **38**) + `progress_integration.rs` (7 → **9**) | [x] `rescue.spec.ts` (57 `test(` / 59 runtime) ; **+2026-09-14: standardization of headers + moving of the availability badges** — 1.2 no longer expects a subtitle but `.hv-winhdr-title` alone + `.hv-winhdr-subtitle` `toHaveCount(0)` ; 1.3 is REWRITTEN: the band of 4 badges that lived in the header disappeared (decorative element), availability is now on the tool's card (`SectionCard`'s `actions`), one per tab — the `data-testid="rescue-tool-badge"` is kept but moved to a wrapping `<span>`, without which `Badge` could not guarantee its transfer via `$$restProps`. The test therefore verifies: no badge in `.hv-winhdr`, exactly one on the active tab. Number of tests unchanged; spec modified but NOT re-run** ; **+2026-09-12: Appliance design migration — `PageLayout` (4 tabs) + `SectionCard`, `PathField` kept, selectors `data-testid="rescue-*"`, zero scoped CSS ; the legacy components `Card`/`CardHeader`/`CardContent`/`ProgressBar`/`Divider` (last consumer) removed from `theme/`** |
-| 24 | AI Assistant (Chat) | [x] 2026-07-13 (+09-02, +09-06 test suites ; **3 "working chat" fixes** ; **verified live with a real Ollama 0.33.3 + gemma3:1b** ; **+2026-10-22 ROADMAP-4: the knowledge base gained its surface + integrity contract, see the Summary addendum of that date**) | [x] `handlers/chat.rs` (17 — localized `system_prompt`, `session_error_message`, `reset_ai_model`, `recommend_models` (extracted, pure), Ollama deserialization ; **+2026-10-19: `test_recommend_models_prefers_bigger_models_on_a_beefy_host` gained the `#[test]` attribute it was missing — it compiled but never ran — 13 → 14**) + `mcp.rs` (7 — scopes, permission parsing, file guard incl. denylist, token mint/verify, tool filtering) + **`rag.rs` 10 → 15 and `rag_indexers.rs` 3 → 5 on 2026-10-22 (prune/clear semantics; embedding fail-loud leaves nothing behind; `index_all` reconciles and fails loudly)** | [x] `chat_integration.rs` (9 — session guard on the 7 endpoints, admin guard on pull/model-set, model-set cycle) + **`rag_integration.rs` (8, new 2026-10-22 — `/api/rag/*` auth boundaries, search error-vs-empty, index → search → reconcile → remove through the `EmbeddingProvider` seam)** ; `dependencies.rs` (+1 — `install.sh` does install Ollama, **strengthened on 2026-09-23**: the test also requires `systemctl is-active --quiet ollama` and the probe `http://127.0.0.1:11434/`, the installer's final check controlling binary + active unit + API as the Ollama Linux doc requires) ; **+2026-10-13: `mcp_integration.rs` (11 — `/api/mcp/*` admin matrix, token lifecycle incl. disabled-server 401, permission round-trip + widening rejections, RPC auth/protocol errors, granted-tools calls incl. file-scope allow/deny, catalog install-review/update-all/logs, bad-alternative install rejection)** | [x] `chat.spec.ts` (20 `test(` / 22 runtime — Ollama off → clean fallback + "AI offline" badge ; **+2026-09-12: Appliance design migration — side history + message thread in Tailwind-on-tokens, selectors `data-testid="chat-*"`, zero scoped CSS** ; **suite `CHAT_E2E=1` 22/22 with real Ollama**, incl. §13.1 real streamed conversation) ; **+2026-10-13: §15 External agents (6 tests) was written here and **moved out on 2026-10-19** — the MCP gateway panel left the Chat app for Settings → AI Assistant, so those tests now live in `tests/e2e/settings/mcp.spec.ts` (7 tests). `chat.spec.ts` is back to **20 `test(`** ; the run that wrote §15 was 27 passed / 1 opt-in skip (Firefox, scratch `:8099`). One real UI bug found by 15.4 stays fixed: `api.mcpStatus()` used `{ttl: 0}`, which is falsy and fell back to the 5 s default TTL — the token list stayed stale after create/revoke; now `{cache: false}`** |
+| 24 | AI Assistant (Chat) | [x] 2026-07-13 (+09-02, +09-06 test suites ; **3 "working chat" fixes** ; **verified live with a real Ollama 0.33.3 + gemma3:1b** ; **+2026-10-22 ROADMAP-4: the knowledge base gained its surface + integrity contract, see the Summary addendum of that date** ; **+2026-11-29 live production pass with Ollama 0.40.19 + gemma3:1b + nomic-embed-text: 6 real defects fixed — see the entry's own note below**) | [x] `handlers/chat.rs` (**20** — localized `system_prompt`, `session_error_message`, `reset_ai_model`, `recommend_models` (extracted, pure), Ollama deserialization, `supports_chat` (chat vs embedding capability), `OllamaTagsResponse` capabilities parsing ; **+2026-10-19: `test_recommend_models_prefers_bigger_models_on_a_beefy_host` gained the `#[test]` attribute it was missing — it compiled but never ran — 13 → 14** ; **+2026-11-29: 18 → 20 — `test_system_prompt_does_not_advertise_a_feature_that_is_not_shipped` (the prompt no longer names a Media/HLS screen HomeVault lacks), `test_supports_chat_reads_the_capability_list` + `test_ollama_tags_response_parses_capabilities` (the embedding model must never be offered as a chat model)**) + `mcp.rs` (7 — scopes, permission parsing, file guard incl. denylist, token mint/verify, tool filtering) + **`rag.rs` 10 → 15 on 2026-10-22 (prune/clear semantics; embedding fail-loud leaves nothing behind; `index_all` reconciles and fails loudly) → 30 on 2026-11-29** (search ranks documentation → catalog → translation keys, never repeats a document, keeps the below-threshold drop, bridges a non-English question to the guide named by its best translation keys — and refuses to invent an unindexed one; the context builder reserves budget per entry, trims on a character boundary, and honours `HOMEVAULT_OLLAMA_URL` to prove the offline path) + `rag_indexers.rs` (5) | [x] `chat_integration.rs` (9 — session guard on the 7 endpoints, admin guard on pull/model-set, model-set cycle ; the recommend row asserts the guard's `401`) + **`rag_integration.rs` (8, new 2026-10-22 — `/api/rag/*` auth boundaries, search error-vs-empty, index → search → reconcile → remove through the `EmbeddingProvider` seam ; 2026-11-29: the offline case now points `HOMEVAULT_OLLAMA_URL` at an unreachable port instead of assuming no Ollama runs — it failed on a host that had the assistant installed, i.e. because the product worked)** ; `dependencies.rs` (+1 — `install.sh` does install Ollama, **strengthened on 2026-09-23**: the test also requires `systemctl is-active --quiet ollama` and the probe `http://127.0.0.1:11434/` ; **+2026-11-29: also requires `getent passwd ollama` + `chown -R ollama:ollama`, the repair for a host whose `ollama` account pre-existed without a home**) ; **+2026-10-13: `mcp_integration.rs` (11)** | [x] `chat.spec.ts` (20 `test(` / 22 runtime — Ollama off → clean fallback + "AI offline" badge ; **+2026-09-12: Appliance design migration — side history + message thread in Tailwind-on-tokens, selectors `data-testid="chat-*"`, zero scoped CSS** ; **suite `CHAT_E2E=1` 22/22 with real Ollama**, incl. §13.1 real streamed conversation ; **+2026-11-29: `CHAT_E2E=1` 22/22 again on Firefox and 22/22 on Chromium against a seeded `:8098` instance, plus `settings/knowledge-base.spec.ts` 3 passed / 1 conditional skip in each browser — no test added or removed**) ; **+2026-10-13: §15 External agents (6 tests) was written here and **moved out on 2026-10-19** — the MCP gateway panel left the Chat app for Settings → AI Assistant, so those tests now live in `tests/e2e/settings/mcp.spec.ts` (7 tests). `chat.spec.ts` is back to **20 `test(`** |
 | 25 | Widgets | [x] 2026-07-16 (+07-18, 07-19) | n/a — DB-only handlers (`monitor_layout`, `active-sessions-count`) | [x] `widgets_integration.rs` (**14**, +2026-09-07 — `GET/POST /api/monitor-layout`: session guard, `null` before saving, blob round-trip, upsert = 1 row, partitioning by account ; `GET /api/security/active-sessions-count`: admin guard, deduplication per user + expired sessions ignored ; **+2026-10-23: 9 → 14, ROADMAP 15.1** — the blob is validated before it is stored: an oversized (> 16 KiB), empty, unparsable, non-object (`[]`, `42`, `null`, a quoted string, `true`), too-deeply-nested or over-long-key/string payload is a `400` and leaves the stored layout untouched, while a blob of exactly 16 KiB is accepted and round-trips byte for byte; `has_server_update` is asserted absent from `/widgets/update-info`) ; **+2026-09-14: 6 → 8 — `refreshMs` lives in the same `monitor-layout` blob (no migration, the handler stores the JSON verbatim) ; a legacy blob without `refreshMs` round-trips to the byte without the server inventing one, and a new value persists while leaving its neighboring keys intact** ; **+2026-09-22: 8 → 9 — `GET /api/widgets/update-info`: session guard + without `UPDATE_CHECK_URL` the widget does not fabricate an update (`has_app_update=false`), version comparison unit-tested (`is_newer_version`)** | [x] `widgets.spec.ts` (**23 `test(` / 25 runtime**, 9 categories — **+2026-10-23 (ROADMAP 15): 3.6** the stored layout carries a real `savedAt` stamp (last write wins across origins) alongside the coerced `refreshMs`, **8.4** a malformed blob (an array, invalid JSON, empty, 5 levels deep, > 16 KiB) is `400` and the stored layout is unchanged; previously 21 `test(` / 23 runtime, 9 categories — **23/23 green 2026-09-12** ; snapshot+restore of the layout ; toggle of a tile → desktop monitor panel appears/disappears, footer, Reset, `POST /monitor-layout` persistence) ; **+2026-09-12: Appliance design migration — `PageLayout` + `WindowFooter`, Tailwind-on-tokens tiles, zero scoped CSS, selectors `data-testid="widgets-*"`** ; **+2026-09-12: 2.2 consistent geometry of the 11 panels (card radius 12px, header 48px, close button 44px not clipped, widths 280/300/320 via `--hv-monitor-w*`)** ; **+2026-09-15: panel header = app bar — `WidgetHeader.svelte` goes from "blue icon + label + action/close" to the `WindowHeader` anatomy: 44px white bar (`--hv-widget-header-h` 48 → 44), 28px accent badge (`--hv-winhdr-*`, color per monitor = that of `WIDGET_DEFS`, white glyph) + 14px/600 title, **without a close/action button** (visibility is managed in Settings > Widgets) ; the 11 `desktop.close_*_monitor` i18n keys removed ×4 locales ; 2.2 rewritten (header 44, badge 28 centered, no more close button) — 23/23 green** |
 | 26 | Settings (core) | [x] 2026-07-16 (+ ~5 follow-ups up to 09-04 ; **+2026-09-07 real Firewall test: real `ufw enable`/`disable` cycle (port 22 protected), `{confirmed}` lock, 403 on mandatory rule, rule add/delete. 1 bug fixed — `firewall.rs::get_status()` read the English string `Status: active` → on a non-English locale (`fr_BE` → `État : actif`) the firewall always displayed "disabled"** ; **+2026-10-21: Firewall/ufw production-ready pass** — argv validation for action/protocol/port/source/comment, `spec`-based delete, 404 on a rule that is not live, `enable_verified` (re-reads the live state, rolls back when a mandatory rule is missing), a confirmation gate on disable, `detect_ssh_ports()` reading the `sshd_config.d` drop-ins, `tokio::process` + 30 s timeout, and the default policy + change history surfaced in the API and the card) | [x] security cards (`firewall.rs` **31** — 2026-10-21, was 9, `antivirus.rs` 8, `ransomware_watcher.rs` 7, `ransomware.rs` 3) ; `snmp.rs` (**5** — +2026-09-15: parser rewritten on the **numeric** OIDs (`snmpwalk -On`) ; the old one matched the symbolic names `IF-MIB::ifDescr` which do not exist without the MIB files → interfaces/storage always empty ; new tests `parse_interface_stats`/`parse_storage_stats`/`split_oid_line`/`normalize_mac` on real numeric outputs), `ups.rs` (**7** — +5 on 2026-09-15: `parse_ups_conf`/`upsert_ups_section`/`remove_ups_section`/`validate_ups_entry` for the device sections of `ups.conf`), `quota.rs` (20 — `bytes_to_quota_kb`/`format_size_kb` plus the 2026-10-22 backend/read-back/sudo suite, see row 5 ; the group quota tests removed with the feature) ; **core (2026-09-08): `handlers/settings.rs` (**17** — `parse_version`/`is_newer_version`, `sanitize_hostname`, `UpdateFrequency` default = `Manual` (G2), appearance defaults, `normalize_accent` which rewrites the legacy accent `#4a90d9` → `#1E62AE` §1.4.3 ; **+2026-10-22 (ROADMAP 13.1): `is_check_due` — the scheduled-check gate, 2 tests: no interval (`Manual`/`Disabled`/absent) never fires whatever the timestamp, and an opted-in schedule fires exactly at its interval, not before, and not on a backwards clock ; **+2026-10-23 (timezone picker): `timezone_names` — the list offers the IANA database (`Europe/Lisbon`, `Africa/Casablanca`, `America/Sao_Paulo` all present, >300 entries), is sorted and unique, every name parses as a `chrono_tz::Tz`, and the region-less aliases (`CET`, `GB-Eire`) stay out of the picker while remaining accepted on write**) + `settings_persistence.rs` (15 — `export()` masks `smtp_password`, `import()` round-trip, re-import of a masked export does not lose the password)** ; **+2026-10-24 (ROADMAP 25): `src/autostart.rs` 0 → **9** unit** — `args_for` builds exactly `systemctl enable|disable homevault` (the sudous-scoped argv) and `is_enabled_args` exactly `is-enabled homevault`; the unit name is the module constant and no request field can reach it; `enabled_from_output` maps exit 0 → `true`, exit 1 + clean stderr → `false`, exit 1 + stderr → `Err(reason)` (this is what catches 25.2's `unwrap_or(false)` collapse); `set_enabled_outcome` returns the stderr tail verbatim and explains a silent non-zero exit; both deadlines are bounded and ordered | [x] `security_integration.rs` (**26** — 2026-10-21, was 18: both confirmation gates, the pre-ufw input rejections, the 404/403 delete paths, the history envelope) ; `ups_integration.rs` (**5**, 2026-09-15 — `/ups/config` GET/POST/DELETE: without token → 401, invalid token → 401, non-admin → 403, admin GET → 200 ; **+2026-10-23** a write with a bad name / driver / port is a `400` before `sudo` is reached, and a successful write is covered live only) ; **core: `settings_core_integration.rs` (**33**, +2026-10-24 (ROADMAP 29.1): the aggregate carries the live `mdns_enabled` flag; 32, 2026-10-24, ROADMAP 26 — **was 19**, 2026-09-08 — admin split on reads+writes (`/settings/appearance` removed from the admin read matrix: it is a session read since 26.1), `/settings/language` any session, `/settings/public` without auth, appearance round-trip (wallpaper/accent), `GET /settings/export` masks `smtp_password`, export→import, `reset` restores the defaults (incl. G2), notification threshold clamp ; **+2026-10-22 (ROADMAP 13.1), 5 tests against a local listener substituted through `HOMEVAULT_VERSION_CHECK_URL`: the default (`Manual`) and `Disabled` frequencies make **zero** outbound attempts (payload has no `latest_version`, `LAST_UPDATE_CHECK` untouched, `update_check_attempts()` unchanged), `POST /settings/version/check` forces exactly one call and the next GET serves that cache with no second call, a non-admin's forced check is refused **before** any call, and a `daily` schedule fires once, not twice, then again after the interval ; **+2026-10-23: `GET /settings/timezones` — a read that needs a session but not admin (400 without a token, 200 for a regular user), >300 sorted unique names, `Europe/Lisbon` offered, every name parses** ; **+2026-10-24 (ROADMAP 25), 24 → **28**: a `PATH` shim stands in for `systemctl`/`sudo`, so no host command runs — a disabled unit is `200 {enabled:false}`, a probe that writes stderr (container / no systemd) is `500` with the reason, a refused `sudo` is `500` whose body carries `polkit refused: no authorization`, and a successful toggle is `200 {enabled:true}`; `/settings/autostart` stays admin-only on both verbs (added to the no-token / bogus-token / non-admin matrices)** ) | [x] `settings.spec.ts` (**112 `test(` / 115 runtime** — +2026-10-24 (ROADMAP 29.1): 3.7 the mDNS switch is staged and PUT inside the General save, and 3.4 re-targeted from `.first()` to `[data-testid="settings-autostart-row"]` because the General card now carries two switches; 111 `test(` / 114 runtime — 2026-10-24, ROADMAP 26: +4.8 a **non-admin** desktop paints the server accent `#e2725b` on `:root` although `localStorage` says `hv-02` and the server wallpaper replaces it, +4.9 a member reads 200 with exactly two keys / `PUT` → 400 / the grid renders read-only with the member line, +4.10 no `#density`/`#theme` control, no `data-theme`/`data-density` on `<html>`, and the Save PUT body is exactly `['accent_color','wallpaper']`, +4.11 a member's Settings load does not depend on the admin aggregate — **written, not run in this pass** ; 94 `test(` / 97 runtime — 77/77 green on 2026-09-09 ; **+2026-09-12: Appliance design migration — `PageLayout` (category rail) + auto-save cards in Tailwind-on-tokens, embedded security/TLS/monitoring cards kept, selectors `data-testid="settings-*"` (16.5 rewritten for the standard PageLayout anatomy), zero scoped CSS** (full run) ; new 2.5 + 12.2 and sections 1/2/12/16 re-verified green against the rebuilt binary ; **(a) sidebar grouped 12 → 7 categories** (email→Notifications, weather→Appearance, updates/info/data/privacy→System) ; `openCategory()` selects by label, not by index ; **(b) removal of the "Save" button — auto-save per group (700 ms debounce)**: section 15 "Save All" → "Auto-save" (15.1 a single PUT of the modified group, 15.2 persistence after reopening, 15.3 header status, 15.4 no change = no PUT), 21.3 → coalescence of rapid edits, 1.2/1.3/4.6/9.4 adapted ; test 11.2 removed — `.settings-privacy-link` = dead CSS in the frozen `Settings.svelte` ; 4.3 `loading=lazy`→`decoding=async`, 4.2 16→15 thumbnails ; **4.4/4.5/18.3: wallpaper thumbnail reactivity bug FIXED on 2026-09-09** — `isWallpaperSelected()` (helper reading `$wallpaperStore`) only refreshed `class:is-selected`, not `aria-checked` nor the ✓ badge ; replaced by a reactive `$: selectedWpUrl` — the 3 update on click) ; **+2026-09-09: test 2.5 added (78) — no card truncates its content ; layout bug FIXED — `.set-content` is a flex column and each card has `overflow:hidden`, which brings its minimum flex size to 0 → flexbox crushed the tall cards and their content was cut ; `.set-content > :global(.settings-card) { flex-shrink: 0 }`** ; **+2026-09-09: test 12.2 added (79) — in Security, no more manual path entry: each folder field is a read-only display + "Select a folder" button that opens `FloatingPathPicker` (floating movable panel, non-modal, `use:portal` to `<body>`, closes on Escape)** ; **+2026-09-09: wallpaper display bug FIXED — `.settings-wallpaper-thumb` did not have `height:auto`, the `<img height="200">` attribute fixed the height → thumbnails in distorted vertical bands on a narrow grid ; **+ box-shadow removed from the thumbnails** (the `--hv-shell-shadow-card` bled ~24px and made the rows look stuck/overlapping ; selection = `inset` ring that does not overflow) ; 2-column grid below 560px, gap 12px everywhere ; test 4.7 extended (column gap == row gap, no external shadow) ; **8th category "Widgets"** added, the Weather widget moved from `appearance` to `widgets` (`settings.widgets_title`/`_subtitle` ×4 locales) ; `settings.spec.ts` CATEGORIES/GROUP_OF/GROUP_LABEL + test 1.4 "8 entries" adapted** ; **+2026-09-09: "Disk quotas" card (per group) + the entire `/api/quotas` backend REMOVED** — `QuotaCard.svelte`, `handlers/quotas.rs`, `storage/quota_repo.rs`, `tests/quotas_integration.rs`, the group methods of `QuotaService`, `create_group_with_quota`/`delete_group_cascade` (0 caller) and the i18n keys `settings.disk_quota_*`/`quota_*` ; category renamed "Monitoring and storage" → "Monitoring" ; test 13.1 asserts the absence of the quota card ; quotas are managed from Users/Groups**), `security.spec.ts` (**41** `test(` / 44 runtime — 2026-10-21, was 30, incl. §5b which mocks the firewall endpoints with `page.route`) ; **+2026-10-19: `mcp.spec.ts` (7 `test(` / 7 runtime — the external-agent gateway card of the `ai` category: card present in AI Assistant, endpoint + kill-switch + permission fields + token form, kill-switch flip + restore, token create-list-revoke, non-admin invisibility + `POST /mcp` 401, secret hygiene, and 15.7 pinning the Chat app free of the old panel — **7/7 green on 2026-10-19** (Firefox, Vite dev server `:5199` → backend `:8080`, `API_URL` set so the anonymous `POST /mcp` probe bypasses Vite's SPA fallback); the chat suite was re-run in the same pass: **21 passed / 1 opt-in skip** after the panel was removed) ; **+2026-09-09: "HTTPS / TLS" card (Security) — built-in opt-in HTTPS (self-signed `rcgen` + provided certificate, HTTP→HTTPS redirect, conditional HSTS). Rust: `src/tls.rs` (7 — effective port, port/path validation, self-signed generation + introspection, idempotency) + `src/handlers/tls.rs` (1) + `tests/tls_integration.rs` (8 — admin guards 401/403/200, rejection of port==HTTP, manual mode missing paths/`..`, self-signed persists + `requires_restart`, `/regenerate` writes the cert, real PEM pair accepted, no key leak). Live verified: `https://:8443` → 200, HSTS present in HTTPS / absent in HTTP loopback, 301 redirect outside loopback, SAN = localhost/hostname/homevault.local/LAN IP. E2E `settings.spec.ts` 12.3–12.6 added (card loading, field reveal, port==HTTP → Save disabled, no key in URL/localStorage)** ; **+2026-09-13: category rail refactored onto `WindowSidebarItem` (icon-rail collapse `sidebarCollapseable` + `bind:sidebarCollapsed`, `settings-nav-item`/`set-nav-active` kept)** ; **+2026-09-14: complete re-skin on the Figma mockup `Untitled` node `16-6187` — 2-line 208px rail (`WindowSidebarItem variant="rich"`: 28px badge tinted at 9%, flat fill + white glyph + 4×20 bar on the right when active), content header (36px badge + title + subtitle), and shared vocabulary section + card + row (`components/settings/vocabulary.ts`) applied to the **8 categories** ; the 6 embedded cards (TLS, Antivirus, Anti-Ransomware, Firewall, UPS, SNMP) **rebuilt** on this vocabulary with frozen behavior (class/id hooks kept) ; new `theme/Switch` (real `input[type=checkbox]` in `.settings-toggle-label`, 40×22 track, 16px knob) which replaces `Toggle` on the **whole** screen, TLS card included (its 2 toggles were the only 2 callers of `Toggle` in Settings ; `theme/Toggle` remains the `role="switch"` button primitive of the other apps — Shares, Docker, Restic, Storage) — the `.hv-toggle-switch` (44×24, 20px knob, brand blue) that they targeted no longer had a producer, hence the pre-existing failure of 12.3/12.4/12.5, rewritten on `flipSwitch()` ; page-scoped palette `--hv-settings-*` + 8 accents `--hv-settings-cat-*` in `tokens.css` ; **Widgets** category wired to the real thing — the 11 monitors of `WIDGET_DEFS` and a refresh interval persisted in the `monitor-layout` blob (`refreshMs`, **zero migration**: `POST /api/monitor-layout` stores the JSON verbatim) ; `settings.spec.ts` **80 → 95 tests** (11 new in §23, `--list` = 95 — `grep -cE '^\s*test\('` counts 92 because line 1128 generates 4 tests per loop ; the 11 groups of dead selectors of §16 and 2.5/12.2 updated for the new shell), `widgets_integration.rs` 6 → **8** (`refresh_ms` round-trip of a legacy blob + persistence of a new value)** ; **+2026-09-15: removal of ALL auto-save — a single "Save" button in the rail footer (`[data-testid="settings-save"]`) empties each modified group via the shared store `stores/settingsDraft.svelte.ts` (`draft.*` draft + JSON baseline per group + sequential `saveAll()`) ; the 6 embedded cards lose their individual save buttons (their editable fields are in the same draft, the *actions* — scan, cert regeneration, rule add/delete — remain immediate) ; autostart/AI/widgets/weather go to the draft, pushed only on clicking Save ; header pill `settings-save-status` (unsaved / in progress / failure) ; E2E rewritten: 1.3, 3.4, 4.6, 5.3, 9.4 (comment), 12.3, 12.5, §15 "Auto-save" → "Save button" (15.1 the change alone does not PUT, 15.2 persistence via button + reopening, 15.3 in-flight status, 15.4 no PUT without editing, **+15.5 button disabled during saving**), 21.3 (no PUT before Save, one after), 23.7/23.8 (widget/interval toggles: staged then POST on click) ; +1 test (95 → 96)** ; **+2026-09-15 (SNMP/UPS monitoring): 3 startup WARN removed (`snmp.rs`/`ups.rs`: the `is_available()` predicates no longer log at warn — `debug!` ; `ufw` modeled presence-only in `dependencies.rs`, cf. Firewall guide). SNMP parser rewritten (see unit tests) + `snmpd` view extended to interfaces/storage ; `SnmpCard` card aligned on the backend fields (`bytes_in`/`bytes_out`, `mount_point`, `total`/`used`/`usage_percent`) + `formatBytes`. UPS: NUT configured in auto-detection (`MODE=standalone` + `usbhid-ups port=auto`, no model id hardcoded) by `install.sh` ; a UPS configured but not connected logs at `debug!`. Verified live on the server: `snmpd`+`nut-server` active, `/api/snmp/{availability,info,interfaces,storage}` and `/api/ups/{availability,list}` OK.** ; **+2026-09-17: `settings.spec.ts` **96/96 green** against the rebuilt binary (Firefox, `--project=firefox`) ; the only remaining red, **23.5** (section labels as micro-labels, `<= 12px`), is fixed — three sizes written `text-[var(--hv-text-xs)]` without the `length:` type hint compiled to `color:` and the labels inherited the 14px of their parent (detail, scope and verification pitfalls in the section "third bug of the same family" below). `npm run check`: **7793 files, 0 errors, 0 warnings**. The full run was killed by the kernel at 91/96 (machine memory pressure, not a failure) ; the last 5 (23.7–23.11) were re-run alone and pass — **5 passed (1.0m)**. **+2026-09-23: the "Save" button becomes the single save indicator** — the status pill visible above the button and the caption "N unsaved change(s)" below it are removed (component `SettingsSaveStatus.svelte` removed, import + footer snippet cleaned in `Settings.svelte`) ; the button exposes `data-state` = `clean` (blue `--hv-primary`, "Save") → `dirty` (red `--hv-error`, "Save changes") → `saving` (blue, disabled, "Saving…") → `saved` (green `--hv-success`, "Saved", held 2.5 s then back to blue) / `error` (red, "Not saved") ; the label and the icon **always** change with the color (WCAG 1.4.1 ; white on the 3 backgrounds: blue 6.15:1 / red 5.73:1 / green 5.14:1 — blue follows the `--hv-primary` accent re-hydrated at boot, whose shipped default is `#1E62AE` since 2026-09-23) ; an edit made during the green flash cancels it, a failing group parks the button on `error` (never "Saved"). `settingsBtnSuccess` added to `vocabulary.ts` (one skin per state, never two `bg-` on the same element) ; keys `settings.save_changes` / `settings.save_error` ×4 locales replacing `settings.unsaved_changes` ; `settings-save-status` kept but as **sr-only `role="status"`** (screen readers hear each state change, the rail displays only one element). E2E rewritten: helper `saveSettings` waits for `data-state = saved|clean` (a failure parks on `error` and therefore fails the wait), **1.3** on `data-state` + presence of the sr-only line, **15.3** verifies the 3 colors (`toHaveCSS` on RGB **read in the page** — `--hv-primary` is re-hydrated from the accent, the default token does not match the render) **and** the labels in blue → red → in flight → green → blue (pointer moved away before each background assertion, otherwise the hover reads `-*-hover`), **14.5** targets `.settings-data-actions .settings-btn-danger` (the rail button carries the same skin when a change is pending — strict mode otherwise). **96 tests unchanged** ; `npm run check` 0 errors. **2026-09-23 result: 96/96 green (9.4 min, Firefox, scratch instance `:8099`)** — the first shot was entirely red (96/96) because the Playwright binaries were absent from the machine (`npx playwright install firefox` required), the second 94/96 with two reds **outside the change**: **15.2** revealed a real cache bug (`put('/settings/<group>')` did not evict the `GET:/settings` aggregate with a 5 s TTL that the window re-seeds on reopening → fix `invalidateForMutation()` in `api.ts`, now covered by 15.2) and **15.3** compared against the hardcoded RGB of `tokens.css` whereas `App.svelte` re-hydrates `--hv-primary` from the accent (`#4a90d9`) → the RGB are now read in the page. **+2026-09-23 (standardized contrast)**: the default accent goes from `#4a90d9` (3.34:1 behind white **and** ≤3.34:1 as text on light backgrounds → §1.4.3 failure in both directions) to `#1E62AE` = `--hv-primary` (6.15:1 / 4.99–5.68:1), rewritten at each entry by `DEFAULT_ACCENT` + `normalize_accent` (default, persisted load, import, `PUT /settings/appearance` ; the accent has no editing UI, no operator choice is overwritten) ; brand gradient `--hv-app-accent-grad`: light stop `#4b8ad4` (3.57:1) → `#3275C4` (4.69:1) ; `theme-color` + manifest aligned ; **+1 unit test** (`normalize_accent`) and **+1 integration test** (legacy PUT → `#1E62AE`, aggregate included) → `settings.rs` 12→13, `settings_core_integration.rs` 12→13, **E2E settings 96 → 97 — **+2026-10-19 (Settings headers + wallpaper grid)**: the content header and every `SettingsCard` header drop their 36px icon tile — two lines of text only (title over its description), `px-6 py-2.5` / `py-2.5` instead of `pt-5 pb-4` / `py-4` — **measured 87.5 → 57 px** (content header) and **83.5 → 57 px** (card header) ; a plain `m-0` on the subtitle did not apply, `base.css`'s unlayered `p { margin-bottom }` outranks it, so it took `mb-0!` (the header measured 73 px until then — same family as the `!`-on-headings trap), and `SettingsCard` loses its `icon` / `iconVariant` / `accent` props ; **23.3 rewritten** (it asserted a 36px tile and its wrapper) to pin exactly 2 children, no icon, a header ≤ 64 px, the subtitle following the category and the header still not scrolling ; **4.7 extended** — the bundled thumbs are not all one shape (`hv-09` / `hv-13` ship 640×480, the other thirteen 640×427), so the tiles came out ragged; `.settings-wallpaper-thumb` now takes `aspect-[8/5]` (`h-auto` stays, the `height="200"` attribute is a presentational hint that would otherwise defeat `aspect-ratio`) and the test requires all 15 tiles to share one width and height — **measured live on the built CSS**: before 155×104 / 155×117 / 155×116 in the same row, after **155×97** at 3 columns and **148×93** at 2, every tile uniform. **+2026-10-19 (icon tiles)**: every decorative tile is one circle at one size — `--hv-settings-icon-tile` (28px) + `settingsIconTile` (`vocabulary.ts`) for the 11 Widgets rows and the 3 Privacy rows, the same token for the rail's rich tile in `WindowSidebarItem`, and the two icon-only buttons (AI refresh, firewall modal close) are circles too; three off-ladder glyphs went back to 16 (`PathPickerField` 14, MCP card 15 and 18). **23.12 added** — it walks all 8 categories, collects every tile host (`.hv-winsidebar-item-icon`, `.settings-icon-tile`) and every rendered `<svg>`, and requires one square box of the token's size, a radius ≥ half the box, and a glyph of 16 or 20 — **proven to bite**: reverted to the 36px/18px Privacy tile it fails `widgets: tile width … Received: 36`, reverted to `size={14}` it fails `security: glyph size 14 … Received array: [16, 20]`, green on the fixed tree (Firefox, Vite dev server `:5198` → backend `:8080`). Settings count 97 → **98**. **Verified live on the rebuilt binary** (`cargo build` + restart on `:8080`, so `include_dir!` served the new assets): content header 57 px with 2 children and 0 icons, the 6 security/monitoring card headers all 57 px with 0 icons, `23.3` / `4.7` / `2.1` / `12.1` / `13.1` / `22.1` green (Firefox, 6 passed). Counts unchanged (97). **+2026-10-19 (wallpaper batch): the bundled set grows 15 → 44 (`hv-16` … `hv-44` + thumbs), so 4.2/4.3/4.7 now assert 44 tiles; the thumbs span 3:2, 4:3 and 16:9 and the existing `aspect-[8/5]` tile still normalises them (4.7's uniformity check). Test count unchanged (98).** ; **+2026-10-22 (ROADMAP 13.1): 8.3 rewritten — the "Check for updates" button must hit `POST /api/settings/version/check` (the forced path), not the read-only GET the mount performs — and 8.4 added: mounting Settings issues no `/version/check` request at all (privacy baseline). The spec's `gotoDesktop` also gained the `dismissWhatsNew` helper the power/mcp/metrics/account specs already had: without it the once-per-version modal of a fresh scratch instance swallowed the dock click and the **first test of every run** timed out on `settings-page` (reproduced on 8.1 and 7.1, green on the second test of each run) — fixed, `8.` → 7/7 and the whole file **104/104 green (5.1 min, Firefox, scratch instance `:8099`, isolated `DATA_DIRECTORY`, `e2eadmin` seeded via `POST /api/auth/setup`)**. `playwright test --list` per project = **104**. ; **+2026-10-23: 3.3 rewritten — the timezone picker renders the whole IANA database from `GET /api/settings/timezones` (`Europe/Lisbon` selectable, >200 options, region `optgroup`s), so the 14-zone shortlist cannot come back** ; **+2026-10-23 (ROADMAP 13 — the remaining cards)** : unit — `handlers/settings.rs` 17 → **28** (+2026-10-24 (ROADMAP 29.1): `mdns_is_enabled_by_default`, `saving_general_settings_applies_the_mdns_choice_to_the_host` (source guard: the save calls `crate::mdns::apply_enabled` on `spawn_blocking` and reports `mdns_notice`), `the_general_read_reports_the_live_mdns_flag`; 17 → 25 before that) (language normalisation accepts a region tag and refuses an unsupported one, `GeneralSettings::default().language`, e-mail address accept/refuse, webhook URL accept/refuse incl. credentials / non-http schemes / the 2048 bound, `EmailSettings` → `EmailConfig`), `settings_persistence.rs` 7 → **13** (language round-trip, `schema_version` on export, newer-schema refusal, legacy blob accepted, per-field import errors, valid import), `snmp.rs` 5 → **9** (v1/v2c only, v3 refused with a reason, the version reaches both argv builders, `iface` filter), `ups.rs` 7 → **14** (deadlines, `upsc`/NUT argv builders, `ups.conf` reset preserving the shipped section), `antivirus.rs` 8 → **11** (quarantine dir accept/refuse, `--scan-archive=yes|no` in the argv), `email.rs` 0 → **9** (generated msmtp config text/mode/argv, relay-first order, stderr tail), `notification_engine.rs` 0 → **2** (the shared client carries a deadline, a bad URL never reaches it), `antivirus_scheduler.rs` 0 → **4** (`is_due`: a broken cron is never due, a daily schedule due/not due, never-run due) ; integration — `settings_core_integration.rs` 19 → **24** (language persisted in the aggregate + export, `schema_version` on export, webhook URL refused then persisted exactly-trimmed, e-mail validation, import refuses a newer schema and names a bad field), `security_integration.rs` 25 → **26** (quarantine dir refused outside the roots, `scan_archives` round-trip), `snmp_integration.rs` 6 → **8** (v3 → `400` and nothing persisted, `iface` accepted) ; E2E `settings.spec.ts` **104 `test(` / 107 runtime** (+13.2 SNMP offers only v1/v2c and says why, +13.3 the UPS card surfaces `reload_warnings` with `role="status"`, +14.6 a partial reset names the failing areas) — *written, not run in this pass* ; **+2026-10-24 (ROADMAP 25): 104 → **106 `test(` / 109 runtime** — 3.5 mocks `PUT /api/settings/autostart` to `500 {message:"polkit refused: no authorization"}` and asserts a `role="alert"` with that exact reason, the rail Save parked on `data-state="error"`, and the switch reverted to the server-accepted value; 3.6 mocks GET/PUT to success and asserts the switch reflects the served `enabled` with no error band; 3.4's PUT assertion now accepts `200` or `500` (a host refusal is explicit since 25.2, not a silent 4xx)**
 executed on 2026-09-23: 97/97 green (new guard **17.5**: the 8 category tiles of the rail
@@ -3103,8 +4840,8 @@ measured in both states — glyph/tint at rest, white glyph/flat fill when activ
 RGB read in the page). **Palettes extended in the same pass**: avatars centralized in `$lib/utils/avatars.ts` (single source — `#4B8AD4`/`#8b5cf6` → `#3275C4`/`#7C3AED`, **white** initials also in Groups which painted the dark ink → 6/6 stops ≥4.5:1 ; guard `groups.spec.ts` **16.1**), disk ring + legend Storage (`#14b8a6`/`#f97316` → `#0F766E`/`#C2410C`, ≥3:1 §1.4.11 on white ; the "unpartitioned" gray `#e5e7eb` remains the *empty* value, next to its text label), Chat tile (`#14b8a6` → `#0d9488`, white glyph 2.49→3.74:1), **category accents** (the flat tile = state marker of the control, §1.4.11): widgets `#A78BFA`→`#7C3AED` (2.72→5.70), notifications `#F59E0B`→`#B45309` (2.15→5.02), ai `#06B6D4`→`#0E7490` (2.43→5.36), monitoring `#10B981`→`#047857` (2.54→5.48) — the other 4 (\\*-500) already passed (≥3.32:1), and **Login/Wizard scale** (l. 1): `--hv-login-accent` `#6366F1`→`#4F46E5` (4.47→6.29 as text), `accent-deep`→`#4338CA` (6.29→7.90), `soft-border` `#A78BFA`→`#7C3AED` (2.72→5.70 — it is also the text of the completed steps), logo gradients (stops 4.47/2.72 → 6.29/5.70 under the white digit) and button (4.47→6.29), focus ring following the new hue, guard `login.spec.ts` **13.6** → suite 94→**95** (`--list`) / 90→**91** (grep). |
 | 27 | VirtualMachines | [x] **2026-09-10 — verified live** against a real Incus 6.0.0 (host with `qemu-system-modules-spice` + `incus admin init`) ; the only uncovered point: boot of a real Windows ISO (no ISO at hand). **2026-09-09: app rewritten from the ground up** (frontend↔backend contract realigned ; general-public wizard with **2 modes**: (a) curated OS catalog + presets + account seeded by cloud-init (SHA-512 hashed password, never in clear), (b) **installation from a Linux/Windows ISO** — file picker, empty VM, noVNC graphical screen via `raw.qemu -vnc 127.0.0.1:…`, Windows = NVMe disk + TPM 2.0 + Secure Boot + optional VirtIO drivers ISO) ; real waiting for the Incus operations ; tracked creation job ; xterm shell console (`tokio-tungstenite`) ; Images/Networks tabs removed. **Verified live end to end** against a real Incus (after `apt install qemu-system-modules-spice`): (a) containers — creation via the wizard/API, real xterm shell console, create/restore/delete snapshots, resize, deletion ; (b) **Linux ISO VM** — wizard → `create` → Incus creates the empty VM, `raw.qemu -vnc 127.0.0.1:20` + TPM/NVMe/SecureBoot applied, **the VM starts**, the Alpine ISO boots ; **the noVNC screen displays the Alpine boot console live in the browser** (canvas 1280×800, relayed RFB handshake, Ctrl+Alt+Del handle) ; `delete` stops then removes the VM. **1 bug found and fixed live**: Incus sends `state.disk: null` on a freshly started VM → `#[serde(default)]` failed (`invalid type: null, expected a map`) and broke the whole `/api/vm/list` ; helper `null_default` added (covers `state.disk` + `config`/`devices`/`expanded_devices`). Fixes to `install.sh` + `dependencies.rs` (spice package) added. **2026-09-10 — "fix everything" hardening**: (A) OVMF Secure Boot check before creation (`OVMF_VARS_4M.ms.fd` **confirmed present** on Ubuntu) + **TPM auto-repair** — if a VM with `vtpm` fails to start (Incus 6.0.0 does not wire swtpm), the job deletes the failed VM (waits for the op) then recreates it without TPM with a fresh VNC display → Windows-10-capable VM that starts ; (B) creation job turned into generic "preparation" ; (C) `ensure_readable_by_qemu` — `chmod o+r` on the ISO + `o+x` on each parent folder, error naming the blocking folder ; (D) `RESERVED_DISPLAYS` (mutex, 60 s reservation) against display collision on concurrent creation + auto-repair of the VNC port at `start` + 45 s timeout on the Incus requests (`/api/vm/list` can no longer freeze) ; (F) **ISO library** — download from a link (`POST /api/vm/isos/download`, progress job), "VirtIO drivers" button (`fedorapeople.org/.../virtio-win.iso`), `safe_iso_name`, deletion. **Verified live**: concurrent Linux + Windows ISO creation — both VMs RUNNING, displays 21/22 without collision, `win1` auto-repaired without TPM ; ISO download (67 MB) OK ; library chips + VirtIO button rendered in the wizard. Remains unverified (no Windows ISO at hand): real boot of a Windows ISO + 2nd VirtIO drivers CD-ROM ; real TPM 2.0 requires an Incus newer than 6.0.0 | [x] `incus.rs` (**22** — + `null_default`: `state.disk`/`config`/`devices` as explicit `null` tolerated ; **+3 on 2026-10-13 (b): the catalogue grew Windows 11/10 + minimal Ubuntu/Debian entries with the `iso_only` flag, and `audio_device()`**; **+2026-10-23 (ROADMAP 19.1): `#[test]`/`#[tokio::test]` count 13 → 22 — `operation_id_refuses_an_async_reply_without_an_operation` (an async reply with no `operation` used to answer `""` = "already done"), `classify_operation_reads_the_async_status_codes` (200/106 success, 100/101/103/104 still running, 105/107/999 failure, `err` wins), `classify_operation_never_invents_a_failure` (a **sync** reply has no operation status and must be `Succeeded` — reading the missing code as 0 is what reported successful creates as failed), `wait_budget_outlives_the_operation_timeout` (the 900 s create wait must never be cut at the 45 s default), and four `/wait` tests driving the real transport over a throwaway Unix socket (`fake_incus`: `wait_reports_completed_on_an_async_success`, `wait_reads_a_synchronous_reply_as_completed`, `wait_reports_still_running_when_the_deadline_expires` — `StillRunning` with the id, bounded by its deadline, not an error —, `wait_keeps_a_real_failure_a_failure`, `wait_on_a_missing_socket_is_not_available`)**) + `handlers/vm.rs` (**29** — +8 on 2026-10-24 (ROADMAP 32.1/32.2): the liveness tracker starts fresh and `touch` resets it, `>=` at the deadline, the ping/deadline ordering allows three missed pings, the declared-length classification (below/at/above the floor, above the ceiling, absent), and a source guard asserting the import path uses `MIN_ISO_BYTES` rather than a literal ; 21 — +`vnc_display`/`has_screen`, `validate_local_iso` (absolute/traversal/extension/size/`chmod o+r`), `alloc_vnc_display` in the range 20–119, `safe_iso_name`, `human_bytes`, capacity probes (`swtpm`/OVMF) without panic ; `valid_instance_name`/`valid_unix_username`/`valid_snapshot_name`, `size_preset`, `normalise_status`, `parse_size_to_mib`, `instance_to_info` maps the wire contract, `pretty_os` fallback ; **+3 on 2026-10-13 (b): `apply_audio_device` attaches `audio0` only for a VM, and an `iso_only` catalogue entry is rejected on the ready-made path**; **+2026-10-23 (ROADMAP 19.2): `#[test]`/`#[tokio::test]` count 15 → 21 — `test_alloc_vnc_display_in_range` is now `#[tokio::test]` and releases its slot, `test_alloc_vnc_display_never_hands_out_the_same_slot_twice` (three concurrent allocations, no duplicate — the slot is claimed before it is probed), `test_vnc_reservation_covers_a_whole_create` (the claim must outlive `CREATE_WAIT_SECS`, not the old 60 s), `test_display_is_free_sees_a_bound_port`, `test_blocking_io_passes_values_and_messages_through`, `test_read_iso_entries_lists_only_isos`, `test_finalise_iso_rejects_and_removes_a_too_small_file` (the 10 MB floor still bites and the rejected body is removed)**) | [x] `vm_integration.rs` (**28** — +2 on 2026-10-24 (ROADMAP 32.2): an unusable download link is refused before dialling (non-http scheme, non-`.iso` name) and the route is admin-only ; 26 — **+2 on 2026-10-13 (b): `create` with `audio: true` attaches the device, and a Windows `iso_only` OS is refused on the ready-made path**; missing auth (400)/bogus (401)/non-admin (403) on **all** the endpoints (incl. `screen/ticket`) ; admin reaches each handler without 404/405 ; `available`/`os-options` without Incus ; `list` = clean message without socket leak ; `create` validation **before** Incus: name, unknown OS, unknown kind, short/absent password, invalid login, alpine as VM, **+ ISO: relative path/wrong extension/missing file, mutually exclusive ISO+OS, neither one, valid ISO → reaches Incus** ; `config` (bounds, empty body) ; snapshot name ; console **and** screen ticket require a running machine ; **+2026-10-23 (ROADMAP 19.2): 24 → 26 — `create_iso_still_names_why_the_file_is_refused` (a directory ending in `.iso` and a file under 10 MB each keep their own sentence through the `spawn_blocking` hop) and `iso_store_lists_and_deletes_through_the_blocking_pool` (`GET /api/vm/isos` lists only `.iso` files with their size, `DELETE` really removes the file, a second delete says "not in the store")**) | [x] `vm.spec.ts` (45 `test(` / 47 runtime, 14 categories ; **+2026-09-12: Appliance design migration — `PageLayout` (machine list) + detail drawer + catalog/ISO wizard in Tailwind-on-tokens, console/screen overlays kept, selectors `data-testid="vm-*"` (wizard → `[data-slot="dialog-content"]`), zero scoped CSS** — 3 initial states ; catalog **and ISO** wizard (mode toggle, Linux/Windows toggle, 1 vs 2 file pickers, no password field in ISO, blocking without ISO) through to "Cancel" ; backend contract by `fetch` (`os-options`, `list` shape incl. `has_screen`, `create` rejections catalog **and ISO**, screen ticket) ; detail drawer ; xterm console ; responsive 360/768/1920 ; a11y ; security (no secret exposed, non-admin rejected on all endpoints incl. `screen/ticket`, XSS name not reflected) ; keyboard ; network ; **real opt-in cycle `VM_E2E=1`** ; memory regression) ; **+2026-09-13: 2-pane master-detail — the detail drawer (formerly `fixed` portaled) becomes an inline 420px column to the right of the list (`ResizeObserver` split < 720px → a single pane), `vm-drawer`/`vm-d-specs`/`vm-d-danger` kept, Escape/X close preserved (`vm.spec.ts` 5.1/5.2 unchanged)** ; **+2026-10-13 (b): the ISO-only catalogue entries, the audio checkbox and the "open screen in a new tab" action are new. Spec not re-run** ; **+2026-10-23 (ROADMAP 19.1): 43 → 45 `test(` (47 runtime) — section 15 "Long Incus operations", fully stubbed so it needs no Incus: 15.1 a `start` whose wait expired shows the server's "still starting … (operation …)" sentence in the success banner (it used to be a red "Incus did not respond in time"), 15.2 a genuinely refused action still shows the server reason** |
 
-| 28 | Scheduled Tasks | [x] 2026-10-13 (c) — new screen, live-audited during its E2E run on a scratch instance (`:8091`): launcher opening, create/edit modal, run-now on `/bin/true`, disable/enable, delete-with-confirm, non-admin bounce ; **+2026-10-22 (ROADMAP 12.1): the overlap guard is real** — a manual run and a scheduler tick now share one process-wide `RUNNING` set (`TaskRunGuard`, released on drop), so the same task can no longer run twice; "Run now" answers `409` while a run is in progress ; **+2026-10-23 (ROADMAP 12.2/12.3/12.4): the cron is evaluated in the task's IANA timezone (blank = appliance timezone, applied to the host with `timedatectl`), an unparseable cron pauses the task after one recorded failure, and "Run now" answers `202` + a run id while the execution continues outside the request** | [x] `scheduled_tasks_scheduler.rs` (**12** — `TaskAction` validation matrix: absolute-path/no-shell/whitespace, device traversal, test-type enum, power whitelist, pool-name charset; `reference_time` 8-day cap ; **+2026-10-22 (ROADMAP 12.1): `a_task_cannot_run_twice_at_once` — the second claim is `Busy` and names the task, another task is unaffected, the claim is released on drop ; `manual_and_scheduled_paths_share_one_registry` — the claim taken by one path is seen by the other, both ways ; **+2026-10-23: `parse_timezone_accepts_iana_names_only`, `a_cron_is_evaluated_in_the_tasks_timezone` (winter vs summer Paris, appliance-zone fallback), `an_unknown_timezone_or_cron_is_an_error`, `weekday_normalisation_survives_the_timezone_hop`**) + `storage/scheduled_task_repo.rs` (8 — **+2026-10-23: timezone round-trip, `set_enabled` keeps the run summary, `pause_with_error` disables and clears the next run, `close_interrupted_runs` closes only `running` rows**) + `power.rs` (5 — `PowerAction` parse/verbs, governor metacharacter rejection, hdparm `-S` code mapping (1-20 min → ×12, 21-330 → 241-251, >330 rejected), `hdparm_args`, device-name basenames) + `handlers/scheduled_tasks.rs` (4 — **+2026-10-23: timezone canonicalisation and the next run precomputed in the task zone**) + `setup.rs` (**+2026-10-23: `test_timezone_grant_is_scoped_to_set_timezone` — the sudoers grant names `set-timezone *`, never the bare binary**) | [x] `scheduled_tasks_integration.rs` (**8** — CRUD cycle, auth matrix (anon 401-shape / non-admin 403 / admin 200), validation rejections (bad cron, payload/type mismatch, unknown type, non-absolute command, missing binary), **real run-now of `/bin/true` then `/bin/false` through the router** with run-history assertions, unknown-id shapes ; **+2026-10-22 (ROADMAP 12.1): `run_now_is_single_flight_against_itself` — a `/bin/sleep 1` run holds the task, the concurrent second POST is `409` with "already running", exactly one run row is written, and the claim is released so the next start succeeds ; **+2026-10-23 (12.4): `run_now_answers_202_and_records_history` — `202` + run id, the row then reaches `success`, and a failing command is recorded as a run failure, not a request error ; `timezone_is_validated_and_stored_per_task` ; `enable_toggle_keeps_the_run_summary`**) + `power_integration.rs` (9 — admin-only on every endpoint incl. host `reboot`, unknown action rejected without executing, governor values not offered by the kernel rejected, spindown device/range validation + save/list/clear round-trip) | [x] `tasks.spec.ts` (11 `test(` / 22 runtime across chromium+firefox — launcher, create, inline validation error, edit repopulates per-type payload, run-now flips status + runs drawer, disable/enable, delete confirm, non-admin cannot open ; **+2026-10-23: `2.3` timezone picker round-trip — the field is a `<select>` over `GET /settings/timezones` (`Europe/Lisbon` present, region `optgroup`s), it stores `Europe/Paris` and the row shows it, `4.2` asynchronous run-now (`Running` → `Success` with no reload), `4.3` an argument containing a space stays one argv entry**) |
-| 29 | Metrics | [x] 2026-10-13 (c) — new screen, live-audited during its E2E run on a scratch instance: five chart cards, range toggle group, empty state on a fresh DB ; **+2026-10-23 (ROADMAP 11): null semantics — a failed `/proc` read is a gap, not a `0.0`** (migration `056_metrics_nullable_series.sql` rebuilds `metric_samples` with every series nullable; each series averages on its own inside a bucket; `latest` answers `200` + `data: null` on a fresh install instead of `400`; the screen decides its empty state on all six series, drops a stale range answer, and prints `—` for a missing figure) | [x] `metrics.rs` (**19** — 2026-10-23, was 5: + per-series averaging and an all-null bucket, + `sample_from` (a failed read is `None` never `0.0`, a wholly failed tick is all nulls, the rate divides by the real elapsed time — 1 200 B over 120 s is 10 B/s, no previous instant / counter reset / frozen clock are `None`, CPU delta vs since-boot fallback), + the five `/proc` parsers on fixtures; the tolerance test now reads through `read_counters`, which reads each file once) | [x] `metrics_integration.rs` (**8** — 2026-10-23, was 5: the empty-DB `latest` is now `200` + `data: null`, + a stored `NULL` sample is a gap while a stored `0.0` stays a zero, + a null series does not drag down its neighbours in the same bucket, + `latest` keeps a null series null) | [x] `metrics.spec.ts` (**6 `test(`** — 2026-10-23, was 4: §5.1 stubs a temperature-only dataset and requires the charts, not "no data", with `—` for the series nobody measured; §5.2 stubs a 1.5 s `24h` answer and requires the newer `1h` figure to survive it. **Written on 2026-10-23; not run yet (per instruction)**, so the count is the test functions added, not a green run; the earlier 4 were 3 passed / 1 conditional skip on chromium, 3/3 firefox) |
+| 28 | Scheduled Tasks | [x] 2026-10-13 (c) — new screen, live-audited during its E2E run on a scratch instance (`:8091`): launcher opening, create/edit modal, run-now on `/bin/true`, disable/enable, delete-with-confirm, non-admin bounce ; **+2026-10-22 (ROADMAP 12.1): the overlap guard is real** — a manual run and a scheduler tick now share one process-wide `RUNNING` set (`TaskRunGuard`, released on drop), so the same task can no longer run twice; "Run now" answers `409` while a run is in progress ; **+2026-10-23 (ROADMAP 12.2/12.3/12.4): the cron is evaluated in the task's IANA timezone (blank = appliance timezone, applied to the host with `timedatectl`), an unparseable cron pauses the task after one recorded failure, and "Run now" answers `202` + a run id while the execution continues outside the request** | [x] `scheduled_tasks_scheduler.rs` (**12** — `TaskAction` validation matrix: absolute-path/no-shell/whitespace, device traversal, test-type enum, power whitelist, pool-name charset; `reference_time` 8-day cap ; **+2026-10-22 (ROADMAP 12.1): `a_task_cannot_run_twice_at_once` — the second claim is `Busy` and names the task, another task is unaffected, the claim is released on drop ; `manual_and_scheduled_paths_share_one_registry` — the claim taken by one path is seen by the other, both ways ; **+2026-10-23: `parse_timezone_accepts_iana_names_only`, `a_cron_is_evaluated_in_the_tasks_timezone` (winter vs summer Paris, appliance-zone fallback), `an_unknown_timezone_or_cron_is_an_error`, `weekday_normalisation_survives_the_timezone_hop`**) + `storage/scheduled_task_repo.rs` (8 — **+2026-10-23: timezone round-trip, `set_enabled` keeps the run summary, `pause_with_error` disables and clears the next run, `close_interrupted_runs` closes only `running` rows**) + `power.rs` (5 — `PowerAction` parse/verbs, governor metacharacter rejection, hdparm `-S` code mapping (1-20 min → ×12, 21-330 → 241-251, >330 rejected), `hdparm_args`, device-name basenames) + `handlers/scheduled_tasks.rs` (4 — **+2026-10-23: timezone canonicalisation and the next run precomputed in the task zone**) + `setup.rs` (**+2026-10-23: `test_timezone_grant_is_scoped_to_set_timezone` — the sudoers grant names `set-timezone *`, never the bare binary**) | [x] `scheduled_tasks_integration.rs` (**10** — CRUD cycle, auth matrix (anon 401-shape / non-admin 403 / admin 200), validation rejections (bad cron, payload/type mismatch, unknown type, non-absolute command, missing binary), **real run-now of `/bin/true` then `/bin/false` through the router** with run-history assertions, unknown-id shapes ; **+2026-10-22 (ROADMAP 12.1): `run_now_is_single_flight_against_itself` — a `/bin/sleep 1` run holds the task, the concurrent second POST is `409` with "already running", exactly one run row is written, and the claim is released so the next start succeeds ; **+2026-10-23 (12.4): `run_now_answers_202_and_records_history` — `202` + run id, the row then reaches `success`, and a failing command is recorded as a run failure, not a request error ; `timezone_is_validated_and_stored_per_task` ; `enable_toggle_keeps_the_run_summary`**) + `power_integration.rs` (9 — admin-only on every endpoint incl. host `reboot`, unknown action rejected without executing, governor values not offered by the kernel rejected, spindown device/range validation + save/list/clear round-trip) | [x] `tasks.spec.ts` (12 `test(` / 24 runtime across chromium+firefox — launcher, create, inline validation error, edit repopulates per-type payload, run-now flips status + runs drawer, disable/enable, delete confirm, non-admin cannot open ; **+2026-10-23: `2.3` timezone picker round-trip — the field is a `<select>` over `GET /settings/timezones` (`Europe/Lisbon` present, region `optgroup`s), it stores `Europe/Paris` and the row shows it, `4.2` asynchronous run-now (`Running` → `Success` with no reload), `4.3` an argument containing a space stays one argv entry**) |
+| 29 | Metrics | [x] 2026-10-13 (c) — new screen, live-audited during its E2E run on a scratch instance: five chart cards, range toggle group, empty state on a fresh DB ; **+2026-10-23 (ROADMAP 11): null semantics — a failed `/proc` read is a gap, not a `0.0`** (migration `056_metrics_nullable_series.sql` rebuilds `metric_samples` with every series nullable; each series averages on its own inside a bucket; `latest` answers `200` + `data: null` on a fresh install instead of `400`; the screen decides its empty state on all six series, drops a stale range answer, and prints `—` for a missing figure) | [x] `metrics.rs` (**20** — verified 2026-11-28; 19 on 2026-10-23, was 5: + per-series averaging and an all-null bucket, + `sample_from` (a failed read is `None` never `0.0`, a wholly failed tick is all nulls, the rate divides by the real elapsed time — 1 200 B over 120 s is 10 B/s, no previous instant / counter reset / frozen clock are `None`, CPU delta vs since-boot fallback), + the five `/proc` parsers on fixtures; the tolerance test now reads through `read_counters`, which reads each file once) | [x] `metrics_integration.rs` (**11** — 2026-11-28; 8 on 2026-10-23, was 5: the empty-DB `latest` is now `200` + `data: null`, + a stored `NULL` sample is a gap while a stored `0.0` stays a zero, + a null series does not drag down its neighbours in the same bucket, + `latest` keeps a null series null) | [x] `metrics.spec.ts` (**9 `test(`** — **9/9 green on Firefox and on Chromium against a live scratch instance (`:8099`, real `/proc` collector, 2026-11-28)**; was 6 on 2026-10-23, 4 before: §5.1 stubs a temperature-only dataset and requires the charts, not "no data", with `—` for the series nobody measured; §5.2 stubs a 1.5 s `24h` answer and requires the newer `1h` figure to survive it. **Written on 2026-10-23; not run yet (per instruction)**, so the count is the test functions added, not a green run; the earlier 4 were 3 passed / 1 conditional skip on chromium, 3/3 firefox. **+2026-11-28 (real-user pass): §5.3 stubs a load average of 143.34 and requires the axis to rise to 158 instead of clipping at the old fixed 4.0; §5.4 stubs 1 KiB/s rx against 100 KiB/s tx and requires one shared 112640 B/s ceiling, with the lines landing near the baseline and the top respectively; §4.1 now creates a non-admin with `role_id`, clears the forced password change through `PUT /users/{u}/password`, opens the screen and requires no retention select plus the read-only value; the launcher helper waits for `.hv-dock`, gives What's New 2 s to appear and retries the dock click, and API logins carry a 30 s timeout after two live failures on a loaded host. Frontend unit: `metricsChart.test.ts` (5) pins `axisMax` floors, headroom and non-finite inputs) |
 
 ### Notable sub-features (integrated into a screen above)
 
@@ -3147,23 +4884,20 @@ name, and at an md/LVM member disk (no mountpoint, sysfs `holders` set) and
 confirm the same; (f) confirm the destination-smaller-than-source refusal on
 two real devices of different sizes.
 
-**2026-10-21 — the Shares config-writing path needs a real host pass.** The
-validators, the `/etc/exports` parser/generator and the timeout plumbing are
-automated (unit + integration), but every effect below needs real root-owned
-files and real daemons: by house rule the integration suite never creates,
-toggles or deletes a real share. **To check on the next live-host pass:** (a)
-create an SMB share, confirm the appended `[name]` section, `smb.conf` reload
-(`systemctl reload smbd`) and reachability from a client; (b) create an NFS
-export, disable it from the UI — `/etc/exports` shows the line prefixed with
-`# homevault-nfs-disabled:<name>`, `exportfs -v` no longer lists it — then
-**reboot**, confirm it is still disabled, and re-enable it (line un-tagged,
-`exportfs -ra` restores it); (c) put two exports with the same basename in
-`/etc/exports` (`/data/media`, `/backup/media`) and confirm delete/update
-answers the new `400` naming both paths instead of touching either; (d) grant
-an SFTP share and confirm the `/etc/fstab` bind line is accepted by
-`mount -a` and removed on revoke; (e) hammer a slow `systemctl restart smbd`
-(e.g. by stopping smbd first) and confirm the 30 s timeout surfaces as a clean
-`success:false` message rather than a pending request.
+**2026-11-25 — Shares config-writing path: real-host results.** A scratch
+instance with real Samba, nfs-utils, vsftpd and the dedicated SFTP sshd verified
+SMB create/update/toggle/delete, guest and authenticated read/write, CIFS mount,
+read-only refusal and recycle; NFS named-export create/update/delete, v4.1
+mount read/write + read-only refusal, disable/enable and v3/v4.2 refusal;
+WebDAV PUT/GET/DELETE with an ACL-only grant; FTP and SFTP jailed
+upload/download/delete; recursive ACL grant/revoke and SMB `valid users`.
+The host configurations, mounts, test account/key, service state and temporary
+sudo grant were restored/removed afterwards. **Still to check on a later host:**
+(a) disabled NFS state across an actual reboot; (b) two live exports with the
+same basename returning the ambiguous-name `400`; (c) the generated SFTP bind
+line through `mount -a` and revoke; (d) a deliberately wedged
+`systemctl restart smbd` surfacing the bounded timeout. The timeout itself is
+covered by the unit deadline/kill tests.
 
 **2026-10-21 — the VPN routine needs a real host pass.** The start-verify
 plumbing is unit/integration tested at the pure-verdict level, but a genuine
@@ -3897,16 +5631,31 @@ is in *legacy* Svelte mode (no runes) → not touched by the reactivity bug of t
 Backup page.
 
 **AI Assistant (Chat)** left this list on 2026-09-06: unit tests
-`handlers/chat.rs` (11 — `system_prompt` per language fr/de/es/en
+`handlers/chat.rs` (20 — `system_prompt` per language fr/de/es/en
 + English fallback, `session_error_message`, `reset_ai_model`,
 `MODEL_CATALOG` + the recommendation scorer that runs against the real
-`/proc/meminfo` of the host, deserialization of the Ollama responses),
+`/proc/meminfo` of the host, deserialization of the Ollama responses,
+`supports_chat` so the knowledge base's embedding model is never offered as a
+chat model, and the prompt no longer naming a feature HomeVault does not ship),
 `tests/chat_integration.rs` (9), `tests/e2e/chat/chat.spec.ts` (22).
 **What is locked:** `send` / `send/stream` / `models` / `model`
 GET require a **session** (any role — chatting is not
 privileged, that was the meaning of the audit fix) ; `models/pull` and
-`model` PUT require **admin**. The clean fallback "AI unreachable" (never
+`model` PUT require **admin**, and the PUT refuses a model Ollama reports as
+non-chat. The clean fallback "AI unreachable" (never
 a 500) when Ollama is off is tested as a first-class case.
+**2026-11-29 live pass:** re-verified end to end on a seeded `:8098` instance
+with a real Ollama 0.40.19 + `gemma3:1b` + `nomic-embed-text` (`CHAT_E2E=1`
+22/22 on Firefox and on Chromium; `cargo test --lib` 3 074; frontend 521).
+The pass found and fixed six real defects — RAG ranked translation keys above
+the documentation (and, for a non-English question, attached the guide named by
+its best translation keys), the context budget delivered 1–2 of 5 passages, the
+prompt advertised an unshipped Media/HLS screen and did not forbid inventing a
+field, the embedding model was selectable as the chat model, the history key was
+global across accounts, and two server strings had drifted back to French; plus
+the installer's missing Ollama home repair and a `shares` guide that listed
+features without the procedure. Details and measurements: `docs/guides/rag.md`,
+`docs/guides/chat.md` and the CHANGELOG entry.
 Real conversation in **opt-in** `CHAT_E2E=1` (Ollama running + a model
 downloaded). **Verified end to end on 2026-09-06 with a real Ollama
 0.33.3 + `gemma3:1b` (CPU inference):** complete suite `CHAT_E2E=1`
@@ -4070,7 +5819,7 @@ fixed ; **+2026-10-23 (ROADMAP 17): 17 new** — the scheme allowlist, the
 sub-folder and output-name matrices, the download-root resolver including a
 symlink that leaves the root, the event-log redaction and the per-process RPC
 secret), `tests/downloader_integration.rs` (**13**) and
-`tests/e2e/downloader/downloader.spec.ts` (**46**). **Real condition
+`tests/e2e/downloader/downloader.spec.ts` (**48**). **Real condition
 really exercised:** a real `aria2c` downloads a file that
 the application serves itself (`/wallpapers/hv-01-thumb.webp`, ~25 KB,
 without Internet) into a disposable **sub-folder of the download root**
@@ -4926,7 +6675,27 @@ suites, `grep -cE '^\s*test\('` for the Playwright specs, and
 `npx playwright test --list --project=firefox` (which **lists**, never runs) for
 the runtime figure.
 
-**E2E totals: 1691 runtime tests across 43 spec files, 1616 by the `test(` grep.**
+**E2E totals: 2234 runtime tests across 76 Playwright files, 2125 by the `test(` grep (77 spec files on disk; the visual spec runs through its own config).**
+(2026-11-27, re-counted with `npx playwright test --project=firefox --list` and
+`grep -cE '^\s*test\(' tests/e2e/*/*.spec.ts` after the login gateway pass:
+`login.spec.ts` 102 → **107** `test(` / 103 → **111** runtime, the new 1.5/1.6
+header-and-clock roles, the checkbox section rewritten (switch → checkbox) plus
+5.5/5.6 (the confirmation gesture and its reduced-motion collapse), and 27.6
+(the passkey button's full width).
+(2026-11-24, re-counted with `npx playwright test --project=firefox --list` and
+`grep -cE '^\s*test\(' tests/e2e/*/*.spec.ts` after this pass's addition:
+`explorer.spec.ts` 84 → **85** `test(` / 86 → **87** runtime, the new §3.4
+refusal-above-the-dialog test. The two totals are the ones measured on the
+working tree at that date, not an increment of the previous row.)
+(2026-11-22, re-counted with `npx playwright test --project=firefox --list` and
+`grep -cE '^\s*test\(' tests/e2e/*/*.spec.ts` after this pass's additions:
+`rescue.spec.ts` 57 → **60** `test(` / 59 → **62** runtime,
+`settings.spec.ts` 123 → **127** `test(` / 114 → **131** runtime,
+`directory/directory.spec.ts` 39 → **41** `test(` / 39 → **41** runtime.)
+(2026-11-21, re-counted with `npx playwright test --project=firefox --list` and
+`grep -cE '^\s*test\(' tests/e2e/*/*.spec.ts` — the Account additions of that pass are
+`account.spec.ts` 80 → **83** `test(` / 83 → **86** runtime and
+`account/identity.spec.ts` 17 → **18** runtime.)
 (2026-10-24, ROADMAP 31.1: `docker.spec.ts` 64 `test(` / 66 runtime → **67 / 69**, the new §17.
 2026-10-25, ROADMAP 34.1: `design/typography.spec.ts` 7 `test(` / 11 runtime → **11 / 15**, the new §6.)
 The difference comes from tests built in a `for` loop (one `test(` line, N
@@ -4935,28 +6704,28 @@ differ, in the Quotas style (`N runtime / M test(`):
 
 | Spec | `test(` | runtime |
 |---|---|---|
-| `account/account.spec.ts` | 73 | 75 |
-| `backup/backup.spec.ts` | 30 | 32 |
+| `account/account.spec.ts` | 83 | 86 |
+| `backup/backup.spec.ts` | 36 | 39 |
 | `chat/chat.spec.ts` | 20 | 22 |
-| `cloudsync/cloudsync.spec.ts` | 29 | 33 |
+| `cloudsync/cloudsync.spec.ts` | 31 | 37 |
 | `dashboard/dashboard.spec.ts` | 46 | 48 |
 | `design/typography.spec.ts` | 11 | 15 |
 | `docker/docker.spec.ts` | 67 | 69 |
-| `downloader/downloader.spec.ts` | 46 | 48 |
-| `explorer/explorer.spec.ts` | 62 | 64 |
+| `downloader/downloader.spec.ts` | 48 | 51 |
+| `explorer/explorer.spec.ts` | 85 | 87 |
 | `groups/groups.spec.ts` | 61 | 63 |
 | `health/health.spec.ts` | 35 | 37 |
 | `journal/journal.spec.ts` | 30 | 32 |
-| `login/login.spec.ts` | 97 | 101 |
+| `login/login.spec.ts` | 107 | 111 |
 | `network/network.spec.ts` | 48 | 50 |
 | `password-change/password-change.spec.ts` | 14 | 16 |
 | `quotas/quotas.spec.ts` | 41 | 43 |
 | `raid/raid.spec.ts` | 43 | 45 |
-| `rescue/rescue.spec.ts` | 57 | 59 |
+| `rescue/rescue.spec.ts` | 60 | 62 |
 | `security/security.spec.ts` | 41 | 43 |
-| `settings/settings.spec.ts` | 111 | 114 |
+| `settings/settings.spec.ts` | 127 | 131 |
 | `setup/setup.spec.ts` | 96 | 100 |
-| `shares/shares.spec.ts` | 53 | 55 |
+| `shares/shares.spec.ts` | 61 | 63 |
 | `storage/storage.spec.ts` | 40 | 48 |
 | `syncthing/syncthing.spec.ts` | 30 | 34 |
 | `terminal/terminal.spec.ts` | 77 | 81 |
@@ -4970,8 +6739,8 @@ differ, in the Quotas style (`N runtime / M test(`):
 `login_integration.rs` 62→61, `login_pam_integration.rs` 3→9, `setup.rs`
 85→88, `setup_integration.rs` 60→59, `quota.rs` 21→20 (both rows),
 `handlers/user_homes.rs` 7→8, `pools.rs` 24→35, `snapshots.rs` 4→6,
-`storage_integration.rs` 28→30, `disk.rs` 66→70, `browser.rs` 11→17,
-`handlers/explorer.rs` 17→38, `media_ticket.rs` 4→5,
+`storage_integration.rs` 28→30, `disk.rs` 66→70, `browser.rs` 11→21; Explorer `browser.rs` 45→47, `handlers/explorer.rs` 52 unit tests, `explorer_integration.rs` 105,
+`handlers/explorer.rs` 17→38 (prior note); current grep: 43 unit tests, `media_ticket.rs` 4→5,
 `share_links_integration.rs` 11→12, `rescue/validator.rs` 34→25,
 `rescue/jobs.rs` 5→4, `progress_integration.rs` 8→9, `handlers/chat.rs` 14→17,
 `settings_persistence.rs` 7→15, `security_integration.rs` 25→26,
@@ -6107,7 +7876,7 @@ notification events `certificate.issued` / `certificate.renewal_failed`, and
 | `tests/identity_integration.rs` | 9 | device listing / revoking one / revoking all; refusing another account's device; an address *not* stored until the code comes back; a wrong code failing; a trusted device skipping the second factor while another account's does not; a wrong password never reaching the device check; recovery answering the same for every case |
 | `tests/e2e/settings/acme.spec.ts` | 5 | the card's controls, the status badge being a documented value, a copied URL refused without storing, the DNS fields appearing only for `dns-01` |
 | `tests/e2e/settings/ddns.spec.ts` | 7 | provider switching, the custom-URL rules, the own-save button, a refused save leaving the stored config untouched |
-| `tests/e2e/account/identity.spec.ts` | 17 | the empty trusted-device state, "revoke every device" disabled while nothing is trusted, the rescue form, a malformed address refused, an unknown account getting the generic recovery answer, a wrong code keeping the user signed out, the opt-in switch setting an `HttpOnly`/`SameSite=Strict` cookie |
+| `tests/e2e/account/identity.spec.ts` | 18 | the empty trusted-device state, "revoke every device" disabled while nothing is trusted, the rescue form, a malformed address refused, an unknown account getting the generic recovery answer, a wrong code keeping the user signed out, the opt-in switch setting an `HttpOnly`/`SameSite=Strict` cookie |
 
 `cargo test --lib` **1817 passed, 0 failed**; the whole tree (`cargo test`)
 is **2 893 passed, 0 failed** across 63 integration suites plus the lib and
@@ -6737,13 +8506,17 @@ stability, group-per-share) plus the `shares.rs` VFS-block tests;
 
 **P2.3 — Backup destination.** `src/backup_target.rs`,
 `src/backup_target_scheduler.rs`, `src/handlers/backup_target.rs`, the
-**Backup destination** app, migration `070`. **14 unit** (12 + 2 scheduler),
-**`backup_target_integration` 8/8`.
+**Backup destination** app, migration `070`. **16 unit** (13 + 2 scheduler + 1 handler),
+**`backup_target_integration` 14/14`.
 
 **P2.4 — Snapshot replication.** `src/replication.rs`,
 `src/replication_scheduler.rs`, `src/handlers/replication.rs`, the
-**Replication** app, migration `069`. **17 unit** (14 + 3 scheduler),
-**`replication_integration` 7/7**.
+**Replication** app, migration `069`. **19 unit** (16 + 3 scheduler),
+**`replication_integration` 9/9**. Real Btrfs full/incremental/retention and a
+scheduler-triggered run verified on 2026-11-25, including destination content
+read-back and preservation of a foreign read-only subvolume. A failed scheduled
+run now waits for its normal interval instead of retrying and notifying on every
+60-second poll.
 
 **P2.5 — Immutable snapshots.** `src/snapshot_locks.rs`,
 `src/snapshot_lock_scheduler.rs`, `src/handlers/snapshot_locks.rs`, migration
@@ -6800,7 +8573,7 @@ been type-checked):
 |---|---|---|
 | `tests/e2e/shares/time-machine.spec.ts` | 6 | Only SMB shares get a row; the AFP/SMB copy; the optimistic toggle rolls back on refusal; size sent in GB with 0 = unlimited; 360px |
 | `tests/e2e/shares/rsync.spec.ts` | 8 | The tab, the empty state, the picker offering only real shares, no request on load, a stored password never rendered, a refused save surfacing the reason, keyboard + 360px |
-| `tests/e2e/backup/destinations.spec.ts` | 9 | Empty state, tenant row, over-quota wording, one-time secrets (and never in a URL or localStorage), refused creation, rotate-cancel, missing-binary warnings, failed load, 360px |
+| `tests/e2e/backup/destinations.spec.ts` | 15 | Empty state, tenant row, over-quota wording, one-time secrets and usable REST auth variables, refused creation, rotate-cancel and token-only rotation, exact quota bytes, verification toggle, delete-cancel/purge, missing-binary warnings, failed load, 360px ; **2026-11-25: +2 — 2.2a an invalid computer name is refused in the dialog with no POST, 2.2b an out-of-range port (70000) is refused next to the field with no PUT; the backup spec re-run with it — 50 passed / 1 skipped on Firefox** |
 | `tests/e2e/backup/replication.spec.ts` | 11 | Empty state, capability line, job row, recorded error, client-side required fields, the exact payload a job sends, SSH fields, dry run copying nothing, run-now confirm, delete warning, icon-button names at 360px |
 | `tests/e2e/storage/snapshot-locks.spec.ts` | 9 | The lock list, empty and lapsed wording, plain release of a lapsed lock, the typed-phrase gate and the phrase it sends, cancel firing nothing, a refused release surfacing the reason, days validation, 360px + no duplicate ids |
 
@@ -7121,8 +8894,8 @@ document at `{DATA_DIRECTORY}/data/traffic_control.json` — no migration.
 
 | Test | What it pins |
 |---|---|
-| `traffic_control::tests` (**15**) | `valid_interface_name` (length, charset, `lo`), `validate` (unknown/duplicate service, rate bounds, window days and times, enabled-requires-interface), `ScheduleWindow::covers` incl. the midnight and Sunday→Monday wrap, the exact `build_commands` pipeline, `teardown_command`, `capabilities` (every service once, `supports_download_limit: false`), `inactive_reason_code` for each gate, `load`/`save` round-trip with an absent file |
-| `traffic_control_integration` (**6/6**) | auth matrix (reads need a session, `PUT`/`pause`/`apply` need an admin → 401/403), the `GET` payload shape (`settings`/`capabilities`/`interfaces`/`state`, `management_ports == [22,80,443,8443]`), seven validation refusals, `pause` rejecting a non-boolean, a policy round-trip through `PUT` → fresh `GET` → the JSON file on disk, pause ⇄ resume |
+| `traffic_control::tests` (**17**) | `valid_interface_name` (length, charset, `lo`), `validate` (unknown/duplicate service, rate bounds, window days and times, enabled-requires-interface), `ScheduleWindow::covers` incl. the midnight and Sunday→Monday wrap, the exact `build_commands` pipeline (**del + add root**, trunk/children hierarchy), the default class ceiling, `teardown_command`, `is_missing_qdisc_error`, `capabilities` (every service once, `supports_download_limit: false`), `inactive_reason_code` for each gate, `load`/`save` round-trip with an absent file; `network::tests::test_parse_default_route_interface_picks_the_lowest_metric_default` |
+| `traffic_control_integration` (**8/8**) | auth matrix (reads need a session, `PUT`/`pause`/`apply` need an admin → 401/403), the `GET` payload shape (`settings`/`capabilities`/`interfaces`/`state`, `management_ports == [22,80,443,8443]`), seven validation refusals, `pause` rejecting a non-boolean, a policy round-trip through `PUT` → fresh `GET` → the JSON file on disk, pause ⇄ resume, **the honest state** (`shaping:false` / `wanted:true` / `reason_code:apply_failed`) and **the picker order** (default-route interface first) |
 
 No integration test names a real interface: `apply_sync` returns
 `"No interface is selected"` before it can run `sudo tc`, so the suite never
@@ -7134,8 +8907,8 @@ by the unit tests instead.
 `--hv-app-traffic-control-grad`), `[traffic]` + `app_traffic-control_*` keys in
 `en/fr/de/es`.
 
-**E2E.** `tests/e2e/network/traffic-control.spec.ts` — 11 tests, **run green on
-2026-11-01: 11/11 Firefox and 11/11 Chromium** against a scratch instance
+**E2E.** `tests/e2e/network/traffic-control.spec.ts` — **15 tests**, **run green
+on 2026-11-27: 15/15 Firefox** (11/11 Firefox and 11/11 Chromium on 2026-11-01) against a scratch instance
 (`PORT=8096`, isolated `DATA_DIRECTORY`, `e2eadmin` seeded through
 `POST /api/auth/setup`). Every `/api/network/traffic-control*` call is
 intercepted with `page.route`, so the spec proves the screen and never touches
@@ -7148,6 +8921,58 @@ intercepted with `page.route`, so the spec proves the screen and never touches
 | 3 — Schedule | a window is added and a day toggled (default Mon–Fri, Saturday off → on) and posted; a window is removed with no `PUT` |
 | 4 — Pause and apply | pause-all posts `{paused:true}`, updates the status and flips the button to Resume; apply-now re-applies without saving |
 | 5 — Accessibility | each weekday toggle measures ≥44 px in both axes and carries `aria-pressed`; every rate input resolves a non-empty label |
+
+**2026-11-27 — Traffic control closed against a real host: four live defects
+fixed, and the tunnel measured.** The suite was green but the app was not
+usable: nothing in it ever ran `tc`, because the E2E intercepts every call and
+the integration tests deliberately keep the interface empty. A privileged
+scratch instance on a dedicated `veth` pair (so the host's own uplink was never
+shaped) exposed:
+
+1. **`tc qdisc replace` on an existing HTB root always fails** —
+   `Error: Change operation not supported by specified qdisc` (iproute2 6.1.0).
+   The pipeline only ever worked on the very first apply; every later save
+   answered "The policy could not be applied" and kept the *previous* limits,
+   so an admin could not change a rate, add a service or pause. The root is now
+   deleted then added, and a `del` on an interface that was never shaped
+   (`Cannot delete qdisc with handle of zero`) is treated as the desired end
+   state.
+2. **One service limit throttled the whole interface, management traffic
+   included.** The classes were attached to the root (`parent 1:`) and the
+   trunk carried the sum of the limits — HTB lends tokens down a hierarchy,
+   never sideways, so the default class (which also carries SSH, the web UI and
+   the per-app proxy, since no filter matches them) could not borrow anything.
+   Measured: 239 kB/s on an unlisted port while a single 2000 kbit/s SMB rule
+   was active. The tree is now trunk (`DEFAULT_CLASS_CEIL_KBPS`, 1 Gbit/s) →
+   children, and the default class keeps `rate` = sum but `ceil` = the ceiling.
+   Re-measured: 110 MB/s unlisted, 119 kB/s on a 1000 kbit/s WebDAV class.
+3. **The status card reported the policy as if it were the kernel.** An apply
+   that failed (an interface that disappeared between selection and save, a
+   reboot, a hand-run `tc qdisc del`) still answered `shaping: true` next to
+   the red "could not be applied" alert. `state.shaping` is now
+   `should_shape() && queue_present(interface)` (read-only `tc qdisc show`, no
+   privilege), `state.wanted` reports the policy, and a wanted-but-absent
+   queue answers `reason_code: apply_failed`.
+4. **The validation refusals reached a French UI in English** — seen live as
+   "The limit for 'smb' must be between 0 and 10000000 kbit/s". Every traffic
+   sentence is now mapped to a `traffic.err_*` key in the four locales, guarded
+   by `serverMessages.test.ts`.
+
+Plus one usability defect: the interface picker listed one ephemeral `veth*`
+per container ahead of the real uplink (eight of them, real interface last on
+the development box). It now sorts the default-route interface first
+(`network::default_route_interface()`, from `/proc/net/route`), then the
+addressable ones, then `veth*` — nothing hidden.
+
+**Measured live** (privileged instance, root deployment, real kernel `tc`): the
+HTB tree built from the API, a 1000 kbit/s WebDAV class at 119 kB/s against
+110 MB/s unlisted, a second save actually changing the rate, pause removing the
+queue and resume rebuilding it, and the scheduler restoring the queue ~40 s
+after a schedule edit with **no request**. Counts: `src/traffic_control.rs`
+**15 → 17**, `network.rs` +1, `traffic_control_integration.rs` **6 → 8**,
+`traffic-control.spec.ts` **11 → 15**, `serverMessages.test.ts` +3 (50 in the
+file). Not verifiable here: a real 2.5G/10G uplink's throughput ceiling and
+IFB/ingress (not implemented by design).
 
 **Two spec defects found and fixed by the run** (both were mine, not the
 product's): the dock tile is now located by
@@ -7190,13 +9015,15 @@ single document).
 
 | Test | What it pins |
 |---|---|
-| `iscsi::tests` (**16**) | `valid_backstore_name`, `valid_iqn` (prefix, reverse-domain part, charset, length, `..`), `valid_portal_address` (IP literals only), `valid_portal_port`, `valid_lun`, `validate_chap` (both halves together, 12–16 characters per RFC 7143, printable ASCII), `validate_target` over every collection (no portal, duplicate portal, duplicate LUN, duplicate initiator case-insensitively), `chap_scope` per target+initiator and case-insensitive, the fileio-vs-block backstore commands, `backstore_delete_command` naming the object and never the file, the exact target pipeline **with `enable` last**, teardown naming exactly one IQN, `module_commands` covering only the missing modules, `redact` masking `password=` and leaving other `key=value` alone, settings defaulting to off, `delete_backing_file` refusing a relative path |
-| `iscsi_integration` (**8/8**) | auth matrix (reads need a session, all eight mutations need an admin → 401/403), the `GET` payload shape (`settings`/`capabilities`/`backstores`/`targets`/`defaults`/`paths`/`state`), nine validation refusals (space in a name, path outside the data directory, block path outside `/dev`, size under 1 MiB, unknown kind, no portal, bad IQN, LUN on a missing disk, duplicate LUN, duplicate initiator, CHAP without a secret, short secret) with nothing persisted, the disk→export round trip (LUN `backstore_name`, `has_secret`, `lun_count`, the secret **never** echoed), an update with `secret: null` keeping the sealed blob, an IQN rename refused as "cannot be changed in place", deleting a disk a LUN still serves refused, `delete_file=true` needing `confirm=<name>`, a block store refused when the device does not exist, and apply reporting `no_targetcli` with an **empty** command list on this host |
+| `iscsi::tests` (**23**) | `valid_backstore_name`, `valid_iqn` (prefix, reverse-domain part, charset, length, `..`), `valid_portal_address` (IP literals only), `valid_portal_port`, `valid_lun`, `validate_chap` (both halves together, 12–16 characters per RFC 7143, printable ASCII), `validate_target` over every collection (no portal, duplicate portal, duplicate LUN, duplicate initiator case-insensitively), `chap_scope` per target+initiator and case-insensitive, fileio/block/zvol command routing, fileio read-only through ACL `write_protect`, `backstore_delete_command` naming the object and never the file, the exact target pipeline **with `enable` last** and explicit CHAP authentication, teardown naming exactly one IQN, idempotent missing-object teardown, `module_commands` covering only the missing modules, targetcli auto-portal/auto-disable preference handling, `free_bytes_at` measuring the parent for a not-yet-created file, `redact` masking `password=` and leaving other `key=value` alone, settings defaulting to off, `delete_backing_file` refusing a relative path |
+| `iscsi_integration` (**13/13** — 3 of them skip, reason printed, on a non-root shell that cannot `sudo` while `targetcli` is installed: they must complete a real teardown, which the root appliance and the root CI runner cover; **verified 2026-11-28: 13/13 as root with 0 skips**) | auth matrix (reads need a session, all eight mutations need an admin → 401/403), the `GET` payload shape (`settings`/`capabilities`/`backstores`/`targets`/`defaults`/`paths`/`state`), validation refusals with nothing persisted, the disk→export round trip (LUN `backstore_name`, `has_secret`, `lun_count`, the secret **never** echoed), an update with `secret: null` keeping the sealed blob, an IQN rename refused as "cannot be changed in place", deleting a disk a LUN still serves refused, `delete_file=true` needing `confirm=<name>`, a block store refused when the device does not exist, zvol guards, and apply reporting `no_targetcli` with an **empty** command list |
+| `iscsi_repo` unit (`src/storage/iscsi_repo.rs`, **2**, 2026-11-28) | `delete_target_purges_its_children_without_relying_on_the_cascade` — an in-memory pool with `PRAGMA foreign_keys = OFF` proves the delete cleans `iscsi_luns`/`iscsi_portals`/`iscsi_acls` itself (the pragma only reaches one pooled connection), so a backstore can never be left permanently undeletable; plus `delete_target_still_reports_a_missing_row` |
+| `iscsi_hardware_integration` (**4/4**, 2026-11-25) | real LIO target + `iscsiadm`: byte-for-byte write/read, CHAP refusal without/wrong credentials and acceptance with the sealed secret, read-only fileio write refusal, and idempotent re-apply with data preserved |
 
-Nothing in the suite touches the machine: this host has no `targetcli`, so
-`apply_sync` returns `reason_code: "no_targetcli"` with zero commands before it
-can run anything. The `else` branch asserts the report is merely coherent, so
-the test also passes on a machine that does have the LIO stack.
+The HTTP integration suite was run unprivileged with `targetcli` temporarily
+hidden, so its capability-refusal branch is exercised without touching the host.
+The opt-in hardware suite was then run as root against the real LIO stack; Cargo
+itself stayed unprivileged so `target/` never became root-owned.
 
 **Frontend.** `frontend/src/routes/Iscsi.svelte` — `PageLayout` + `SectionCard`,
 a `role="status"` banner, `theme/Modal` for both editors (focus trapped and
@@ -7206,9 +9033,11 @@ a `Toggle`) with the consequence named. Desktop registry: `appDefs` id `iscsi`,
 Storage category, admin-only, gradient token `--hv-app-iscsi-grad`; `[iscsi]` +
 `app_iscsi_*` keys in `en/fr/de/es`.
 
-**E2E.** `tests/e2e/storage/iscsi.spec.ts` — 16 tests, **run green on 2026-11-01:
-16/16 Firefox and 16/16 Chromium** against a scratch instance (`PORT=8080`,
-isolated `DATA_DIRECTORY`, `e2eadmin` seeded through `POST /api/auth/setup`).
+**E2E.** `tests/e2e/storage/iscsi.spec.ts` — 21 tests, **run green on 2026-11-25:
+19/19 Firefox** against a scratch instance (`PORT=8099`, isolated
+`DATA_DIRECTORY`, `e2eadmin` seeded through `POST /api/auth/setup`); **§8
+(+2, 2026-11-27)** then added the pre-checked-gesture guards 8.1/8.2, which
+bring the file to **21** `test(`.
 Every `/api/storage/iscsi*` call is intercepted with `page.route`, so the spec
 proves the screen and never runs `targetcli`.
 
@@ -7239,7 +9068,7 @@ itself: `getByRole('checkbox').check()` is unreliable on bits-ui checkboxes —
 | `cargo test --lib dependencies` | 21/21 (after `targetcli-fb` was added to `installer/install.sh`) |
 | `cd frontend && npm run check` | 0 errors / 0 warnings |
 | `cd frontend && npm run build` | green |
-| `iscsi.spec.ts` Firefox / Chromium | **16/16** / **16/16** |
+| `iscsi.spec.ts` Firefox / Chromium | **16/16** / **16/16** (that run predates §8; the file is now **21** `test(` — 8.1/8.2 added 2026-11-27) |
 
 The dependency test caught a real omission: `DependencySpec` claimed
 `targetcli-fb` was installed by `installer/install.sh` while the script never
@@ -8180,3 +10009,296 @@ Playwright run. `cargo fmt --check`, `cargo check --lib`,
 recovery_hardware_integration --no-run` compile clean. Run before release:
 `cargo test --lib storage::recovery`, then the opt-in hardware suite on a
 disposable root host.
+
+---
+
+## 2026-11-22 — Storage (app 15) and RAID (app 16): real-host verification
+
+**Scope.** Both apps were walked on a scratch instance (FR host, seeded admin),
+then drove a **real mdadm lifecycle on loop devices** with the binary running as
+root (the appliance's own configuration): create a RAID 1 through
+`POST /storage/raid` (tracked job) → listed by `GET /storage/virtual-disks` →
+`--action check` → grow onto a third disk → level change → `POST
+…/destroy` with the typed name + the admin password. Destroy was verified to
+stop the array, remove the `/etc/fstab` and `/etc/mdadm/mdadm.conf` entries and
+`--zero-superblock` every member.
+
+**Bugs found and fixed.**
+1. **Destroy never worked on a non-English host.** The kernel-side
+   `umount /dev/md/<name>` check tolerates only the English "not mounted"
+   wording; on a French host it answers `non monté`, so the teardown aborted
+   *after* unmounting — array still assembled, config entries intact, card
+   stale. `crate::utils::process` now pins `LC_ALL=C` on every bounded child.
+2. **Destroy never zeroed the member superblocks.** The member list was read
+   *after* `mdadm --stop`, where `--detail` cannot answer, so the disks stayed
+   "in use" for the RAID wizard forever. Read before stopping.
+3. **A live array was offered as a foreign pool.** `--examine --scan` names it
+   `/dev/md/<name>` while the kernel node is `/dev/md127`; the name-only match
+   missed it and Storage showed an Import button for a mounted virtual disk.
+   The assembled set now comes from the UUIDs in `mdadm --detail --scan`.
+4. **A healthy array showed "Unknown" with a warning triangle.** Native 1.2
+   metadata has no `state=` in `--detail --scan`; health now comes from
+   `/sys/block/mdX/md/{degraded,array_state}`.
+5. **RAID 1 → RAID 5 was offered for arrays mdadm refuses** (`Can only convert
+   a 2-device array to RAID5`, mdadm 4.3, verified live). Now two-device only,
+   with a warning that the result has no parity until a third disk is added.
+6. **A 300 MB virtual disk read "0 GB / 0 GB"** — the capacity pair knew only
+   GB/TB. Now B/KB/MB/GB/TB.
+7. **`Parse error:` reached the user** in front of every creation refusal.
+   `DiskError::InvalidRequest` prints the sentence alone.
+8. **English enum words in every non-English UI**: disk role, S.M.A.R.T.
+   verdict, pool health, scrub state, and the RAID wizard's in-use reason. All
+   mapped (`$lib/utils/storageDisplay.ts` + `serverMessages.ts` rules).
+9. **The RAID launcher said "Creating or deleting an array erases its member
+   disks"** — RAID is creation-only since 2026-09-06; corrected in four
+   locales, along with the French mistranslations of "array" as "tableau".
+
+**Tests.** `disk.rs` **82 → 84** (the RAID 1 → RAID 5 shape, real mdadm
+behaviour), `pools.rs` **35 → 38** (assembled named array, case-insensitive
+UUID, health label), `utils/process.rs` **28 → 30** (the C locale is pinned on
+both helpers), `frontend/src/lib/utils/storageDisplay.test.ts` (new, 8 cases)
+and `serverMessages.test.ts` (+7 Storage/RAID cases); `storage.spec.ts` +15.1
+(a mocked array's healthy label, MB capacity and localized idle state),
+`raid.spec.ts` +2.5 (the in-use reason is not English).
+
+**Run.** `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings`
+clean, `npm run check` 0 errors, `npm test` **484 / 484**, and the two specs
+together — `npx playwright test tests/e2e/storage/storage.spec.ts
+tests/e2e/raid/raid.spec.ts --workers=1 --retries=0` — **168 passed / 28
+skipped / 0 failed** on 196 collected (both browser projects; the skips are the
+opt-in hardware paths: `STORAGE_E2E_LOOP`, `RAID_E2E_DEVICES`).
+
+---
+
+## 2026-11-22 — Installer package coverage on a real desktop host
+
+**Question asked.** "Are the packages that are missing on this host covered by
+the installer?" — answered by running the installer's own probes against this
+machine (Linux Mint 22.3 = Ubuntu 24.04 base, a normal desktop, nothing from
+Step 2 pre-installed by HomeVault).
+
+**Coverage.** 32 packages named by `installer/install.sh` are not installed
+here. All 32 resolve correctly:
+
+- **30 are installed by the script** and have an install candidate in this
+  host's configured repositories: `smartmontools`, `zfsutils-linux`, `samba`,
+  `samba-common-bin`, `nfs-kernel-server`, `nfs-common`, `incus`,
+  `nut`, `snmpd`, `snmp`, `restic`, `syncthing`, `targetcli-fb`,
+  `gddrescue`, `testdisk`, `vsftpd`, `wireguard-tools`, `wsdd2`,
+  `miniupnpc`, `dnsmasq`, `clamav`, `clamav-freshclam`, `ffmpeg`, `mutt`,
+  `pv`, `aria2`, `virtiofsd`, `docker-compose-v2`, `udiskie`, `sqlite3` —
+  i.e. the corresponding screens stop reporting "not installed" after one
+  installer run. (`qemu-system-x86`, `qemu-system-modules-spice`, `swtpm`,
+  `swtpm-tools` and `ovmf` are already installed here.)
+- **2 are guarded fallbacks** that are correctly skipped in favour of the
+  available primary: `exfat-utils` → `exfatprogs` (already installed here) and
+  `docker-compose-plugin` → `docker-compose-v2` (available). The third
+  alternate-name pair, `p7zip-full` → `7zip`, is already satisfied here
+  (`7zip` installed). `docker compose version` answers, so Compose needs
+  nothing.
+- Reverse direction: all 22 binaries HomeVault executes but that are missing
+  here (`smartctl`, `zpool`, `zfs`, `smbd`/`exportfs` via their services,
+  `incus`, `clamscan`, `snmpd`/`snmpget`/`snmpwalk`, `upsc`/`upsd`, `wg`,
+  `targetcli`, `upnpc`, `mutt`/`sendmail`/`msmtp`, …) map to a package the
+  installer installs — `test_every_commanded_binary_has_an_install_source`
+  guards this and passes. `dracut` is the documented best-effort initramfs
+  fallback (`update-initramfs` is the Debian path and is present).
+
+**Bug found and fixed — `pkg_available` was false for every package.**
+`installer/install.sh` runs under `set -euo pipefail`, and the probe was
+`apt-cache policy "$1" | grep -q "Candidate: [^(]"`: `grep -q` exits on its
+first match, `apt-cache` dies of SIGPIPE, and `pipefail` reports the pipeline
+as failed. Verified on this host: under the script's own mode, **every**
+package (including ones with a candidate) answered "unavailable". Consequences
+on a real install:
+
+| Decision | Taken branch (before) | Effect |
+|---|---|---|
+| `7zip` / `p7zip-full` | always `p7zip-full` | 7z missing on Debian 12+/Ubuntu 23.04+ (name gone) |
+| `exfatprogs` / `exfat-utils` | always `exfat-utils` | `mkfs.exfat` missing on Ubuntu 24.04 — "format as exFAT" dead |
+| `docker-compose-v2` / repo | always the third-party repo | needless Docker repo (and no Compose if it is unreachable) |
+| `ensure_incus_repo` | always adds backports/Zabbly | repository drift on a host whose base repos carry Incus |
+| `virtiofsd` | skipped | VM shared folders unavailable |
+
+`pkg_available` now captures the whole policy (no `-q` consumer, no SIGPIPE)
+and rejects `Candidate: (none)`; `pkg_installed` captures dpkg's status the
+same way. The same `… | grep -q` hazard was removed from `sudo_is_classic`
+(a SIGPIPE there reads as "classic sudo" on a sudo-rs host, skipping the switch
+every sudoers grant depends on) and from `init_incus_daemon`'s "already
+initialized" check. Both probes were moved **above** the `HV_LIB_ONLY` return
+so the shell suites can exercise them.
+
+**Tests.** `installer/tests/dependency-probes.test.sh` (new, **13 assertions**):
+both helpers exercised under `set -euo pipefail` against real dpkg/apt, the
+`(none)` candidate rejected, the five alternate-name guards asserted, and the
+source scanned so `apt-cache | grep -q` cannot come back. Wired into
+`installer.yml` and `.opencode/scripts/hv-test.sh installer` (5 → 6 suites).
+`src/dependencies.rs` gains `test_install_sh_package_probes_survive_pipefail`
+(21 → 22 tests) so plain `cargo test` catches it too.
+
+**Run.** `cargo test --lib` **2997 / 0**, `cargo fmt --check` clean,
+`cargo clippy --all-targets -- -D warnings` clean, `.opencode/scripts/hv-test.sh
+installer` **6 / 6 suites passed**.
+
+---
+
+## 2026-11-22 — Explorer (app 17): real-user pass and fixes
+
+**Scope.** The Explorer was walked as a person on the scratch instance (FR UI,
+seeded admin) — every sidebar section, the toolbar, and the primary action of
+each surface: browse, sort, list/grid, search (exact + fuzzy), new folder,
+upload, preview, inline edit + save (verified byte-for-byte on disk), download,
+rename, permissions, compress → extract (byte-identical round-trip through the
+FolderPicker), trash → restore (byte-identical), Rewind ("no earlier version" on
+a non-ZFS folder), network discovery, network locations, share-by-link, file
+requests, the transfers tray, and the drag-drop overlay. Console and network
+panels were watched throughout: no uncaught exception, no unexplained 4xx/5xx.
+
+**Bugs found and fixed.**
+
+1. **The Permissions dialog offered a wrong mode — and would have locked the
+   owner out.** It rebuilt the octal value from the listing's `permissions`,
+   which is the *owner triad only* (`rw-`): a `0664` file was pre-filled as
+   `006`, and the dialog's own default removed the owner's read/write.
+   `GET /explorer/permissions` now answers `mode` (real octal, special bits
+   masked), the dialog reads it before enabling Apply, and an invalid typed
+   mode shows the rule inline instead of silently doing nothing.
+2. **"New folder" and "Rename" accepted a path.** Typing `mauvais/nom` created
+   a two-level tree from one dialog (the name was joined into a path) and the
+   rename failed with a raw `IO error: No such file or directory`. Both dialogs
+   now refuse `/`, `\`, `.`, `..`, control characters and >255-byte names,
+   state the rule live next to the field and disable the primary action.
+3. **Stale "Récents" entries were dead clicks.** A folder that was renamed,
+   trashed or on an ejected disk stayed in the sidebar forever and landed on
+   "Path not found". `GET /explorer/recents` now returns `available` per row
+   (one bounded blocking pass, fail-open on timeout) and the sidebar + dashboard
+   widget hide the unavailable ones.
+4. **Explorer errors were printed in English.** `Failed to list directory: Path
+   not found: …`, `Failed to rename item: IO error: …` and the
+   `BrowserError` variants now go through `serverMessages.ts` (12 rules, four
+   locales).
+5. **"Rewind" was English in the French/German/Spanish UI** (icon-only action
+   label) → `Historique` / `Verlauf` / `Historial`.
+6. **An empty search said "This folder is empty"**, which is wrong when the
+   folder has files and the query matches none → dedicated
+   `explorer.search_no_results` (and the French counter said "resultat" for
+   "résultat").
+7. **Network discovery could not tell "nothing nearby" from "cannot look".**
+   The endpoint now reports `tools: { smbtree, avahi }` and the panel names the
+   missing packages instead of implying the LAN is empty.
+8. **A folder deleted from another session read "This folder is empty".** The
+   live watcher's background re-list swallowed every failure, so the stale
+   (now empty) listing stayed on screen indefinitely. It now surfaces the
+   failure when the folder is gone — banner, reason, Retry — and stays silent
+   only on transient errors (`lib/utils/listingFailure.ts`). The old 14.4
+   assertion accepted *either* the banner *or* the empty-folder message, which
+   is why it never caught this; it now requires the banner.
+
+**Tests.** `frontend/src/lib/utils/listingFailure.test.ts` (new, 5 cases: the
+four locale markers, the OS `os error` detail, transient failures,
+cross-locale non-matching), `src/browser.rs` **45 → 47** (`format_octal_mode`: real mode, owner
+triad unchanged, special bits masked), `tests/explorer_integration.rs`
+**103 → 105** (`GET /permissions` reports `mode`; a deleted recent is flagged
+unavailable, a live one is not) plus an assertion that the discovery answer
+carries the tool flags, `serverMessages.test.ts` (+1 case family),
+`explorer.spec.ts` **84 `test(` → 86** — 3.3 now pins the stricter disabled
+action, +3.3b (a name containing `/` is refused and creates no tree) and +15.1b
+(the Permissions dialog offers the real mode, applies 600 and restores it).
+
+**Run.** `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings`
+clean, `cargo test --lib` **2999 / 0**, `explorer_integration` **105 / 0**,
+`npm run check` 0 errors, `npm test` **491 / 491** (35 → 36 files),
+`explorer.spec.ts` **172 passed / 2 skipped / 0 failed** (86 tests × 2 browser
+projects; the skips are the opt-in hardware paths).
+
+---
+
+## 2026-11-25 — Shares (app 17): real protocols, UI and root-cause fixes
+
+**Scope.** Only Shares was exercised live. A scratch HomeVault instance on
+`PORT=8099` used real loopback clients: `smbclient`, a CIFS mount, `mount.nfs`,
+`curl` WebDAV/FTP, `sftp`, `getfacl`/`setfacl`, `exportfs` and `nfsconf`.
+Samba, NFS and vsftpd packages were installed for the pass; their original
+configuration files were backed up and restored, the generated state and test
+identity were removed, and the daemons were left stopped/disabled.
+
+**Bugs found and fixed.**
+
+1. **NFS versions made every export invalid.** HomeVault wrote `vers=4.1` to
+   `/etc/exports`, but nfs-utils 2.6 configures versions in `[nfsd]` and
+   `exportfs` rejects `vers=`. Versions now go through scoped `nfsconf --set`
+   commands; an active server restarts, a stopped one stays stopped.
+2. **NFS forgot the logical share name.** A share created as `hvnfs` at a folder
+   named `share` came back as `share`, so update/delete missed it. Generated
+   exports now carry the accepted inline comment
+   `# homevault-nfs-share:<name>`; untagged legacy exports keep the basename
+   fallback.
+3. **SMB disable only hid the share.** `browseable = no` left direct access
+   working. Disable now writes `available = no` as well; the real client gets
+   `NT_STATUS_BAD_NETWORK_NAME` until re-enabled.
+4. **A private recycle folder broke recursive ACL grants.** Samba creates the
+   root `.homevault-trash` for the deleting user with mode `0700`. The bounded
+   ACL walk now skips that private repository (and only the root one), avoiding
+   both an unprivileged traversal failure and cross-user deleted-file exposure.
+5. **WebDAV ignored the Shares permission card.** The documented fallback from
+   `share_permissions` was missing. ACL-only direct/group grants now fill only
+   names absent from `resource_shares`; an explicit `deny` still wins.
+6. **FTP could not authenticate shell-less share users.** Ubuntu's stock PAM
+   policy requires a shell in `/etc/shells`, while HomeVault deliberately uses
+   `nologin`. A dedicated `homevault-ftp` PAM service keeps password/account/
+   session checks and `/etc/ftpusers` without `pam_shells`. Jail reconciliation
+   also creates the missing private passwd home because vsftpd enters it before
+   applying `local_root`.
+7. **French UI feedback.** Unsupported-quota reasons are translated in all four
+   locales, and the create dialog explains missing name/path/protocol without
+   sending a request.
+
+**Tests.** `src/shares.rs` **80**, `src/ftp.rs` **4**, `src/sftp.rs` **9**,
+`src/acl.rs::recursive_tests` **2**, `src/webdav::serve::tests` **5**,
+`src/setup.rs` **95**, `shares_integration` **34/34**,
+`serverMessages.test.ts` **47**, full frontend **510/510**, and
+`shares.spec.ts` **61 `test(` / 63 runtime per browser — **126/126** on
+Firefox + Chromium. Rust lib **3 031/3 031**, full integration **4 740 / 0 /
+9 ignored across 119 targets**, `fmt`/`clippy`, audit, coverage/ratchet and all
+six installer suites pass. The first global integration run exposed three
+iSCSI failures because `sudo targetcli` had no temporary grant; the isolated
+iSCSI suite passed **13/13** with that test-only grant, and the exact full
+integration command then passed. The grant and its leftover test target were
+removed afterwards.
+
+## 2026-11-28 — Metrics (app 31): real-user pass and chart-truth fixes
+
+**Scope.** Only Metrics was exercised. A scratch instance (`PORT=8099`,
+isolated `DATA_DIRECTORY`, real `/proc` collector, `e2eadmin` seeded through
+`POST /api/auth/setup`) served the real debug binary. The live API answered
+`history` for all three ranges and `latest` with real CPU/memory/load/network/
+temperature readings; the admin retention round-trip was checked in the UI.
+
+**Bugs found and fixed.**
+
+1. **Load was clipped at a fixed 4.0.** A host reporting load 5 or 143 drew a
+   flat line on the top edge. The axis now has a 4.0 floor and rises with 10 %
+   headroom (`axisMax`); temperature below 100 °C keeps its familiar 100 °C
+   scale, above it rises too.
+2. **Network rx and tx were normalised independently.** Each line had its own
+   maximum, so 10 KB/s looked as tall as 1 MB/s. Both lines now share one
+   ceiling (floor 1 KiB/s).
+3. **Non-admins saw an editable retention select.** `PUT /metrics/settings`
+   answers `403` for them. The select is now admin-only; other sessions see
+   the stored value as read-only text, and `saveRetention` refuses to run.
+4. **DB read failures were reported as `400`.** `history` and `latest` now
+   return `500` through `json_internal_error`, like the settings handlers; a
+   server fault is not a client mistake.
+
+**Tests.** `metrics.rs` **20/20**, `metrics_integration` **11/11**,
+`metricsChart.test.ts` **5/5**, `metrics.spec.ts` **9/9 on Firefox** and
+**9/9** on Chromium against the live scratch instance. `frontend` unit is
+**518/518 across 39 files** (513 before this pass), `check` 0 errors, `build`
+OK, `lint:i18n` and `lint:tokens` 0 new, and the coverage ratchet passes
+(statements 3.13 % / floor 2.82, branches 4.38 / 3.61, functions 3.85 / 3.72,
+lines 5.20 / 4.73). The two live E2E
+failures that motivated the harness changes were fixed at the source: the
+suite now waits for `.hv-dock` and gives the once-per-version What's New modal
+2 s to appear (retrying the dock click if it swallows it), API logins have a
+30 s timeout, and §4.1 clears the forced password change of its freshly
+created non-admin before seeding the browser token.

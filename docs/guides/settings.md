@@ -483,7 +483,10 @@ never claims a signature it did not verify.
 2. `homevault --version` is run on the staged binary and must match the
    manifest (smoke test).
 3. The service is stopped and the SQLite set (`homevault.db`, `-wal`, `-shm`)
-   is copied to `data/backups/pre-update.db*` (FIAB-03).
+   is copied to `data/backups/pre-update.db*` (FIAB-03). Each file is copied to
+   a `.tmp` sibling and the main file is renamed **last** (FIAB-25): a power cut
+   during the copy leaves either the previous snapshot or none, never a torn
+   `pre-update.db` that a rollback would restore over a good database.
 4. The live binary is replaced by a same-filesystem rename; the previous build
    is copied to `homevault.previous` first.
 5. The service is restarted and `/api/auth/setup-status` is polled for 20 s.
@@ -623,9 +626,11 @@ missing, old or failed restic job is a warning, because replication or immutable
 snapshots may cover the data. The report is persisted to
 `data/restore-drill.json` and served by
 `GET/POST /settings/backup/restore-drill`. The drill never attaches the live
-database and never writes to the data directory. See
-[disaster-recovery.md](./disaster-recovery.md) → *Automated restore drill* for
-the operator procedure.
+database and never writes to the data directory. The same drill runs offline
+from a fresh install (no admin session yet) as
+`homevault --restore-drill --data-dir /var/lib/homevault`; see
+[disaster-recovery.md](./disaster-recovery.md) → *Offline drill* for
+`scripts/bare-metal-restore.sh` and the scenario-4 checklist.
 
 ## System → Full configuration backup (2026-10-31, QW-11)
 
@@ -843,6 +848,14 @@ screen:
 - `saveAll()` (wired to `[data-testid="settings-save"]` in the sidebar footer)
   flushes every dirty group sequentially through its own PUT/POST and advances
   the baseline only on success.
+- **A refusal says why** (2026-11-22). A failing group throws
+  `SettingsSaveError(group, message)` carrying the API's own sentence, and
+  `saveAll()` keeps the first one in `getSaveFailure()`. `SettingsSaveButton`
+  raises it in the notification centre (title "Settings"), localised by
+  `api.ts` → `localizeServerMessage` — the webhook-URL family is in that
+  catalogue (`settings.webhook_url_*`). Before this the button turned red
+  ("Not saved") and nothing on the screen, in the dialog or in a toast named
+  the field, so a refusal was indistinguishable from a stuck save. E2E `7.6`.
 - **The button is the save status** (2026-09-23): one element, one message.
   Its colour *and* label are the state machine — the button carries the state
   as `data-state`, and the label always changes with the colour, so nothing on
@@ -896,6 +909,39 @@ screen:
   reactive `syncWidgetsFromMonitor` / `syncWeatherFromStores` mirror the live
   stores into the draft — but no-op while the group is dirty, so a late server
   sync never clobbers staged edits.
+
+### The load path reads every group it intends to write (2026-11-22)
+
+`GET /api/settings` is an **aggregate, not a complete document**: it carries
+`general`, `email`, `update.check_frequency`, `notifications.{email,
+enable_alerts, alert_threshold, smtp_enabled, webhook_url, webhook_enabled}`
+and `appearance`. Two groups are edited on this screen but only partly present
+there, and because Save PUTs the *whole* group back, seeding them from defaults
+silently overwrote stored values:
+
+| Group | Missing from the aggregate | Where the screen reads it now |
+| --- | --- | --- |
+| `notifications` | `webhook_format`, the whole `sms` channel (`enabled`, `endpoint`, `body_template`, `recipient`, `extra_headers`, `token_set`) | `GET /api/settings/notifications` (SMS half redacted) |
+| `update` | `release_manifest` (the signed-release channel) | `GET /api/settings/update` |
+
+`loadSettings()` (`routes/Settings.svelte`) therefore fetches
+`getNotificationSettings()` and `getUpdateSettings()` alongside the aggregate
+and prefers their values, falling back to the aggregate when a read fails. The
+SMS `extra_headers` list has no editor: the draft carries it so a save keeps it
+instead of sending `[]`.
+
+Two invariants follow, and both have a regression test:
+
+1. **A field this screen can write must be read before it is written.** If you
+   add a field to a group's PUT payload, check the aggregate carries it — or
+   read the group's own endpoint. E2E `7.5` seeds a full SMS channel through the
+   API, reloads Settings, checks the card shows it, then dirties the group with
+   an unrelated field and saves: recipient, endpoint, body and headers must
+   survive. E2E `30.3` does the same for `release_manifest`.
+2. **A failed load never leaves a saveable form.** `loadFailed` is set on both
+   the `!success` reply *and* a thrown request, the panel is replaced by the
+   reason and a Retry button, so the seeded defaults can never be written over
+   the stored configuration.
 
 ## Autostart card (System)
 

@@ -87,6 +87,14 @@
     handleNavigation();
     window.addEventListener('popstate', handleNavigation);
 
+    // `api.ts` clears the tokens and raises this when a request answers 401
+    // with a session that had existed: the shell must go back to the login
+    // screen instead of leaving every panel failing silently.
+    const onSessionExpired = () => {
+      void appGate.refresh();
+    };
+    window.addEventListener('hv-session-expired', onSessionExpired);
+
     ready = true;
     // The gate decides setup / recovery / login / desktop in one place (see
     // `$lib/stores/appGate`) — the shell no longer renders Login/Desktop
@@ -96,6 +104,7 @@
 
     return () => {
       window.removeEventListener('popstate', handleNavigation);
+      window.removeEventListener('hv-session-expired', onSessionExpired);
     };
   });
 

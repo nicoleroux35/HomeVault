@@ -40,7 +40,6 @@ use crate::pools::PoolService;
 use crate::shares::{Share, ShareType, ShareUpdate, SharesService};
 use crate::sse::ProgressEmitter;
 use crate::storage::cache_repo::{CacheRepository, CacheSettings, CacheShare, ShareOutcomeRecord};
-use crate::storage::NotificationRepository;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -800,7 +799,6 @@ impl CacheService {
 
     /// Record a system notification about a mover run.
     async fn notify_mover(pool: Arc<sqlx::SqlitePool>, success: bool, detail: &str) {
-        let repo = NotificationRepository::new(pool);
         let (title, severity, message) = if success {
             (
                 "Cache mover completed",
@@ -814,9 +812,16 @@ impl CacheService {
                 format!("Mover failed: {}", detail),
             )
         };
-        let _ = repo
-            .create(title, &message, severity, "cache", "cache-mover")
-            .await;
+        crate::notification_engine::notify_with_pool(
+            pool,
+            "cache.jobs",
+            title,
+            &message,
+            severity,
+            "cache",
+            "cache-mover",
+        )
+        .await;
     }
 
     /// Human-readable byte count for notifications.

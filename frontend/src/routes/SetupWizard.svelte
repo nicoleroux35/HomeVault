@@ -878,8 +878,8 @@
   <!-- Live clock, sticky top. It owns the first grid row, whose `auto`
        minimum is exactly the clock's height — no magic band value. -->
   <div class="pointer-events-none sticky top-0 z-[1] flex w-full flex-col items-center pb-4 pt-8">
-    <div class="text-t-clock-wizard leading-none font-light tracking-[-0.02em] text-[var(--hv-login-clock)] tabular-nums">{clock}</div>
-    <div class="mt-1 text-xs uppercase tracking-[0.12em] text-[var(--hv-login-muted)]">{dateLabel}</div>
+    <div data-numeric="true" class="font-[family-name:var(--hv-font-mono)] text-t-clock-wizard leading-none font-semibold tracking-[var(--hv-letter-spacing-tight)] text-[var(--hv-login-clock)]">{clock}</div>
+    <div class="mt-[var(--hv-space-1)] text-t-callout text-[var(--hv-login-muted)]">{dateLabel}</div>
   </div>
 
   <!-- Centered card, second grid row.
@@ -894,7 +894,7 @@
     <div class="relative w-full max-w-[520px]">
       <div data-testid="setup-card" class="overflow-hidden rounded-2xl border border-[var(--hv-login-card-border)] bg-white shadow-[var(--hv-login-card-shadow)]">
         <!-- Card header: brand + step dots + progress -->
-        <div class="border-b border-[var(--hv-login-hairline)] px-8 pt-8 pb-5 text-center @max-[480px]:px-6 @max-[480px]:pt-7">
+        <div class="px-8 pt-8 pb-5 text-center @max-[480px]:px-6 @max-[480px]:pt-7">
           <div class="mx-auto mb-4 grid h-12 w-12 place-items-center rounded-2xl bg-[image:var(--hv-login-logo-grad)] shadow-[var(--hv-login-logo-shadow)]">
             <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="white" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><circle cx="12" cy="14" r="2.4"/><path d="M12 16.4V19"/></svg>
           </div>

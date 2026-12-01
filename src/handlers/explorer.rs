@@ -1721,6 +1721,25 @@ pub async fn handle_explorer_mkdir(
         };
     match state.auth.get_session(&session_token).await {
         Ok(session) => {
+            // A new folder name is a single path component. Accepting `..`,
+            // `.` or a trailing slash let an admin request escape the selected
+            // folder (`a/..` was a silent no-op reported as success) or create
+            // two levels at once (`a%2Fb`).
+            let raw = params.path.trim();
+            let leaf = raw.rsplit('/').next().unwrap_or("");
+            if raw.is_empty()
+                || leaf.is_empty()
+                || leaf == "."
+                || leaf == ".."
+                || raw.split('/').any(|part| part == "..")
+                || leaf.contains('\u{0}')
+                || leaf.contains('\\')
+            {
+                return ResponseHelper::json_error(
+                    "Invalid folder name: use a single name without '/', '..' or a trailing slash"
+                        .to_string(),
+                );
+            }
             let validated = match validate_path_access(&state, &params.path, &session).await {
                 Some(p) => p,
                 None => {
@@ -2326,7 +2345,8 @@ pub async fn handle_explorer_upload(
                             let _ = tokio::fs::remove_file(&tmp_path).await;
                             return ResponseHelper::json_error(format!(
                                 "Failed to write file {}: {}",
-                                filename, e
+                                filename,
+                                crate::utils::process::describe_failure(&e.to_string())
                             ));
                         }
                     }
@@ -3833,17 +3853,26 @@ pub async fn handle_explorer_permissions(
             Err(e) => ResponseHelper::json_error(format!("Internal error: {}", e)),
         }
     } else {
-        // Just return current permissions
+        // Just return current permissions. `permissions` is the owner triad the
+        // list column shows (`rw-`); `mode` is the real three-octal-digit mode
+        // (2026-11-22). The dialog used to rebuild a mode from the triad, which
+        // dropped the group and other bits — a 0664 file was offered as 006, and
+        // the dialog's own default would have removed the owner's read/write.
         let path = validated_path.to_string_lossy().into_owned();
         let result = tokio::task::spawn_blocking(move || {
-            std::fs::metadata(&path).map(|metadata| FileBrowser::format_permissions(&metadata))
+            std::fs::metadata(&path).map(|metadata| {
+                (
+                    FileBrowser::format_permissions(&metadata),
+                    FileBrowser::format_octal_mode(&metadata),
+                )
+            })
         })
         .await;
 
         match result {
-            Ok(Ok(permissions)) => {
-                ResponseHelper::json_success(serde_json::json!({"permissions": permissions}))
-            }
+            Ok(Ok((permissions, mode))) => ResponseHelper::json_success(
+                serde_json::json!({"permissions": permissions, "mode": mode}),
+            ),
             Ok(Err(e)) => ResponseHelper::json_error(format!("Failed to get permissions: {}", e)),
             Err(e) => ResponseHelper::json_error(format!("Internal error: {}", e)),
         }
@@ -4182,7 +4211,7 @@ pub async fn handle_explorer_extract(
                 if !listing.status.success() {
                     return Err(format!(
                         "Cannot list archive members: {}",
-                        String::from_utf8_lossy(&listing.stderr).trim()
+                        crate::utils::process::describe_failure(&String::from_utf8_lossy(&listing.stderr))
                     ));
                 }
                 let listing_text = String::from_utf8_lossy(&listing.stdout);
@@ -4215,7 +4244,7 @@ pub async fn handle_explorer_extract(
                 if !listing.status.success() {
                     return Err(format!(
                         "Cannot list archive members: {}",
-                        String::from_utf8_lossy(&listing.stderr).trim()
+                        crate::utils::process::describe_failure(&String::from_utf8_lossy(&listing.stderr))
                     ));
                 }
                 let listing_text = String::from_utf8_lossy(&listing.stdout);
@@ -4283,7 +4312,7 @@ pub async fn handle_explorer_extract(
                 let _ = std::fs::remove_file(&out_file);
                 return Err(format!(
                     "gunzip failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
+                    crate::utils::process::describe_failure(&String::from_utf8_lossy(&output.stderr))
                 ));
             }
             return Ok(());
@@ -5760,7 +5789,10 @@ pub async fn handle_explorer_eject(
 
     match result {
         Ok(Ok(())) => ResponseHelper::json_success(serde_json::json!({"message": "Drive ejected"})),
-        Ok(Err(e)) => ResponseHelper::json_error(format!("Failed to eject: {}", e)),
+        Ok(Err(e)) => ResponseHelper::json_error(format!(
+            "Failed to eject: {}",
+            crate::utils::process::describe_failure(&e)
+        )),
         Err(e) => ResponseHelper::json_error(format!("Internal error: {}", e)),
     }
 }
@@ -6242,13 +6274,10 @@ pub async fn handle_explorer_watch(Query(query): Query<WatchQuery>) -> Response 
                 result = rx.recv() => {
                     match result {
                         Ok(change) => {
-                            // Component-based prefix match — a plain string
-                            // prefix would leak changes inside "/media/raid2"
-                            // into a watch on "/media/raid".
-                            let relevant = change
-                                .paths
-                                .iter()
-                                .any(|p| std::path::Path::new(p).starts_with(&watch_root));
+                            let relevant = crate::sse::file_watcher::event_is_relevant(
+                                &change,
+                                &watch_root,
+                            );
                             if !relevant { continue; }
                             let json = serde_json::to_string(&change).unwrap_or_default();
                             yield Ok::<_, Infallible>(Event::default().event("change").data(json));
@@ -6294,7 +6323,42 @@ pub async fn handle_explorer_recents_list(
     };
     let repo = crate::storage::RecentRepository::new(state.db.pool());
     match repo.list(&username, 50).await {
-        Ok(recents) => ResponseHelper::json_success(recents),
+        Ok(recents) => {
+            // A folder the user once opened can be renamed, trashed, or live on
+            // a disk that was ejected. The row is kept — an unmounted disk comes
+            // back — but flagged, so the sidebar never offers a dead click that
+            // lands on "Path not found" (found live 2026-11-22: every leftover
+            // row from an earlier run pointed at a deleted directory).
+            //
+            // One bounded blocking pass for all of them (a probe per row is a
+            // syscall storm, and a wedged automount must not hold the response);
+            // on timeout everything is reported available, i.e. the feature
+            // fails open rather than hiding the user's recents.
+            let paths: Vec<String> = recents.iter().map(|r| r.path.clone()).collect();
+            let probe = tokio::task::spawn_blocking(move || {
+                paths
+                    .into_iter()
+                    .map(|p| std::fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false))
+                    .collect::<Vec<bool>>()
+            });
+            let flags = match tokio::time::timeout(std::time::Duration::from_secs(2), probe).await {
+                Ok(Ok(flags)) => flags,
+                _ => vec![true; recents.len()],
+            };
+            let out: Vec<serde_json::Value> = recents
+                .iter()
+                .zip(flags)
+                .map(|(entry, available)| {
+                    serde_json::json!({
+                        "path": entry.path,
+                        "label": entry.label,
+                        "last_opened_at": entry.last_opened_at,
+                        "available": available,
+                    })
+                })
+                .collect();
+            ResponseHelper::json_success(out)
+        }
         Err(e) => ResponseHelper::json_error(format!("Failed to list recents: {}", e)),
     }
 }
@@ -6591,9 +6655,19 @@ pub async fn handle_explorer_network_discovery(
     let neighbours = tokio::task::spawn_blocking(discover_neighbours_sync)
         .await
         .unwrap_or_default();
+    // "Nothing nearby" and "I cannot look" are different answers. Both helpers
+    // ship in optional packages (`samba-common-bin` for `smbtree`,
+    // `avahi-utils` for `avahi-browse`), and an unqualified empty list on a
+    // host that has neither reads as "there is no NAS on this LAN" — the
+    // Explorer then offered to "scan" and found nothing, again.
+    let tools = serde_json::json!({
+        "smbtree": crate::dependencies::binary_available("smbtree", "/usr/bin/smbtree"),
+        "avahi": crate::dependencies::binary_available("avahi-browse", "/usr/bin/avahi-browse"),
+    });
     ResponseHelper::json_success(serde_json::json!({
         "count": neighbours.len(),
         "neighbours": neighbours,
+        "tools": tools,
     }))
 }
 
@@ -6694,7 +6768,7 @@ pub async fn handle_explorer_format(
         if !wipe.status.success() {
             return Err(format!(
                 "wipefs failed: {}",
-                String::from_utf8_lossy(&wipe.stderr).trim()
+                crate::utils::process::describe_failure(&String::from_utf8_lossy(&wipe.stderr))
             ));
         }
         let mut args: Vec<String> = Vec::new();
@@ -6716,7 +6790,9 @@ pub async fn handle_explorer_format(
                 if !mk.status.success() {
                     return Err(format!(
                         "mkfs.ext4 failed: {}",
-                        String::from_utf8_lossy(&mk.stderr).trim()
+                        crate::utils::process::describe_failure(&String::from_utf8_lossy(
+                            &mk.stderr
+                        ))
                     ));
                 }
             }

@@ -572,7 +572,10 @@ pub fn destination_list_command(job: &ReplicationJob) -> Option<Vec<String>> {
             "btrfs".to_string(),
             "subvolume".to_string(),
             "list".to_string(),
-            "-s".to_string(),
+            // `-r` (read-only subvolumes), not `-s` (snapshots): a received
+            // stream is a read-only subvolume with no parent, so `-s` never
+            // lists it and destination retention would silently never prune.
+            "-r".to_string(),
             "-o".to_string(),
             job.destination_dataset.clone(),
         ]),
@@ -583,7 +586,9 @@ pub fn destination_list_command(job: &ReplicationJob) -> Option<Vec<String>> {
                 "btrfs".to_string(),
                 "subvolume".to_string(),
                 "list".to_string(),
-                "-s".to_string(),
+                // `-r`, not `-s`: a received stream is a read-only subvolume
+                // with no parent, so `-s` never lists it (see the local arm).
+                "-r".to_string(),
                 "-o".to_string(),
                 job.destination_dataset.clone(),
             ]);
@@ -653,33 +658,45 @@ fn ssh_prefix(job: &ReplicationJob) -> Option<Vec<String>> {
     ])
 }
 
-/// After a successful transfer, prove the destination is readable and is the
-/// snapshot that was just sent. ZFS returns its checksum property; Btrfs
-/// proves the subvolume exists with `subvolume show`.
-pub fn destination_verify_command(job: &ReplicationJob) -> Option<Vec<String>> {
+/// After a successful transfer, prove the destination actually holds the
+/// snapshot that was just sent — not merely that the destination root is
+/// readable. ZFS lists the exact `<dataset>@<snapshot>`; Btrfs shows the exact
+/// received subvolume `<destination>/<snapshot>`.
+///
+/// The earlier commands verified the *dataset* (a ZFS `checksum` property, a
+/// Btrfs `subvolume show <destination>`), which is true even when the receive
+/// silently failed, so a broken off-site copy was reported as a success.
+pub fn destination_verify_command(
+    job: &ReplicationJob,
+    snapshot_name: &str,
+) -> Option<Vec<String>> {
     let backend = job.backend_kind()?;
     let kind = job.destination()?;
+    let zfs_snapshot = format!("{}@{}", job.destination_dataset, bare_of(snapshot_name));
+    let btrfs_snapshot = format!(
+        "{}/{}",
+        job.destination_dataset.trim_end_matches('/'),
+        bare_of(snapshot_name)
+    );
     match (backend, kind) {
         (ReplicationBackend::Zfs, DestinationKind::Local) => Some(vec![
             "sudo".to_string(),
             "zfs".to_string(),
-            "get".to_string(),
+            "list".to_string(),
             "-H".to_string(),
             "-o".to_string(),
-            "value".to_string(),
-            "checksum".to_string(),
-            job.destination_dataset.clone(),
+            "name".to_string(),
+            zfs_snapshot,
         ]),
         (ReplicationBackend::Zfs, DestinationKind::Ssh) => {
             let mut cmd = ssh_prefix(job)?;
             cmd.extend([
                 "zfs".to_string(),
-                "get".to_string(),
+                "list".to_string(),
                 "-H".to_string(),
                 "-o".to_string(),
-                "value".to_string(),
-                "checksum".to_string(),
-                job.destination_dataset.clone(),
+                "name".to_string(),
+                zfs_snapshot,
             ]);
             Some(cmd)
         }
@@ -688,7 +705,7 @@ pub fn destination_verify_command(job: &ReplicationJob) -> Option<Vec<String>> {
             "btrfs".to_string(),
             "subvolume".to_string(),
             "show".to_string(),
-            job.destination_dataset.clone(),
+            btrfs_snapshot,
         ]),
         (ReplicationBackend::Btrfs, DestinationKind::Ssh) => {
             let mut cmd = ssh_prefix(job)?;
@@ -697,7 +714,7 @@ pub fn destination_verify_command(job: &ReplicationJob) -> Option<Vec<String>> {
                 "btrfs".to_string(),
                 "subvolume".to_string(),
                 "show".to_string(),
-                job.destination_dataset.clone(),
+                btrfs_snapshot,
             ]);
             Some(cmd)
         }
@@ -1179,6 +1196,55 @@ mod tests {
             ssh_delete[ssh_delete.len() - 1],
             "backup/data@hv-repl-7-20261001T000000Z"
         );
+    }
+
+    #[test]
+    fn test_destination_verify_checks_the_exact_sent_snapshot() {
+        // ZFS proves the exact `dataset@snapshot` exists. The previous command
+        // read the dataset's `checksum` property, which is true even after the
+        // receive silently failed.
+        let verify = destination_verify_command(&job(), "hv-repl-7-20261031T120000Z").unwrap();
+        assert_eq!(
+            verify,
+            vec![
+                "sudo",
+                "zfs",
+                "list",
+                "-H",
+                "-o",
+                "name",
+                "backup/data@hv-repl-7-20261031T120000Z"
+            ]
+        );
+        // Btrfs proves the received subvolume `<destination>/<snapshot>` exists
+        // — not the destination root, which is always a (top-level) subvolume.
+        let mut btrfs = job();
+        btrfs.backend = "btrfs".to_string();
+        btrfs.destination_dataset = "/mnt/backup".to_string();
+        let verify = destination_verify_command(&btrfs, "hv-repl-7-20261031T120000Z").unwrap();
+        assert_eq!(
+            verify,
+            vec![
+                "sudo",
+                "btrfs",
+                "subvolume",
+                "show",
+                "/mnt/backup/hv-repl-7-20261031T120000Z"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_btrfs_destination_listing_targets_readonly_subvolumes() {
+        // A received stream is a read-only subvolume with no parent, so `-s`
+        // (snapshots) never lists it and retention would never prune. The
+        // listing must ask for read-only subvolumes (`-r`).
+        let mut btrfs = job();
+        btrfs.backend = "btrfs".to_string();
+        btrfs.destination_dataset = "/mnt/backup".to_string();
+        let list = destination_list_command(&btrfs).unwrap();
+        assert!(list.contains(&"-r".to_string()), "{list:?}");
+        assert!(!list.contains(&"-s".to_string()), "{list:?}");
     }
 
     #[test]

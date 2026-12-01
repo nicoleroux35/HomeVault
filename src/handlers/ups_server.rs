@@ -84,10 +84,28 @@ pub async fn handle_ups_server_update(
         Err(resp) => return resp,
     };
 
-    let req: UpsServerUpdateRequest = match serde_json::from_slice(&body) {
+    let mut req: UpsServerUpdateRequest = match serde_json::from_slice(&body) {
         Ok(req) => req,
         Err(e) => return ResponseHelper::json_error(format!("Malformed request body: {}", e)),
     };
+
+    // `upsd` compares its `password =` value verbatim, so the card's secret is
+    // stored as-is; the file's `root:nut` / `0640` mode is what protects it
+    // (see `UpsClient::password_hash`). An empty field keeps the credential
+    // that was already saved, so editing the allow-list does not silently wipe
+    // a working monitor's password.
+    let previous = load_config().await.ok();
+    for client in &mut req.config.allowed_clients {
+        if client.password_hash.is_empty() {
+            if let Some(saved) = previous.as_ref().and_then(|cfg| {
+                cfg.allowed_clients
+                    .iter()
+                    .find(|c| c.username == client.username)
+            }) {
+                client.password_hash = saved.password_hash.clone();
+            }
+        }
+    }
 
     if let Err(e) = UpsServerService::validate_config(&req.config) {
         return ResponseHelper::json_error(e);

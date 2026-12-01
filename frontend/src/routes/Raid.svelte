@@ -23,6 +23,7 @@
   import { createConfirmState } from '$lib/utils/confirmDialog.svelte';
   import { cn } from '$lib/utils.js';
   import { t, translate } from '$lib/stores/i18n';
+  import { localizeServerMessage } from '$lib/utils/serverMessages';
   import {
     IconAlertTriangle,
     IconCheck,
@@ -289,7 +290,10 @@
         }
       );
     } else {
-      dlg.notify(response.message || response.error || translate('raid.manager.create_failed'));
+      dlg.notify(
+        localizeServerMessage(response.message || response.error) ||
+          translate('raid.manager.create_failed'),
+      );
     }
   }
 
@@ -315,7 +319,10 @@
       jobProgress = 0;
       jobMessage = '';
     } else {
-      dlg.notify(message);
+      // The tracked job answers in English ("Failed to create virtual disk:
+      // Device /dev/sdb is not available — it is mounted at …"); the wizard
+      // printed it verbatim in a French, German or Spanish screen.
+      dlg.notify(localizeServerMessage(message));
     }
     jobProgress = 0;
     jobMessage = '';
@@ -501,13 +508,13 @@
             <span class={tinyLabel}>{$t('raid.disks')}</span>
             <div class="flex items-center gap-2">
               <button
-                class="inline-flex items-center gap-1.5 h-8 px-3 rounded-full border border-[var(--hv-border)] bg-[var(--hv-surface-container-lowest)] text-[var(--hv-text-secondary)] text-micro font-semibold cursor-pointer transition-colors hover:bg-[var(--hv-primary-light)] hover:text-[var(--hv-primary)] hover:border-[var(--hv-primary)]"
+                class="inline-flex items-center gap-1.5 h-8 px-3 rounded-full border border-[var(--hv-border)] bg-[var(--hv-surface-container-lowest)] text-[var(--hv-text-secondary)] text-micro font-semibold cursor-pointer transition-colors hover:bg-[var(--hv-primary-light)] hover:text-[var(--hv-primary-700)] hover:border-[var(--hv-primary)]"
                 onclick={selectAllDevices}
               >
                 <IconCheck size={16} />
                 <span>{$t('raid.manager.select_all')}</span>
               </button>
-              <span class="text-xs font-bold px-2.5 py-1 rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary)]">
+              <span class="text-xs font-bold px-2.5 py-1 rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]">
                 {$t('raid.manager.disks_selected_count', { count: String(selectedDevices.length) })}
               </span>
             </div>
@@ -536,7 +543,7 @@
                       <span class="text-c-xs text-[var(--hv-text-tertiary)] whitespace-nowrap overflow-hidden text-ellipsis">{device.model || $t('storage.unknown')}</span>
                       <span class="inline-flex items-center gap-1 text-micro font-semibold text-[var(--hv-warning-text)] whitespace-nowrap">
                         <span class="w-1.5 h-1.5 rounded-full bg-[var(--hv-warning)] flex-none"></span>
-                        {$t('raid.manager.in_use', { reason: device.reason || '' })}
+                        {$t('raid.manager.in_use', { reason: localizeServerMessage(device.reason) })}
                       </span>
                     </span>
                   </span>

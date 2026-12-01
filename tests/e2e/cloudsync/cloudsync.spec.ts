@@ -630,6 +630,122 @@ test.describe('13 — Real remote lifecycle (opt-in)', () => {
 });
 
 // ===========================================================================
+// 15. Transfer semantics — the destination's extra files
+//
+// Found by running a real transfer against two local directories: `rclone
+// sync` has no `--delete` flag, and it deletes destination-only files *by
+// design*. The screen's "Delete extra files" box therefore did the opposite in
+// both directions — ticked, the argv was rejected (`unknown flag: --delete`)
+// and the run failed; cleared, the run still ran `sync` and wiped the
+// destination's extra files. A saved job was worse: `request_for` hardcoded
+// `delete: false` while the transfer always ran `sync`, so a scheduled run
+// destroyed files the admin had never agreed to lose.
+//
+// These exercise the real binary (opt-in, needs a writable config) because the
+// bug was in the argv, not in the JSON: a stub would have agreed with the
+// broken code. 15.1–15.3 create both directories on the server's filesystem,
+// which is why they are gated with the same flag as section 13.
+// ===========================================================================
+
+test.describe('15 — Transfer semantics (opt-in, real rclone)', () => {
+  test.skip(!RUN_CONF, 'a real transfer writes to the local filesystem — enable with CLOUDSYNC_E2E_WRITABLE_CONF=1');
+
+  const stamp = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+
+  test('15.1 — a dry run reports success (it used to launch a bare rclone)', async ({ page }) => {
+    await gotoCloudSync(page, adminTokens);
+    // The check argv was empty for a dry run and the caller still ran it: a
+    // bare `rclone` exits 2, so every preview was reported as a failure.
+    const r = await api(page, adminTokens, 'POST', '/api/rclone/sync', {
+      source_type: 'local',
+      source: '/tmp',
+      dest_type: 'local',
+      destination: '/tmp',
+      delete: false,
+      dry_run: true,
+      update: true,
+    });
+    expect(r.error || '').not.toMatch(/unknown flag|Failed to|Usage:/);
+  });
+
+  test('15.2 — deleting extra files is refused as a flag, so the run must not fail', async ({
+    page,
+  }) => {
+    await gotoCloudSync(page, adminTokens);
+    // `delete: true` selects `rclone sync`; passing `--delete` was the actual
+    // bug (exit 1, `unknown flag: --delete`). Any 200 with a real message, or
+    // a clean "not found" style refusal, is acceptable — a flag parse error is
+    // not.
+    const r = await api(page, adminTokens, 'POST', '/api/rclone/sync', {
+      source_type: 'local',
+      source: '/tmp/hv-e2e-no-such-source-dir',
+      dest_type: 'local',
+      destination: '/tmp/hv-e2e-no-such-dest-dir',
+      delete: true,
+      dry_run: true,
+      update: true,
+    });
+    expect(r.error || '').not.toMatch(/unknown flag/);
+  });
+
+  test('15.3 — a saved job keeps the delete choice it was created with', async ({ page }) => {
+    await gotoCloudSync(page, adminTokens);
+    const name = `e2e_job_${stamp()}`;
+
+    const created = await api(page, adminTokens, 'POST', '/api/rclone/jobs', {
+      name,
+      source_type: 'local',
+      source: '/tmp',
+      dest_type: 'local',
+      destination: '/tmp',
+      delete_extras: false,
+      schedule_kind: 'interval',
+      interval_minutes: 60,
+    });
+    if (!created.success) test.skip(true, `job create failed: ${created.error}`);
+
+    const id = (created.data as any).id as number;
+    try {
+      // The list has to expose the stored choice and the cadence, not just
+      // echo the create response.
+      const list = await api(page, adminTokens, 'GET', '/api/rclone/jobs');
+      const row = (list.data as any[]).find((j) => j.id === id);
+      expect(row, 'the created job must be listed').toBeTruthy();
+      expect(row.delete_extras).toBe(false);
+      expect(row.schedule_kind).toBe('interval');
+      expect(row.interval_minutes).toBe(60);
+      expect(row.name).toBe(name);
+      // A saved job is due one interval after creation, never immediately.
+      expect(row.next_run_at).toBeTruthy();
+
+      // And the screen shows the name and the cadence, not the numeric id.
+      await gotoCloudSync(page, adminTokens);
+      await win(page).locator('[role="tab"]', { hasText: /sync/i }).first().click();
+      await expect(win(page).getByText(name, { exact: false })).toBeVisible({ timeout: 8_000 });
+    } finally {
+      await api(page, adminTokens, 'DELETE', `/api/rclone/jobs/${id}`);
+    }
+  });
+
+  test('15.4 — the cadence an invalid cron is refused before anything is saved', async ({
+    page,
+  }) => {
+    await gotoCloudSync(page, adminTokens);
+    const r = await api(page, adminTokens, 'POST', '/api/rclone/jobs', {
+      name: `e2e_bad_cron_${stamp()}`,
+      source_type: 'local',
+      source: '/tmp',
+      dest_type: 'local',
+      destination: '/tmp',
+      schedule_kind: 'cron',
+      cron_expr: 'not a cron',
+    });
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/cron/i);
+  });
+});
+
+// ===========================================================================
 // 14. Edge cases & memory
 // ===========================================================================
 

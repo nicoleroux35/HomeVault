@@ -26,6 +26,7 @@
   import { t as i18nT, translations, languageStore } from '$lib/stores/i18n';
   import { IconAlertTriangle, IconArrowLeft, IconEye, IconEyeOff, IconFingerprint, IconLock, IconLogin, IconRefresh, IconShieldCheckered, IconUser, IconWifiOff } from '$lib/icons/lucide';
   import { Modal, Button } from '$lib/components/theme';
+  import { Checkbox } from '$lib/components/ui/checkbox/index.js';
   import { Switch } from '$lib/components/ui/switch/index.js';
   import { cn } from '$lib/utils.js';
 
@@ -144,6 +145,24 @@
     'flex min-h-11 items-center gap-2 rounded-md border border-[var(--hv-login-field-border)] bg-[var(--hv-login-field-bg)] px-3 py-2 text-c-base focus-within:border-[var(--hv-login-accent)] focus-within:shadow-[0_0_0_3px_var(--hv-login-accent-ring)]';
   const ctaClass =
     'bg-[image:var(--hv-login-btn-grad)]! rounded-md! shadow-[var(--hv-login-btn-shadow)] hover:brightness-105 active:scale-[0.98] disabled:opacity-60 disabled:shadow-none';
+  // Card header — one definition shared by all four login modes so the logo,
+  // title and subtitle keep the same type steps and spacing everywhere.
+  // The gaps and padding come from the spacing scale / card-padding roles in
+  // tokens.css (16px logo → title, 4px title → subtitle, 32/24px card padding),
+  // never from ad-hoc utilities. The `!` on the heading and paragraph keeps
+  // base.css's unlayered `h1` size and `p` margin from winning.
+  const brandHeaderClass =
+    'px-[var(--hv-card-padding)] pt-[var(--hv-card-padding)] pb-[var(--hv-space-6)] text-center max-[480px]:px-[var(--hv-card-padding-sm)] max-[480px]:pt-[var(--hv-card-padding-sm)] max-[480px]:pb-[var(--hv-space-5)]';
+  const brandLogoClass =
+    'mx-auto mb-[var(--hv-space-4)] grid h-14 w-14 place-items-center rounded-2xl bg-[image:var(--hv-login-logo-grad)] shadow-[var(--hv-login-logo-shadow)]';
+  const brandTitleClass =
+    'm-0! text-t-title-1! font-semibold! leading-[1.1]! tracking-[-0.015em]! text-[var(--hv-shell-text-strong)]';
+  const brandSubtitleClass =
+    'mb-0! mt-[var(--hv-space-1)]! text-t-body! text-[var(--hv-login-muted)]';
+  // Secondary CTA (passkey + SSO): one full-width box so every sign-in option
+  // lines up with the primary button above it, at every card width.
+  const secondaryActionClass =
+    'flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-[var(--hv-login-hairline)] bg-transparent px-4 text-t-body font-medium text-[var(--hv-shell-text-2)] transition-colors hover:text-[var(--hv-shell-text-strong)] disabled:opacity-60';
 
   let clock = '';
   let dateLabel = '';
@@ -860,8 +879,8 @@
 
     {#if !connectionError}
       <div class="pointer-events-none fixed top-10 left-1/2 z-[1] -translate-x-1/2 text-center max-[480px]:top-6">
-        <div class="text-t-clock leading-none font-light tracking-[-0.02em] text-[var(--hv-login-clock)] tabular-nums max-[480px]:text-t-clock-sm">{clock}</div>
-        <div class="mt-1 text-sm uppercase tracking-[0.12em] text-[var(--hv-login-muted)]">{dateLabel}</div>
+        <div data-numeric="true" class="font-[family-name:var(--hv-font-mono)] text-t-clock leading-none font-semibold tracking-[var(--hv-letter-spacing-tight)] text-[var(--hv-login-clock)] max-[480px]:text-t-clock-sm">{clock}</div>
+        <div class="mt-[var(--hv-space-1)] text-t-callout text-[var(--hv-login-muted)]">{dateLabel}</div>
       </div>
 
       <div class="relative z-[1] flex min-h-screen items-center justify-center px-4 pt-[140px] pb-10 max-[480px]:pt-[116px] max-[480px]:pb-8">
@@ -880,12 +899,12 @@
           data-testid="login-container"
         >
           {#if passwordChangeMode}
-            <div class="border-b border-[var(--hv-login-hairline)] px-8 pt-8 pb-6 text-center max-[480px]:px-6 max-[480px]:pt-7 max-[480px]:pb-5">
-              <div class="mx-auto mb-4 grid h-14 w-14 place-items-center rounded-2xl bg-[image:var(--hv-login-logo-grad)] shadow-[var(--hv-login-logo-shadow)]" data-testid="login-icon-box">
+            <div class={brandHeaderClass}>
+              <div class={brandLogoClass} data-testid="login-icon-box">
                 <svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="white" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><circle cx="12" cy="14" r="2.4"/><path d="M12 16.4V19"/></svg>
               </div>
-              <h1 class="m-0! text-t-title-3! font-semibold tracking-wide text-[var(--hv-shell-text-strong)]" data-testid="login-brand-title">HomeVault</h1>
-              <div class="mt-0.5 text-xs uppercase tracking-wider text-[var(--hv-login-muted)]" data-testid="login-secure-signin">{stepLabel}</div>
+              <h1 class={brandTitleClass} data-testid="login-brand-title">HomeVault</h1>
+              <p class={brandSubtitleClass} data-testid="login-secure-signin">{stepLabel}</p>
             </div>
 
             <form onsubmit={(e)=>{e.preventDefault();handleForcedPasswordChange();}}>
@@ -933,24 +952,24 @@
               </div>
             </form>
           {:else if showForgotPassword}
-            <div class="border-b border-[var(--hv-login-hairline)] px-8 pt-8 pb-6 text-center max-[480px]:px-6 max-[480px]:pt-7 max-[480px]:pb-5">
-              <div class="mx-auto mb-4 grid h-14 w-14 place-items-center rounded-2xl bg-[image:var(--hv-login-logo-grad)] shadow-[var(--hv-login-logo-shadow)]" data-testid="login-icon-box">
+            <div class={brandHeaderClass}>
+              <div class={brandLogoClass} data-testid="login-icon-box">
                 <svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="white" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><circle cx="12" cy="14" r="2.4"/><path d="M12 16.4V19"/></svg>
               </div>
-              <h1 class="m-0! text-t-title-3! font-semibold tracking-wide text-[var(--hv-shell-text-strong)]" data-testid="login-brand-title">HomeVault</h1>
-              <div class="mt-0.5 text-xs uppercase tracking-wider text-[var(--hv-login-muted)]" data-testid="login-secure-signin">{stepLabel}</div>
+              <h1 class={brandTitleClass} data-testid="login-brand-title">HomeVault</h1>
+              <p class={brandSubtitleClass} data-testid="login-secure-signin">{stepLabel}</p>
             </div>
 
             <div class="flex flex-col gap-4 px-8 py-6 max-[480px]:px-6 max-[480px]:py-5">
               {#if recoveryResetSuccess}
-                <p class="m-0 text-center text-sm text-[var(--hv-shell-text-2)]" data-testid="login-recovery-success">{t('login.recovery_success')}</p>
+                <p class="m-0! text-center text-sm text-[var(--hv-shell-text-2)]" data-testid="login-recovery-success">{t('login.recovery_success')}</p>
                 <Button variant="primary" class={ctaClass} size="lg" fullWidth type="button" onclick={backToLoginFromForgot}>
                   <IconLogin size={18} strokeWidth={1.8} />
                   <span>{t('login.sign_in')}</span>
                 </Button>
               {:else}
-                <p class="m-0 text-t-body leading-relaxed text-[var(--hv-shell-text-2)]">{t('login.recovery_description')}</p>
-                <form onsubmit={(e)=>{e.preventDefault();handleRecoveryVerify();}}>
+                <p class="m-0! w-full text-center text-t-body leading-relaxed text-[var(--hv-shell-text-2)]">{t('login.recovery_description')}</p>
+                <form class="flex flex-col gap-4" onsubmit={(e)=>{e.preventDefault();handleRecoveryVerify();}}>
                   <div class="flex flex-col gap-1.5">
                     <label for="recovery-username" class="text-xs font-medium uppercase tracking-[0.1em] text-[var(--hv-login-muted)]">{t('login.username_label')}</label>
                     <div class={fieldWrapperClass}>
@@ -959,14 +978,14 @@
                     </div>
                   </div>
                   {#if !showEmailRecovery}
-                    <div class="mt-4 flex flex-col gap-1.5">
+                    <div class="flex flex-col gap-1.5">
                       <label for="recovery-code" class="text-xs font-medium uppercase tracking-[0.1em] text-[var(--hv-login-muted)]">{t('login.recovery_code_label')}</label>
                       <div class={fieldWrapperClass}>
                         <IconShieldCheckered size={19} strokeWidth={1.8} class="shrink-0 text-[var(--hv-login-muted)]" />
                         <input id="recovery-code" type="text" class={textInputClass} value={recoveryCodeInput} oninput={handleRecoveryCodeInput} placeholder={t('login.recovery_code_placeholder')} disabled={isVerifyingRecovery} inputmode="numeric" maxlength="39" autocomplete="off" required />
                       </div>
                     </div>
-                    {#if recoveryVerifyError}<p class="m-0 mt-2 text-t-body text-[var(--hv-login-error)]" role="alert" data-testid="login-reset-error">{recoveryVerifyError}</p>{/if}
+                    {#if recoveryVerifyError}<p class="m-0! text-t-body text-[var(--hv-login-error)]" role="alert" data-testid="login-reset-error">{recoveryVerifyError}</p>{/if}
                     <Button variant="primary" class={ctaClass} size="lg" fullWidth type="submit" disabled={isVerifyingRecovery} data-testid="login-recovery-submit">
                       {#if isVerifyingRecovery}<div class="hv-spinner"></div><span>{t('login.signing_in')}</span>{:else}<span>{t('login.recovery_submit')}</span>{/if}
                     </Button>
@@ -991,9 +1010,9 @@
                   </Button>
                 {:else}
                   <div class="flex flex-col gap-3 border-t border-[var(--hv-login-hairline)] pt-3" data-testid="login-email-recovery">
-                    <p class="m-0 text-t-body leading-relaxed text-[var(--hv-shell-text-2)]">{t('login.email_recovery_intro')}</p>
+                    <p class="m-0! text-t-body leading-relaxed text-[var(--hv-shell-text-2)]">{t('login.email_recovery_intro')}</p>
                     {#if emailRecoveryNotice}
-                      <p class="m-0 text-t-body text-[var(--hv-success-text)]" role="status" data-testid="login-email-recovery-notice">{emailRecoveryNotice}</p>
+                      <p class="m-0! text-t-body text-[var(--hv-success-text)]" role="status" data-testid="login-email-recovery-notice">{emailRecoveryNotice}</p>
                     {/if}
                     {#if !emailRecoverySent}
                       <Button variant="primary" class={ctaClass} size="lg" fullWidth type="button" onclick={sendAccountRecoveryMail} disabled={emailRecoveryBusy} data-testid="login-email-recovery-send">
@@ -1012,19 +1031,19 @@
                       </Button>
                     {/if}
                     {#if emailRecoveryError}
-                      <p class="m-0 text-t-body text-[var(--hv-login-error)]" role="alert" data-testid="login-email-recovery-error">{emailRecoveryError}</p>
+                      <p class="m-0! text-t-body text-[var(--hv-login-error)]" role="alert" data-testid="login-email-recovery-error">{emailRecoveryError}</p>
                     {/if}
                   </div>
                 {/if}
               {/if}
             </div>
           {:else if !requires2fa}
-            <div class="border-b border-[var(--hv-login-hairline)] px-8 pt-8 pb-6 text-center max-[480px]:px-6 max-[480px]:pt-7 max-[480px]:pb-5">
-              <div class="mx-auto mb-4 grid h-14 w-14 place-items-center rounded-2xl bg-[image:var(--hv-login-logo-grad)] shadow-[var(--hv-login-logo-shadow)]" data-testid="login-icon-box">
+            <div class={brandHeaderClass}>
+              <div class={brandLogoClass} data-testid="login-icon-box">
                 <svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="white" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><circle cx="12" cy="14" r="2.4"/><path d="M12 16.4V19"/></svg>
               </div>
-              <h1 class="m-0! text-t-title-3! font-semibold tracking-wide text-[var(--hv-shell-text-strong)]" data-testid="login-brand-title">HomeVault</h1>
-              <div class="mt-0.5 text-xs uppercase tracking-wider text-[var(--hv-login-muted)]" data-testid="login-secure-signin">{stepLabel}</div>
+              <h1 class={brandTitleClass} data-testid="login-brand-title">HomeVault</h1>
+              <p class={brandSubtitleClass} data-testid="login-secure-signin">{stepLabel}</p>
             </div>
 
             <form onsubmit={(e)=>{e.preventDefault();handleLogin();}}>
@@ -1070,10 +1089,17 @@
                   </div>
                 {/if}
                 <div class="flex items-center justify-between gap-2">
-                  <div data-testid="login-remember" class="flex items-center gap-2.5">
-                    <Switch bind:checked={rememberMe} disabled={isLoading} aria-label={t('login.remember_me')} />
-                    <span class="text-sm text-[var(--hv-shell-text-2)]">{t('login.remember_me')}</span>
-                  </div>
+                  <label
+                    data-testid="login-remember"
+                    class="flex min-h-11 cursor-pointer items-center gap-2.5 text-t-body text-[var(--hv-shell-text-2)]"
+                  >
+                    <Checkbox
+                      bind:checked={rememberMe}
+                      disabled={isLoading}
+                      aria-label={t('login.remember_me')}
+                    />
+                    <span>{t('login.remember_me')}</span>
+                  </label>
                   <button type="button" data-testid="login-forgot-link" class="h-11 cursor-pointer border-none bg-transparent px-1 text-t-body font-medium text-[var(--hv-login-accent-deep)] hover:underline disabled:opacity-60" onclick={openForgotPassword} disabled={isLoading}>
                     {t('login.forgot_password_link')}
                   </button>
@@ -1085,7 +1111,7 @@
                   <button
                     type="button"
                     data-testid="login-passkey"
-                    class="mx-auto flex h-11 cursor-pointer items-center justify-center gap-2 rounded-lg border border-[var(--hv-login-hairline)] bg-transparent px-4 text-t-body font-medium text-[var(--hv-shell-text-2)] transition-colors hover:text-[var(--hv-shell-text-strong)] disabled:opacity-60"
+                    class={secondaryActionClass}
                     onclick={handlePasskeyLogin}
                     disabled={isLoading || passkeyBusy}
                   >
@@ -1108,7 +1134,7 @@
                     <button
                       type="button"
                       data-testid={provider.id === 'oidc' ? 'login-sso' : 'login-sso-saml'}
-                      class="flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-[var(--hv-login-hairline)] bg-transparent px-4 text-t-body font-medium text-[var(--hv-shell-text-2)] transition-colors hover:text-[var(--hv-shell-text-strong)] disabled:opacity-60"
+                      class={secondaryActionClass}
                       onclick={() => handleSsoSignIn(provider.id)}
                       disabled={isLoading || ssoBusy !== null}
                     >
@@ -1120,12 +1146,12 @@
               </div>
             </form>
           {:else}
-            <div class="border-b border-[var(--hv-login-hairline)] px-8 pt-8 pb-6 text-center max-[480px]:px-6 max-[480px]:pt-7 max-[480px]:pb-5">
-              <div class="mx-auto mb-4 grid h-14 w-14 place-items-center rounded-2xl bg-[image:var(--hv-login-logo-grad)] shadow-[var(--hv-login-logo-shadow)]" data-testid="login-icon-box">
+            <div class={brandHeaderClass}>
+              <div class={brandLogoClass} data-testid="login-icon-box">
                 <svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="white" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><circle cx="12" cy="14" r="2.4"/><path d="M12 16.4V19"/></svg>
               </div>
-              <h1 class="m-0! text-t-title-3! font-semibold tracking-wide text-[var(--hv-shell-text-strong)]" data-testid="login-brand-title">HomeVault</h1>
-              <div class="mt-0.5 text-xs uppercase tracking-wider text-[var(--hv-login-muted)]" data-testid="login-secure-signin">{stepLabel}</div>
+              <h1 class={brandTitleClass} data-testid="login-brand-title">HomeVault</h1>
+              <p class={brandSubtitleClass} data-testid="login-secure-signin">{stepLabel}</p>
             </div>
 
             <form onsubmit={(e)=>{e.preventDefault();handleLogin();}}>

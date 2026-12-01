@@ -22,11 +22,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api } from '$lib/services/api';
-  import { t, translate } from '$lib/stores/i18n';
+  import { t, translate, languageStore } from '$lib/stores/i18n';
   import { registerPasskey, passkeySupported } from '$lib/stores/passkey';
+  import { onAppVisible } from '$lib/utils/autoRevalidate';
   import { Button } from '$lib/components/theme';
   import { SectionCard, ConfirmDialog } from '$lib/components/app';
   import { createConfirmState } from '$lib/utils/confirmDialog.svelte';
+  import { formatDateTime } from '$lib/utils/datetime';
   import { cn } from '$lib/utils.js';
   import { IconFingerprint, IconTrash, IconPencil } from '$lib/icons/lucide';
 
@@ -74,12 +76,15 @@
     loading = false;
   }
 
-  onMount(load);
+  // No manual refresh: the list revalidates when the window regains attention.
+  onMount(() => {
+    void load();
+    return onAppVisible(load);
+  });
 
+  // Shared formatter: the UI language, never the browser's locale.
   function formatDate(value: string | null): string {
-    if (!value) return '—';
-    const d = new Date(value);
-    return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
+    return formatDateTime(value, $languageStore);
   }
 
   async function add() {
@@ -94,14 +99,22 @@
       await load();
       return;
     }
-    // Three failure shapes, three sentences: unsupported browser, user
-    // cancelled, and everything else (already registered, server refusal).
+    // Four failure shapes, four localised sentences: unsupported browser, user
+    // cancelled, wrong address (the ceremony is bound to the RP origin), and
+    // everything else. A raw `DOMException.message` is never printed — it is
+    // English and names WebAuthn internals.
     if (result.error === 'unsupported') {
       error = translate('account.passkeys_unsupported');
     } else if (result.error === 'cancelled') {
       error = translate('account.passkeys_cancelled');
+    } else if (result.error === 'origin-mismatch') {
+      error = translate('account.passkeys_origin_mismatch', {
+        origin: relyingParty?.origin || '',
+      });
+    } else if (result.error === 'already-registered') {
+      error = translate('account.passkeys_exists');
     } else {
-      error = result.error;
+      error = translate('account.passkeys_failed');
     }
   }
 

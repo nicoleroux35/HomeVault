@@ -452,11 +452,11 @@ async fn test_mutations_reject_non_admin_session() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. The include_password credential gate (release-audit finding)
+// 2. Repository passwords are never disclosed by the list endpoint
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn test_repos_list_include_password_requires_admin() {
+async fn test_repos_list_has_no_password_disclosure_mode() {
     let (state, _tmp, _g) = setup_state().await;
     create_test_user(&state, "reg", "Password123!", 1).await;
     let mut router = restic_router(state);
@@ -473,8 +473,9 @@ async fn test_repos_list_include_password_requires_admin() {
     .await;
     assert_eq!(s, StatusCode::OK);
 
-    // ...but asking for the passwords is admin-only
-    let (s, _) = send(
+    // The legacy query flag is accepted for compatibility but cannot enable
+    // password disclosure, even for an administrator.
+    let (s, body) = send(
         &mut router,
         Method::GET,
         "/api/restic/repos?include_password=true",
@@ -482,11 +483,11 @@ async fn test_repos_list_include_password_requires_admin() {
         None,
     )
     .await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(s, StatusCode::OK, "{body}");
 }
 
 #[tokio::test]
-async fn test_repos_list_password_is_redacted_without_the_flag_and_present_with_it() {
+async fn test_repos_list_password_is_redacted_and_legacy_rows_are_sealed() {
     let (state, _tmp, _g) = setup_state().await;
     create_test_user(&state, "admin1", "Password123!", 2).await;
     sqlx::query(
@@ -496,7 +497,7 @@ async fn test_repos_list_password_is_redacted_without_the_flag_and_present_with_
     .execute(&*state.db.pool())
     .await
     .expect("insert repo");
-    let mut router = restic_router(state);
+    let mut router = restic_router(state.clone());
     let token = login(&mut router, "admin1", "Password123!").await;
 
     // plain list (admin) — password must be redacted / not the real value
@@ -516,7 +517,7 @@ async fn test_repos_list_password_is_redacted_without_the_flag_and_present_with_
         "plain list must not leak the repo password"
     );
 
-    // include_password=true (admin) — real value returned
+    // The legacy flag remains redacted for every session.
     let (s, body) = send(
         &mut router,
         Method::GET,
@@ -526,10 +527,55 @@ async fn test_repos_list_password_is_redacted_without_the_flag_and_present_with_
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(
+    assert_ne!(
         body["data"].as_array().unwrap()[0]["password"].as_str(),
         Some("s3cr3t-pw")
     );
+
+    // Reading the repository upgrades the historical plaintext row in place.
+    let stored: String = sqlx::query_scalar("SELECT password FROM restic_repos WHERE id = 'r1'")
+        .fetch_one(&*state.db.pool())
+        .await
+        .unwrap();
+    assert!(stored.starts_with("hv1:"), "{stored}");
+    assert!(!stored.contains("s3cr3t-pw"));
+    assert_eq!(
+        homevault::storage::secret_box::open("restic-repo:r1", &stored).unwrap(),
+        "s3cr3t-pw"
+    );
+}
+
+#[tokio::test]
+async fn test_repository_create_seals_password_at_rest() {
+    let (state, _tmp, _guard) = setup_state().await;
+    let repo = homevault::storage::restic_repo::ResticRepository::new(state.db.pool());
+    let created = repo
+        .create(
+            "sealed",
+            "/tmp/sealed-repo",
+            "plaintext-test-password",
+            None,
+            &["/tmp/source".to_string()],
+            None,
+            None,
+            "directory",
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("create repository row");
+    assert_eq!(created.password, "plaintext-test-password");
+
+    let stored: String = sqlx::query_scalar("SELECT password FROM restic_repos WHERE id = ?")
+        .bind(&created.id)
+        .fetch_one(&*state.db.pool())
+        .await
+        .unwrap();
+    assert!(stored.starts_with("hv1:"), "{stored}");
+    assert!(!stored.contains("plaintext-test-password"));
+    let loaded = repo.get_by_id(&created.id).await.unwrap().unwrap();
+    assert_eq!(loaded.password, "plaintext-test-password");
 }
 
 // ---------------------------------------------------------------------------
@@ -540,7 +586,6 @@ async fn test_repos_list_password_is_redacted_without_the_flag_and_present_with_
 async fn test_repo_scoped_endpoints_report_unknown_repo() {
     let (mut router, token, _tmp, _g) = admin_router().await;
     let cases: Vec<(Method, &str, Option<Value>)> = vec![
-        (Method::GET, "/api/restic/repos/ghost", None),
         (Method::GET, "/api/restic/repos/ghost/snapshots", None),
         (Method::GET, "/api/restic/repos/ghost/stats", None),
         (Method::POST, "/api/restic/repos/ghost/unlock", None),
@@ -575,6 +620,17 @@ async fn test_repo_scoped_endpoints_report_unknown_repo() {
             msg(&body)
         );
     }
+
+    // A missing repository resource is 404, not a malformed request.
+    let (status, body) = send(
+        &mut router,
+        Method::GET,
+        "/api/restic/repos/ghost",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
     // `jobs` deliberately does NOT gate on repo existence — it just returns
     // an empty list for an unknown repo (harmless).
@@ -801,6 +857,23 @@ async fn test_schedule_lifecycle() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(msg(&body).contains("Invalid cron"));
+
+    // A parseable expression with no possible date must not be persisted with
+    // `next_run_at = NULL`, which the scheduler interprets as permanently due.
+    let (s, body) = send(
+        &mut router,
+        Method::POST,
+        "/api/restic/schedules",
+        Some(&token),
+        Some(json!({"repo_id":"repo-1","name":"impossible","cron_expression":"0 0 31 2 *"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        msg(&body).contains("no future occurrence"),
+        "{}",
+        msg(&body)
+    );
 
     // empty name rejected
     let (s, _) = send(
@@ -1120,6 +1193,10 @@ async fn test_repo_create_validates_before_touching_restic() {
             "absolute path",
         ),
         (
+            json!({"name":"r","repository":"/tmp/r","password":"p","source_paths":[]}),
+            "no source paths",
+        ),
+        (
             json!({"name":"r","repository":"/tmp/r","password":"p","source_paths":["/tmp/s"],"retention_policy_id":"ghost"}),
             "retention policy not found",
         ),
@@ -1129,7 +1206,7 @@ async fn test_repo_create_validates_before_touching_restic() {
         ),
         (
             json!({"name":"r","repository":"/tmp/r","password":"p","source_paths":["/tmp/s"],"snapshot_create_before_backup":true,"snapshot_pool":"zpool","snapshot_dataset":"tank/data"}),
-            "absolute path",
+            "must belong to the selected pool",
         ),
     ];
 
@@ -1149,6 +1226,55 @@ async fn test_repo_create_validates_before_touching_restic() {
             msg(&resp)
         );
     }
+}
+
+#[tokio::test]
+async fn test_repo_update_validates_snapshot_dataset_and_required_sources() {
+    let (state, _tmp, _guard) = setup_state().await;
+    create_test_user(&state, "admin-update", "Password123!", 2).await;
+    let mut router = restic_router(state.clone());
+    let token = login(&mut router, "admin-update", "Password123!").await;
+    insert_repo(&state, "repo-update", "repo-update").await;
+
+    let (status, body) = send(
+        &mut router,
+        Method::PUT,
+        "/api/restic/repos/repo-update",
+        Some(&token),
+        Some(json!({
+            "snapshot_create_before_backup": true,
+            "snapshot_pool": "tank",
+            "snapshot_dataset": "other/data"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(msg(&body).contains("must belong to the selected pool"));
+
+    let (status, body) = send(
+        &mut router,
+        Method::PUT,
+        "/api/restic/repos/repo-update",
+        Some(&token),
+        Some(json!({
+            "snapshot_create_before_backup": true,
+            "snapshot_pool": "tank",
+            "snapshot_dataset": "tank/data"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = send(
+        &mut router,
+        Method::PUT,
+        "/api/restic/repos/repo-update",
+        Some(&token),
+        Some(json!({"snapshot_create_before_backup": false, "source_paths": []})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(msg(&body).contains("No source paths"));
 }
 
 #[tokio::test]
@@ -1187,6 +1313,40 @@ async fn test_backup_validates_sources_and_refuses_a_busy_repo() {
     assert!(msg(&body).contains("already running"), "{}", msg(&body));
     drop(held);
     assert!(!homevault::restic::RepoRunLock::is_busy("busy-repo"));
+}
+
+#[tokio::test]
+async fn test_backup_refuses_a_missing_source_before_creating_a_job() {
+    let (state, tmp, _guard) = setup_state().await;
+    create_test_user(&state, "admin-missing", "Password123!", 2).await;
+    let mut router = restic_router(state.clone());
+    let token = login(&mut router, "admin-missing", "Password123!").await;
+    let missing = tmp
+        .path()
+        .join("missing-source")
+        .to_string_lossy()
+        .to_string();
+    insert_repo_with_paths(&state, "repo-missing", &[&missing]).await;
+
+    let (status, body) = send(
+        &mut router,
+        Method::POST,
+        "/api/restic/backup",
+        Some(&token),
+        Some(json!({"repo_id":"repo-missing"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(msg(&body).contains("does not exist"), "{}", msg(&body));
+    let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM restic_backup_jobs WHERE repo_id = ?")
+        .bind("repo-missing")
+        .fetch_one(&*state.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        jobs, 0,
+        "a refused source must not leave a phantom running job"
+    );
 }
 
 #[tokio::test]
@@ -1310,6 +1470,72 @@ async fn test_check_read_data_requires_admin() {
     )
     .await;
     assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+#[tokio::test]
+async fn test_manual_check_records_the_verdict_on_the_repository() {
+    if !homevault::restic::ResticService::is_available() {
+        eprintln!("restic is not installed — skipping the real check persistence test");
+        return;
+    }
+    let (state, tmp, _g) = setup_state().await;
+    create_test_user(&state, "checker", "Password123!", 2).await;
+    let repository = tmp.path().join("manual-check-repo");
+    let repo_row = homevault::storage::restic_repo::ResticRepository::new(state.db.pool())
+        .create(
+            "manual-check",
+            &repository.to_string_lossy(),
+            "check-pw",
+            None,
+            &[tmp.path().to_string_lossy().to_string()],
+            None,
+            None,
+            "directory",
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("create repository row");
+    let out = std::process::Command::new("restic")
+        .args(["-r", &repository.to_string_lossy(), "init"])
+        .env("RESTIC_PASSWORD", "check-pw")
+        .env("RESTIC_CACHE_DIR", tmp.path().join("restic-cache"))
+        .output()
+        .expect("run restic init");
+    assert!(
+        out.status.success(),
+        "restic init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut router = restic_router(state.clone());
+    let token = login(&mut router, "checker", "Password123!").await;
+    let (status, body) = send(
+        &mut router,
+        Method::POST,
+        "/api/restic/check",
+        Some(&token),
+        Some(json!({"repo_id": repo_row.id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["check"]["healthy"], json!(true), "{body}");
+
+    // The Backup screen reads these columns for "Last check": a manual check
+    // that left them null kept the card on "Never checked" after a successful
+    // verification.
+    let loaded = homevault::storage::restic_repo::ResticRepository::new(state.db.pool())
+        .get_by_id(&repo_row.id)
+        .await
+        .unwrap()
+        .expect("repository row");
+    assert_eq!(loaded.last_check_ok, Some(true));
+    assert!(
+        loaded.last_check_at.is_some(),
+        "the verdict needs a timestamp"
+    );
+    assert!(loaded.last_check_error.is_none());
 }
 
 #[tokio::test]

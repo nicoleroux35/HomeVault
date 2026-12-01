@@ -46,6 +46,7 @@ import {
   type APIRequestContext,
 } from '@playwright/test';
 import { gotoDesktopReady } from '../desktopReady';
+import { HOST_ACCOUNT_SKIP, hostAccountCreationAvailable } from '../hostCapabilities';
 import { createHmac } from 'node:crypto';
 
 // ---------------------------------------------------------------------------
@@ -333,6 +334,7 @@ let sharedAdmin2: Tokens;
 let sharedGroup: string;
 
 test.beforeAll(async ({ playwright }) => {
+  test.skip(!hostAccountCreationAvailable(), HOST_ACCOUNT_SKIP);
   sharedCtx = await newCtx(playwright);
   const admin = await apiLogin(sharedCtx, ADMIN_USER, ADMIN_PASS);
   expect(admin.token, 'seeded admin login must succeed').not.toEqual('');
@@ -433,6 +435,10 @@ test.describe('1 — Page load', () => {
     await expect(win(page).locator('[data-testid="users-grid"]')).toBeVisible();
     await expect(win(page).locator('[data-testid="users-tile-new"]')).toBeVisible();
     await expect(win(page).locator('[data-testid="users-detail-topbar"]')).toHaveCount(0);
+    // The detail column explains what to do next instead of staying blank: the
+    // pane rendered nothing at all (even with this empty state in the source)
+    // whenever the window was narrow, which is its default size.
+    await expect(win(page).locator('[data-testid="users-noselect"]')).toBeVisible();
   });
 });
 
@@ -759,8 +765,13 @@ test.describe('5 — Profile / role / groups / quota / delete flows', () => {
     who = await createUser(ctx, adminHeaders, { fullname: 'Mutable User', email: 'old@example.com' });
   });
   test.afterEach(async () => {
-    await deleteUser(ctx, adminHeaders, who.username);
-    await ctx.dispose();
+    // `who` is only set when the beforeEach got as far as creating the
+    // fixture. A slow `POST /users` (a loaded machine, a hung `useradd`) used
+    // to throw here on `undefined.username`, which turned one timeout into a
+    // cascade of unrelated "did not run" tests — cleanup must never be the
+    // thing that fails the run.
+    if (who?.username) await deleteUser(ctx, adminHeaders, who.username);
+    await ctx?.dispose();
   });
 
   test('5.3 — saving the profile persists across a reload', async ({ page }) => {
@@ -831,6 +842,11 @@ test.describe('5 — Profile / role / groups / quota / delete flows', () => {
     const uploadRow = win(page).locator('[data-testid="users-quota-block"]').first();
     await uploadRow.locator('[data-testid="users-switch"]').click();
     await uploadRow.locator('input[type="number"]').fill('5');
+    // GB is the unit an admin thinks in for a transfer quota; it was missing
+    // from the menu, so every whole gigabyte had to be typed as a four-digit
+    // MB figure. The saved value must reopen in the unit it was entered in.
+    const unit = uploadRow.locator('select');
+    await unit.selectOption('GB');
     // A quota that has never been saved is a lifetime one: no reset line.
     await expect(win(page).locator('[data-testid="users-quota-resets"]')).toHaveCount(0);
 
@@ -842,11 +858,16 @@ test.describe('5 — Profile / role / groups / quota / delete flows', () => {
     const resets = win(page).locator('[data-testid="users-quota-resets"]');
     await expect(resets).toHaveCount(1);
     await expect(resets).toContainText(/resets on|remise à zéro/i);
+    // Re-hydrated from the server, not from the form.
+    await expect(uploadRow.locator('input[type="number"]')).toHaveValue('5');
+    await expect(unit).toHaveValue('GB');
     const stored = await ctx.get(
       `/api/transfer-quotas/user/${encodeURIComponent(who.username)}`,
       { headers: adminHeaders },
     );
-    expect((await stored.json())?.data?.period).toBe('month');
+    const storedBody = await stored.json();
+    expect(storedBody?.data?.period).toBe('month');
+    expect(storedBody?.data?.upload_limit_bytes).toBe(5 * 1024 ** 3);
 
     await win(page).getByRole('button', { name: 'All quotas' }).click();
     await expect(page.locator('[data-slot="dialog-content"]')).toContainText(who.username, { timeout: 8_000 });
@@ -930,6 +951,9 @@ test.describe('5 — Self password change logs the session out', () => {
     await gotoUsers(page, self);
     await win(page).locator('[data-testid="users-tile"]', { hasText: self.username }).click();
     await win(page).locator('#d-password').fill('RotatedSelfPassw0rd!');
+    // A self change now proves the current password (API and form), admins
+    // included — the form refuses to submit without it.
+    await win(page).locator('#d-password-current').fill(self.password);
     await win(page).getByRole('button', { name: 'Change password' }).click();
 
     await page.waitForURL((u) => u.pathname.startsWith('/login'), { timeout: 15_000 });
@@ -1571,15 +1595,29 @@ test.describe('16 — Home directory size limit', () => {
         String(await win(page).locator('[data-testid="users-homesize-range"]').getAttribute('min')),
       );
       await win(page).getByRole('button', { name: 'Create account' }).click();
-      // The create succeeded (no error slot, form replaced by the new user's
-      // detail pane). Asserting the rail tile instead does not work here: the
-      // window is narrower than the 760px master-detail breakpoint, so with a
-      // detail open the rail is hidden and the tile is not rendered at all.
-      // The size limit itself needs a real Linux account to enforce (out of
-      // scope for a synthetic E2E user) — covered by users_integration.rs.
-      await expect(win(page).locator('[data-testid="users-detail-h1"]')).toHaveText('Home Size Probe', { timeout: 8_000 });
-      await expect(win(page).locator('[data-testid="users-err"]')).toHaveCount(0);
-      await expect(win(page).locator('#c-username')).toHaveCount(0);
+      // Two honest outcomes, decided by the host:
+      //  * an appliance (`HV_HOST_SYNC=1`) provisions the Linux account, so the
+      //    create succeeds and the form is replaced by the new user's pane;
+      //  * a bare dev/CI process has no Linux account to chown the folder to,
+      //    so the server **refuses** and names the reason — it used to answer
+      //    "User created successfully" over an account with no home folder.
+      // Both are correct; a silent success with no folder is not.
+      // The create form is replaced on success, so "#c-username is gone" is the
+      // success signal; an inline refusal keeps the form and shows a message.
+      const field = win(page).locator('#c-username');
+      const refusal = win(page).locator('[data-testid="users-err"]').first();
+      await expect
+        .poll(
+          async () => (await field.count()) === 0 || (await refusal.count()) > 0,
+          { timeout: 20_000 },
+        )
+        .toBe(true);
+      if ((await field.count()) > 0) {
+        await expect(refusal).toContainText(/Linux account|compte Linux|dossier personnel|home folder/i);
+      } else {
+        await expect(win(page).locator('[data-testid="users-detail-h1"]')).toHaveText('Home Size Probe', { timeout: 8_000 });
+        await expect(win(page).locator('[data-testid="users-err"]')).toHaveCount(0);
+      }
     } finally {
       await deleteUser(sharedCtx, adminHeaders, username);
     }
@@ -1599,6 +1637,24 @@ test.describe('16 — Home directory size limit', () => {
     await expect(empty).toBeVisible();
     await expect(empty).toContainText(/disk|disque|Festplatte|disco/i);
     await expect(win(page).locator('[data-testid="users-disk"]')).toHaveCount(0);
+  });
+
+  test('16.8 — the home card status follows its toggle (Enabled / Disabled)', async ({ page }) => {
+    // The line was hardcoded to "Disabled" (2026-11-21): enabling a home
+    // folder left the card contradicting its own switch, its path and its
+    // quota state. Nothing is saved here — only the label is read.
+    await gotoUsers(page, adminTokens);
+    await win(page).locator('[data-testid="users-tile"]', { hasText: sharedActive.username }).click();
+    const line = win(page).locator('p', { hasText: /Personal folder · (Disabled|Enabled)/ }).first();
+    const toggle = win(page).locator('[data-testid="users-switch"]').first();
+    const startedEnabled = /Personal folder · Enabled/.test(await line.innerText());
+    const flip = startedEnabled ? 'Disabled' : 'Enabled';
+    await toggle.click();
+    await expect(line).toHaveText(new RegExp(`Personal folder · ${flip}$`));
+    await toggle.click();
+    await expect(line).toHaveText(
+      new RegExp(`Personal folder · ${startedEnabled ? 'Enabled' : 'Disabled'}$`),
+    );
   });
 });
 

@@ -28,6 +28,7 @@
     "test:unit": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
+    "test:coverage:app": "vitest run --coverage --coverage.include='src/**/*.{ts,svelte}' --coverage.thresholds.lines=0 --coverage.thresholds.functions=0 --coverage.thresholds.branches=0 --coverage.thresholds.statements=0 && node scripts/check-coverage-ratchet.mjs",
     "lint": "npm run lint:ui",
     "lint:i18n": "node scripts/lint-i18n.mjs",
     "lint:tokens": "node scripts/lint-tokens.mjs",

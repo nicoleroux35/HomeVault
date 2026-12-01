@@ -45,8 +45,34 @@ use crate::utils::process::{run_timed_async, run_timed_async_with_stdin};
 /// the same directives.
 pub const DROPIN_PATH: &str = "/etc/dnsmasq.d/homevault.conf";
 
+/// Pick the first `Server Identifier:` address out of `nmap`'s
+/// `broadcast-dhcp-discover` output.
+///
+/// The lines arrive inside nmap's script-output tree, so each one starts with
+/// `|`, `|_` or `| ` before the field name (`|     Server Identifier: 1.2.3.4`).
+/// The prefix is stripped before matching; the old code searched the raw line
+/// for the substring, which worked only because it looked for the *address*
+/// pattern nowhere in particular, and it could not tell a responder from a
+/// mention of the script name.
+///
+/// Split out of [`DhcpServerService::detect_conflict`] so the parsing is
+/// testable without a NIC: the probe itself needs raw sockets and a live LAN.
+fn parse_dhcp_responder(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|line| {
+        let line = line.trim_start_matches(['|', '_', ' ']);
+        line.strip_prefix("Server Identifier:")
+            .map(str::trim)
+            .filter(|ip| !ip.is_empty())
+            .map(str::to_string)
+    })
+}
+
 const DNSMASQ_TIMEOUT: Duration = Duration::from_secs(30);
-const DHCP_DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
+/// `nmap --script broadcast-dhcp-discover` waits for the script's own 10-second
+/// listen window before it prints anything, so a deadline equal to that window
+/// always lost the race and reported a timeout on a healthy LAN. 20 seconds
+/// leaves the reply time on top of the listen window.
+const DHCP_DISCOVER_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Deadline for a read-only probe (`dnsmasq --version`, `systemctl is-active`).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -284,29 +310,52 @@ impl DhcpServerService {
             .unwrap_or(false)
     }
 
-    /// Detect DHCP conflict on interface
-    pub async fn detect_conflict(interface: &str) -> Result<bool, String> {
-        // Send DHCP discover and listen for responses
+    /// Detect a DHCP conflict on an interface.
+    ///
+    /// Returns the responder that answered (`Some(ip)`), `None` when the probe
+    /// ran and saw nothing, or an error when it could not run at all. The old
+    /// signature returned `Ok(false)` for *both* "no other server" and "cannot
+    /// tell", because `nmap` (absent on a stock Ubuntu image) carried the only
+    /// probe — so enabling the address server on a LAN that already had one
+    /// always looked safe.
+    ///
+    /// The probe is advisory, deliberately. `broadcast-dhcp-discover` listens
+    /// for a fixed window and can miss a responder (a busy router, a frame
+    /// lost to the radio), so "no answer" is *not* proof the LAN is clear —
+    /// treating it as proof would refuse to enable the server at random. The
+    /// caller uses a positive answer to warn in the confirmation dialog, which
+    /// already asks "is this appliance the only address server?", and reports
+    /// "could not run" instead of hiding it.
+    pub async fn detect_conflict(interface: &str) -> Result<Option<String>, String> {
+        // Send DHCP discover and listen for responses.
         let mut cmd = Command::new("sudo");
         cmd.args([
             "nmap",
+            "-n",
             "--script",
             "broadcast-dhcp-discover",
             "-e",
             interface,
         ]);
-        let output = run_timed_async(&mut cmd, DHCP_DISCOVER_TIMEOUT)
-            .await
-            .ok_or_else(|| "conflict detection timed out".to_string())?;
+        let Some(output) = run_timed_async(&mut cmd, DHCP_DISCOVER_TIMEOUT).await else {
+            return Err(format!(
+                "DHCP conflict detection timed out on {}",
+                interface
+            ));
+        };
 
         if !output.status.success() {
-            return Ok(false); // Cannot detect, assume safe
+            // `nmap` missing or refusing the interface: this is "could not
+            // tell", not "nothing there".
+            return Err(format!(
+                "DHCP conflict detection could not run on {}: {}",
+                interface,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-
-        // Check if any DHCP server responded
-        Ok(stdout.contains("DHCP server") || stdout.contains("Server Identifier"))
+        Ok(parse_dhcp_responder(&stdout))
     }
 
     /// Start DHCP/TFTP server
@@ -319,11 +368,10 @@ impl DhcpServerService {
 
         // Check for conflicts
         if config.dhcp_enabled {
-            let conflict = Self::detect_conflict(&config.interface).await?;
-            if conflict {
+            if let Ok(Some(responder)) = Self::detect_conflict(&config.interface).await {
                 return Err(format!(
-                    "DHCP server already active on {}",
-                    config.interface
+                    "another DHCP server ({}) is already answering on {}",
+                    responder, config.interface
                 ));
             }
         }
@@ -380,12 +428,19 @@ impl DhcpServerService {
     }
 
     /// Get current leases
+    ///
+    /// A missing lease file is not an error: it is the normal state before the
+    /// first client asks for an address, and on any appliance that runs the
+    /// DNS half only. The previous version returned `500 failed to read
+    /// leases`, which made the DHCP card fail to render on a fresh install.
     pub async fn get_leases() -> Result<Vec<DhcpLease>, String> {
         let leases_file = "/var/lib/misc/dnsmasq.leases";
 
-        let content = tokio::fs::read_to_string(leases_file)
-            .await
-            .map_err(|e| format!("failed to read leases: {}", e))?;
+        let content = match tokio::fs::read_to_string(leases_file).await {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("failed to read leases: {}", e)),
+        };
 
         let mut leases = Vec::new();
 
@@ -678,6 +733,46 @@ impl Default for DhcpServerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The conflict probe's parser. These three cases are the three answers
+    /// `nmap` can give, and the old code collapsed the last two into "safe".
+    #[test]
+    fn test_parse_dhcp_responder_reads_the_server_identifier() {
+        let stdout = "\
+Starting Nmap 7.94SVN at 2026-11-30 18:47 CET
+Pre-scan script results:
+| broadcast-dhcp-discover:
+|   Response 1 of 1:
+|     Interface: wlp0s20f3
+|     IP Offered: 192.168.129.119
+|     DHCP Message Type: DHCPOFFER
+|     Server Identifier: 192.168.128.1
+|_    Subnet Mask: 255.255.254.0
+";
+        assert_eq!(
+            parse_dhcp_responder(stdout),
+            Some("192.168.128.1".to_string()),
+            "the router that offered the address must be reported"
+        );
+    }
+
+    #[test]
+    fn test_parse_dhcp_responder_is_none_when_nobody_answered() {
+        let stdout = "\
+Starting Nmap 7.94SVN at 2026-11-30 18:47 CET
+WARNING: No targets were specified, so 0 hosts scanned.
+Nmap done: 0 IP addresses (0 hosts up) scanned in 10.11 seconds
+";
+        assert_eq!(parse_dhcp_responder(stdout), None);
+    }
+
+    #[test]
+    fn test_parse_dhcp_responder_ignores_empty_identifier() {
+        // A responder with no `Server Identifier` line (or a blank one) must
+        // not become an empty "conflict" string the card would print.
+        let stdout = "|     Server Identifier:   \n";
+        assert_eq!(parse_dhcp_responder(stdout), None);
+    }
 
     #[test]
     fn test_validate_config_requires_interface() {

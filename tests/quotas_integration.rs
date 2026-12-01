@@ -431,11 +431,14 @@ async fn test_an_unknown_period_is_refused_and_nothing_is_stored() {
     .await;
     assert_eq!(
         status,
-        StatusCode::OK,
-        "the module answers errors in 200 JSON"
+        StatusCode::BAD_REQUEST,
+        "a refused field is a 400 (docs/guides/errors.md); the module answered \
+         200 + success:false until the 2026-11-20 error-matrix pass"
     );
     assert_eq!(body["success"], json!(false));
-    let error = body["error"].as_str().unwrap_or_default();
+    // `message` is the canonical envelope field since the 2026-11-20 pass;
+    // `error` only survives on a handful of older handlers.
+    let error = body["message"].as_str().unwrap_or_default();
     assert!(error.contains("lifetime"), "{error}");
     assert!(error.contains("month"), "{error}");
 
@@ -732,9 +735,13 @@ async fn test_a_negative_limit_is_refused() {
         Some(put_body("lifetime", -1, 0)),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a negative limit is a refused body, not a 200 envelope (2026-11-20)"
+    );
     assert_eq!(body["success"], json!(false));
-    assert!(body["error"]
+    assert!(body["message"]
         .as_str()
         .unwrap_or_default()
         .contains("negative"));

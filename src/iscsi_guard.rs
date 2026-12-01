@@ -90,9 +90,9 @@ pub async fn check_once(state: &Arc<AppState>) -> Result<GuardReport, String> {
     }
 
     let message = format!(
-        "The backing filesystem is nearly full; these iSCSI disks were made \
-         read-only to protect their data: {}. Free space and edit the disk to \
-         allow writes again.",
+        "The backing filesystem is nearly full or its free space could not be \
+         measured; these iSCSI disks were made read-only to protect their data: \
+         {}. Check the path/free space and edit the disk to allow writes again.",
         report.protected.join(", ")
     );
     crate::notification_engine::notify(

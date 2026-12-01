@@ -115,7 +115,8 @@ src/
   proxy.rs              Outbound HTTP(S) proxy settings + reqwest builder helper
                         (loopback always exempt; data/proxy.json)
   i18n.rs               Translation engine, embeds src/i18n/*.toml at compile time
-  middleware/           csrf, rate_limit, setup_guard, peer_addr, security_headers, logging
+  middleware/           api_auth (global session gate), csrf, rate_limit,
+                        setup_guard, peer_addr, security_headers, logging
   sse/                  Server-sent-event progress stream (ProgressManager: last
                         event retained + owner, feeds GET /api/activity)
   health.rs             HealthService
@@ -315,6 +316,10 @@ optional `HV_SERVICE_USER=homevault` mode that creates the service account and
 installs a scoped `/etc/sudoers.d/homevault` via the binary's
 `--install-sudoers` flag (one renderer, `SetupService::configure_sudoers`).
 Privileged shell-outs stay `sudo`-wrapped, so both modes use the same code.
+The binary exposes four non-server modes: `--version` (update smoke test),
+`--install-sudoers` (writes the scoped sudoers file), `--update-engine` (runs
+under the fixed root unit) and `--restore-drill [--data-dir PATH]` (offline,
+read-only P2-9 drill for a fresh install with no admin session).
 `quota.rs` runs `setquota`/`repquota`/`quotaon`/`quotacheck` as `sudo -n` with
 a deadline, so a lost privilege or a stuck `quotacheck` fails fast instead of
 hanging the request; the non-root sudoers file grants exactly those four
@@ -334,8 +339,13 @@ tools.
   `generate_recovery_code` / `verify_recovery_code` (rate-limited under a
   `recovery:` key, separate from the login lockout) / `reset_password_with_recovery_code`
   (does **not** consume the code). See [guides/auth.md](./guides/auth.md).
-- `middleware.rs::auth_middleware` is an Axum middleware variant (returns 401),
-  but most endpoints use the `require_auth`/`require_admin` helper guards instead.
+- `middleware::api_auth` is the **global** session gate for every JSON API
+  route: it answers `401` before the request extractors, so a malformed
+  query/body cannot mask an unauthenticated call. Public flows come from
+  `openapi::PUBLIC_ROUTES`, and capability transports (tickets, SSE with a
+  query token, WebSockets, binary previews) are exempt and validate their own
+  credential. Handlers keep their `require_auth`/`require_admin` guards for the
+  role decision (defence in depth).
 - Login / 2FA / setup / logout also set a `hv_session` **cookie** — read only
   by `GET /app-auth` (`src/handlers/app_auth.rs`), which mints the
   app-proxy-scoped `hv_app_session` the proxy actually trusts; the JSON API
@@ -376,6 +386,29 @@ dedup so the same problem doesn't re-notify every tick — and new restic
 backup job results into `notifications` rows, optionally dispatched via
 email/webhook). Plus terminal cleanup on shutdown (`shutdown_signal` →
 `pty_manager.cleanup_all`).
+
+## Query strings — a numeric field on a flattened struct needs one annotation
+
+`src/utils/query.rs` exists for one trap. axum's `Query` extractor deserializes
+with `serde_urlencoded`, which hands every parameter over as a **string** and —
+when the struct carries a `#[serde(flatten)]` child — buffers the whole map into
+`serde::__private::de::Content::String` values *before* the child sees it. A
+plain `Option<u32>` field on that child therefore cannot be read: extraction
+fails and the framework answers `400 The request is not valid.`, naming no field.
+
+So a numeric query parameter that lives on a flattened struct (or on a struct
+that gets flattened) carries
+
+```rust
+#[serde(default, deserialize_with = "crate::utils::deserialize_opt_number")]
+```
+
+`deserialize_opt_number` accepts a real JSON number *and* a numeric string,
+treats an empty value (`priority=`) as "not set", and still refuses a genuine
+typo. Live regression: `GET /journal/export` and `GET /audit/export` answered
+`400` for their documented `limit`/`offset`/`priority` (2026-11-28). Guards:
+`src/utils/query.rs`'s 6 unit tests, plus the two integration tests named in
+[System Journal](./guides/journal.md#numeric-query-fields-must-survive-serdeflatten-2026-11-28).
 
 ## Subprocesses — every one is bounded (ROADMAP X.2 / X.9)
 

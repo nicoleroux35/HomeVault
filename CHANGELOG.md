@@ -8,6 +8,24 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Disc images mount with a single loop device (Explorer).** `mount -o
+  loop,ro,…` on the loop device `losetup` had already attached made the kernel
+  wrap it in a *second* loop device, so every mounted ISO/IMG consumed two of
+  the kernel's fixed loop pool (`max_loop` = 8): the appliance held at most four
+  images instead of eight. The attached device is now mounted with `-o
+  ro,nosuid,nodev` (no `loop`), and the sudoers grant matches
+  (`docs/guides/iso-mount.md`).
+- **Network locations work under the unprivileged deployment.** The per-location
+  mount point under `/mnt/homevault-remote` was created with a plain
+  `create_dir_all`, which fails for the `HV_SERVICE_USER=homevault` service
+  because `/mnt` is root-owned. It is now created through the scoped
+  `mkdir -p /mnt/*` grant (like pools), and the installer pre-creates
+  `/mnt/homevault-remote`.
+- **The Network-locations Refresh and Add icons no longer collide.** Two
+  compact `.hv-ic` buttons with no sized box placed their 44px hit squares on
+  top of each other, so Add intercepted Refresh's clicks; they now carry a real
+  36px box with an 8px gutter (`docs/guides/remote-mounts.md`).
+
 - **A page load no longer wipes the desktop widget layout.** Svelte queues
   store notifications, so the login hydration's `set()` reached the monitor
   store's subscriber *after* `hydrated` flipped true: 800 ms later the client
@@ -45,6 +63,145 @@ follows [Semantic Versioning](https://semver.org/).
 - **Two 44 px targets were short:** the Traffic Control weekday toggles
   (43 px) and the setup wizard's avatar-regenerate button (36 px) now meet the
   touch target, asserted by their E2E specs.
+- **Downloader: every `.tar*` extraction failed on a real host.** The argv
+  carried `--no-absolute-names`, which GNU tar 1.35 (the installer's version)
+  rejects with exit 64, so automatic extraction and the *Extract* button
+  silently did nothing for `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2` and
+  `.tar.xz`/`.txz`; the unit test only compared the argv string and stayed
+  green. `tar` now runs as `-xf <archive> -C <folder>` (its default already
+  strips a leading `/` and refuses `..`; `-P` is never passed), and a new E2E
+  case downloads a real `.tar.gz` and runs the server's extract path.
+- **Downloader: a removed download left a ghost card.** `aria2.remove` only
+  stops an active task; aria2 then keeps its result with status `removed`, so
+  the card reappeared under *Completed* and could not be cleared. The remove
+  handler now purges the result with `aria2.removeDownloadResult`, and
+  `GET /downloader/tasks` never returns a `removed` row.
+- **Shares: the WebDAV port label was the only hard-coded word in a
+  translated form.** The panel rendered `<span>Port</span>` while every sibling
+  field used `$t(...)`, so a French, German or Spanish operator saw one English
+  word. `shares.webdav_port` now exists in all four locales and a Rust test
+  pins it at parity, like the other service port labels.
+- **Shares: the NFS Kerberos selector was rendered twice.** Two consecutive
+  `<label>`s bound the same `nfsConfig.security_flavor`: the first translated,
+  the second hard-coded (`AUTH_SYS`, `Kerberos (krb5)`…). Being last, the
+  untranslated copy also overwrote the first on render. The duplicate is gone.
+- **The i18n gate counted its own source code as strings.** The scanner split
+  text nodes on `<`/`>`, so an inline arrow function in an attribute
+  (`onCheckedChange={(v) => …}`) opened a fake text node at the `>` of `=>` and
+  the rest of the JavaScript was reported as a hard-coded string — 85 of the
+  264 baselined hits were that alone. Expressions are now blanked before the
+  scan (same length, line numbers preserved), and example placeholders that are
+  copied verbatim into a field (`192.168.1.0/24 ro sync`, `ssh-ed25519 AAAA…`)
+  are no longer counted as prose. The baseline drops from 264 to **80**, all of
+  which are protocol names, units, key caps or commands that are the same in
+  every language by design.
+- **AI Assistant: the assistant invented procedures, and could be set to a
+  model that cannot chat.** Verified against a real Ollama 0.40.19 + `gemma3:1b`
+  on 2026-11-29:
+  - The knowledge-base search ranked by cosine similarity alone. On a French
+    question the English guide scored **0.46** against **0.71** for the raw
+    `i18n:fr:shares` translation keys, so the model was handed key dumps and
+    filled the gap: *"Comment créer un partage SMB ?"* produced a share form
+    with an IP-address field, chmod and a `proxy.ini` that do not exist. Search
+    now ranks **documentation → app catalog → translation keys** (one chunk per
+    document), so the guide reaches the model; translation keys stay searchable
+    when nothing else matches. A **cross-language bridge** attaches the guide
+    named by the best translation-key dump (a French question never reached the
+    English guide on score alone); it only fires for the single best key and
+    only when that section has a guide, so a "Restic" question keeps its own
+    `backup` guide instead of the guide-less `restic` section.
+  - The context block cost 3 000 characters against chunks that average ~2 400,
+    so a five-passage retrieval arrived as **one or two** entries. Each passage
+    is now trimmed to 1 400 characters inside an 8 000-character budget, and a
+    too-long entry is skipped instead of ending the loop.
+  - The system prompt advertised *"Media: HLS streaming, transcoding"*, which
+    HomeVault does not ship. Told a screen exists, the model described it. The
+    prompt now lists the applications `Desktop.svelte` mounts and forbids
+    inventing a field, an IP address, a port or a step.
+  - The `shares` guide listed features without the procedure operators ask for
+    ("how do I create a share?"), so the model had nothing to follow. It now
+    documents the real dialog — New share → Name, Path (folder picker),
+    protocol checkboxes, optional Comment → Create, then Start/Stop on the card
+    — verified against the running screen.
+  - Settings offered the knowledge base's embedding model
+    (`nomic-embed-text`) as a chat model; choosing it made every message fail
+    with `400 … does not support chat`. `PUT /chat/model` refuses it,
+    `GET /chat/models` carries each model's `capabilities`, and both the
+    Settings select and the Chat status badge skip what cannot chat (an older
+    daemon with no capability list fails open).
+  - The conversation history used one global `localStorage` key, so on a shared
+    browser every household account read the previous one's chats. It is now
+    `ollama_conversations:<username>`.
+  - Two server-side chat messages had drifted back to French
+    (`"Session invalide ou manquante"`, `"Impossible de contacter Ollama"`), which
+    leaked French into a German or Spanish session.
+- **The installer left Ollama crash-looping when its account already existed.**
+  Ollama's own installer only creates `/usr/share/ollama` in the branch that
+  *creates* the `ollama` user; on a host where that account pre-existed with no
+  home, `systemctl start ollama` failed with `mkdir /usr/share/ollama:
+  permission denied` and the unit restarted forever — the AI Assistant was dead
+  behind a green install log (`ollama list` works because the CLI talks HTTP to
+  a daemon that never started). `install_ollama()` now resolves the home from
+  the account, creates it and chowns it to `ollama:ollama` before starting the
+  unit.
+- **Cloud Sync: "Delete extra files" did the opposite of what it said, in both
+  directions.** `rclone sync` has no `--delete` flag (`unknown flag: --delete`,
+  exit 1), so ticking the box made every run fail; and leaving it clear still
+  ran `rclone sync`, which makes the destination identical by design and wiped
+  destination-only files the admin had chosen to keep — silent data loss.
+  A saved job was worse: its replay request hardcoded `delete: false` while the
+  transfer always ran `sync`, so a **scheduled** run destroyed files and then
+  recorded `ok`. The transfer now picks `copy` (extras kept) or `sync` (extras
+  deleted) from the admin's choice, which is persisted on the job
+  (`sync_jobs.delete_extras`, migration 096), and no argv carries `--delete`.
+- **Cloud Sync: every dry run was reported as a failure.** The post-transfer
+  check's argv is empty for a dry run, and the caller launched it anyway: a bare
+  `rclone` prints usage and exits 2, so *Preview Sync* always showed an error.
+  The check is now skipped (not launched) when there is nothing to verify.
+- **Cloud Sync: the Sync tab printed row ids and offered no cadence.** A job
+  showed its numeric id instead of its name, the table had no schedule column,
+  and the New Sync form had no way to set an interval or a cron — a scheduled
+  job could only be created through the API. The row now shows the name, a
+  plain-language cadence and a "Deletes extras" badge; the form carries a job
+  name, a schedule selector and the delete-choice hint.
+- **Cloud Sync: a mounted remote could be deleted out from under its mount.**
+  `DELETE /rclone/remotes/{name}` removed the config section while the FUSE
+  child kept serving, leaving a mount the config could no longer restart. It is
+  now refused with the mount point that must be unmounted first.
+- **Cloud Sync: `GET /rclone/mounts` claimed every mount was of the remote
+  root.** The registry did not keep the sub-path, so a mount of
+  `onedrive:Documents` showed "Racine"/root while reading `Documents`.
+- **Backup destination: a kept repository could never be reclaimed.** Deleting
+  a computer deliberately leaves its received backups on disk, and reusing the
+  name is then refused until that data is purged — but the purged tenant's row
+  was the only handle the API had on the directory, so nothing could purge it
+  and the only route left was a shell on the host. `GET /backup-target` now
+  lists every repository no live tenant owns (`retained`, with its measured
+  size), the screen shows them under **Backups kept from removed computers**,
+  and `POST /backup-target/retained/{name}/purge` reclaims exactly one with the
+  same path confinement as the delete — a live tenant's name is refused, and the
+  screen asks before the permanent purge, naming the folder and the space it
+  frees. Added
+  `handlers/backup_target.rs::handle_backup_retained_purge` and
+  `backup_target_integration` 14 → 16.
+- **Backup (Restic): a repository looked empty during its own retention pass.**
+  HomeVault runs the retention policy right after every successful backup, and
+  `forget --prune` holds restic's **exclusive** repository lock for seconds to
+  minutes. Every plain read in that window (`snapshots`, `stats`, `diff`,
+  `find`) exited with `repository is already locked exclusively`, so opening a
+  repository, sizing it or pressing **Verify integrity** answered `400` — and,
+  because the snapshot pane cleared itself on a failed read, the screen claimed
+  **"No Snapshots — run your first backup"**: a busy repository read as a
+  repository whose backups had disappeared. The pure reads now pass
+  `--no-lock` (the listing also `--retry-lock=20s`), which is the mechanism
+  `restic mount` already relies on; the mutating commands keep their lock. The
+  snapshot and job panes now keep the previous rows on a refused read and show
+  the server's reason with a **Retry** instead of an empty state
+  (`restic.snapshots_failed` / `restic.jobs_failed` / `restic.retry`, ×4
+  locales, `role="alert"`). Verified live on a repository holding an exclusive
+  lock (read `400` → `200` with 3 snapshots) and pinned by
+  `restic::tests::test_every_read_only_command_skips_the_repository_lock` plus
+  `backup.spec.ts` §16.1.
 
 ### Changed
 

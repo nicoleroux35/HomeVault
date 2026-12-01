@@ -9,6 +9,37 @@ date.
 Run manual scenarios on a machine you can reset. Never inject a failure into an
 appliance that holds the only copy of important data.
 
+## Automated harness (FIAB-20, 2026-11-19)
+
+`scripts/failure-injection.sh` prepares the failure without touching a real
+disk. It creates a disposable **loop device**, then a `device-mapper` target on
+top of it; `flakey` makes I/O fail intermittently and `error` makes every I/O
+fail. It never formats, mounts or writes to a block device.
+
+```bash
+scripts/failure-injection.sh check                    # tools, modules, privileges
+scripts/failure-injection.sh loop --size 64M          # disposable loop device
+scripts/failure-injection.sh plan flakey --device /dev/loop12
+sudo HV_ALLOW_DESTRUCTIVE=1 scripts/failure-injection.sh run flakey --device /dev/loop12
+# point the rehearsal at /dev/mapper/hv-test-flakey
+scripts/failure-injection.sh cleanup
+```
+
+A network partition is rehearsed on a **disposable dummy interface**, never on
+the real link:
+
+```bash
+sudo HV_ALLOW_DESTRUCTIVE=1 scripts/failure-injection.sh network-loss
+# 100% loss on hv-test0 (created by this run); point the rehearsal at it
+scripts/failure-injection.sh cleanup   # also removes hv-test0 and its qdisc
+```
+
+Safety rules enforced by the script: `run` needs root **and**
+`HV_ALLOW_DESTRUCTIVE=1`; it refuses any path that is not `/dev/loop*`; cleanup
+only removes `hv-test-*` targets, the `hv-test0` dummy interface and the loop
+device this run created. A power cut, a real disk unplug and an OOM kill still
+need a VM or a physical host; they are documented as manual rehearsals below.
+
 ## 1. Interrupted scrub (SIGKILL + reboot)
 
 | | |
@@ -126,6 +157,22 @@ row and notifies once more.
 **Proof.** The Health → Disks findings list has one row per fingerprint, and the
 notification center has one alert, not one per sample.
 
+## 9. Network partition
+
+| | |
+|---|---|
+| **Automated (partial)** | `scripts/failure-injection.sh network-loss` creates `hv-test0` and sets `tc netem loss 100%` on it; `cleanup` removes both |
+| **Manual** | Run one outbound feature (update check, notification relay, off-machine backup) against the dummy interface, or unplug the real link on a disposable host |
+
+**Expected.** Each outbound call has a bounded timeout and fails into the
+documented state: the update card says the check failed, the off-machine export
+records a failure without notifying on every retry, and the UI never hangs on a
+spinner. A success after the link returns clears the failure on the next run.
+
+**Proof.** The card shows the named failure and the retry time; `journalctl -u
+homevault` shows one failure per attempt, not a flood; restoring the link makes
+the next scheduled run succeed.
+
 ## Results log
 
 Copy this table into the change or the release notes when a run happens. An
@@ -141,6 +188,7 @@ empty cell means "not rehearsed yet"; never fill it from memory.
 | 2026-11-09 | 6 — SMB disconnect | manual, pending | — |
 | 2026-11-09 | 7 — iSCSI `configfs` | manual, pending | — |
 | 2026-11-09 | 8 — one alert per finding | automated | `src/storage/disk_health_repo.rs` |
+| 2026-11-19 | 9 — network partition | harness `network-loss` (dummy interface); field run pending | `scripts/failure-injection.sh` |
 
 ## Related
 

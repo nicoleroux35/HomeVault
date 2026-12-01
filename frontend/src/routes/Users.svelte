@@ -60,7 +60,7 @@
   interface Group { name: string; display_name: string; }
 
   type Filter = 'all' | 'active' | 'locked' | 'admin';
-  type QuotaUnit = 'MB' | 'TB' | 'PB';
+  type QuotaUnit = 'MB' | 'GB' | 'TB' | 'PB';
   type QuotaPeriod = 'lifetime' | 'day' | 'week' | 'month';
 
   // ROADMAP 23.2 — the window the transfer counters are counted in. Same
@@ -75,6 +75,10 @@
 
   const QUOTA_UNIT_BYTES: Record<QuotaUnit, number> = {
     MB: 1024 * 1024,
+    // GB is the unit an admin actually thinks in for a transfer quota ("5 GB a
+    // day"); it was missing from the menu, so every whole gigabyte had to be
+    // entered as a four-digit MB figure.
+    GB: 1024 * 1024 * 1024,
     TB: 1024 * 1024 * 1024 * 1024,
     PB: 1024 * 1024 * 1024 * 1024 * 1024,
   };
@@ -144,6 +148,7 @@
   let homePickerOpen = false;
   let createHomePickerOpen = false;
   let passwordValue = '';
+  let passwordCurrent = '';
   let passwordShown = false;
   let deleteHomeFolder = false;
   /**
@@ -251,7 +256,12 @@
     // the rail (256px + 1px border) and the <main> padding (p-6, 48px) are both
     // taken out before the content column is measured.
     const ro = new ResizeObserver((entries) => {
-      narrow = (entries[0]?.contentRect.width ?? 0) < 760;
+      const width = entries[0]?.contentRect.width ?? 0;
+      narrow = width < 760;
+      // The empty-state pane needs a readable column: below ~240px (a phone
+      // window, where the 256px rail leaves a sliver) it would be a squeezed
+      // icon + button, so the rail stays the only view.
+      contentWidth = width;
     });
     if (splitEl) ro.observe(splitEl);
 
@@ -345,6 +355,7 @@
   function bytesToQuotaValue(bytes: number): { value: number; unit: QuotaUnit } {
     if (bytes > 0 && bytes % QUOTA_UNIT_BYTES.PB === 0) return { value: bytes / QUOTA_UNIT_BYTES.PB, unit: 'PB' };
     if (bytes > 0 && bytes % QUOTA_UNIT_BYTES.TB === 0) return { value: bytes / QUOTA_UNIT_BYTES.TB, unit: 'TB' };
+    if (bytes > 0 && bytes % QUOTA_UNIT_BYTES.GB === 0) return { value: bytes / QUOTA_UNIT_BYTES.GB, unit: 'GB' };
     return { value: Math.round(bytes / QUOTA_UNIT_BYTES.MB), unit: 'MB' };
   }
   function quotaBarPct(usedBytes: number, value: number, unit: QuotaUnit): number {
@@ -429,7 +440,7 @@
     if (res.success) {
       userSessions = res.data?.sessions ?? [];
     } else {
-      userSessionsError = res.message || res.error || translate('users.sessions_error');
+      userSessionsError = localizeUserRefusal(res.message || res.error || '') || translate('users.sessions_error');
     }
   }
 
@@ -445,7 +456,7 @@
       userSessionsNotice = translate('users.sessions_revoked');
       await refreshAll();
     } else {
-      userSessionsError = res.message || res.error || translate('users.sessions_error');
+      userSessionsError = localizeUserRefusal(res.message || res.error || '') || translate('users.sessions_error');
     }
   }
 
@@ -501,7 +512,7 @@
             : translate('users.expiry_cleared'),
       };
     } else {
-      errors = { expiry: res.message || res.error || translate('users.expiry_error') };
+      errors = { expiry: localizeUserRefusal(res.message || res.error || '') || translate('users.expiry_error') };
     }
   }
 
@@ -527,6 +538,10 @@
   // window width (rail width is fixed), so the flag can flip back on a resize.
   let splitEl: HTMLDivElement;
   let narrow = false;
+  /** Measured content-column width — see the ResizeObserver in `onMount`. */
+  let contentWidth = 0;
+  /** A phone-sized column cannot hold the empty-state card (icon + button). */
+  $: hideEmptyPane = contentWidth > 0 && contentWidth < 240;
 
   /**
    * Hand off to the read-only Quotas app, which visualises the same transfer
@@ -647,6 +662,44 @@
   }
 
   // ---------- Create ----------
+  /**
+   * Turn the API's English validation refusals into the reader's language.
+   *
+   * The setup validator (`src/setup.rs`) is the single source of truth for the
+   * username/password/full-name rules and answers plain strings; the form used
+   * to print them verbatim, so a French operator creating an account without a
+   * full name read "Full name cannot be empty". Unknown messages are passed
+   * through unchanged so a new rule stays visible instead of disappearing.
+   */
+  function localizeUserRefusal(raw: string): string {
+    const text = (raw || '').trim();
+    const rules: Array<[RegExp, string, Record<string, string>?]> = [
+      [/full name cannot be empty/i, 'users.fullname_required'],
+      [/full name cannot exceed/i, 'users.fullname_long'],
+      [/username cannot be empty/i, 'users.username_required2'],
+      [/username must be at least 3/i, 'users.username_short'],
+      [/username cannot exceed/i, 'users.username_long'],
+      [/username is reserved|username '.*' is reserved/i, 'users.username_reserved'],
+      [/must start with a letter/i, 'users.username_start'],
+      [/only contain letters/i, 'users.username_chars'],
+      [/user already exists|username .*already/i, 'users.username_taken'],
+      [/at least 12 char/i, 'users.password_min'],
+      [/password cannot exceed/i, 'users.password_long'],
+      [/at least one uppercase/i, 'users.password_upper'],
+      [/at least one lowercase/i, 'users.password_lower'],
+      [/at least one digit/i, 'users.password_digit'],
+      [/too common/i, 'users.password_too_common'],
+      [/repeat the same character/i, 'users.password_repeats'],
+      [/maximum \d+ accounts|limit exceeded/i, 'users.account_limit'],
+    ];
+    for (const [pattern, key] of rules) {
+      if (pattern.test(text)) return translate(key);
+    }
+    const group = text.match(/group '(.+)' does not exist/i);
+    if (group) return translate('users.group_missing', { name: group[1] });
+    return text || translate('users.create_failed2');
+  }
+
   async function handleCreate() {
     errors = {};
     if (!createForm.username.trim()) { errors = { username: translate('users.username_required2') }; return; }
@@ -676,7 +729,9 @@
       const created = users.find((u) => u.username === uname);
       if (created) hydrateDetail(created);
     } else {
-      errors = { action: res.message || res.error || translate('users.create_failed2') };
+      errors = {
+        action: localizeUserRefusal(res.message || res.error || ''),
+      };
     }
   }
 
@@ -703,12 +758,19 @@
       home_path: selectedUser.home_path,
       home_size_bytes: selectedUser.home_size_bytes,
     });
+    // The role is a second call: ignoring its result reported "Profile saved"
+    // while the role silently stayed as it was.
     if (res.success && roleChanged) {
-      await api.updateUserRole(selectedUser.username, roleId(editForm.role));
+      const roleRes = await api.updateUserRole(selectedUser.username, roleId(editForm.role));
+      if (!roleRes.success) {
+        submitting = false;
+        errors = { action: localizeUserRefusal(roleRes.message || roleRes.error || '') || translate('users.role_update_failed') };
+        return;
+      }
     }
     submitting = false;
     if (res.success) { await refreshAll(); errors = { saved: translate('users.profile_saved') }; }
-    else { errors = { action: res.message || res.error || translate('users.update_failed2') }; }
+    else { errors = { action: localizeUserRefusal(res.message || res.error || '') || translate('users.update_failed2') }; }
   }
 
   async function saveGroups() {
@@ -718,7 +780,7 @@
     const res = await api.updateUserGroups(selectedUser.username, groupsSelected);
     submitting = false;
     if (res.success) { await refreshAll(); errors = { saved: translate('users.groups_saved') }; }
-    else { errors = { action: res.message || res.error || translate('users.groups_update_failed') }; }
+    else { errors = { action: localizeUserRefusal(res.message || res.error || '') || translate('users.groups_update_failed') }; }
   }
 
   /**
@@ -732,12 +794,17 @@
     errors = {};
     submitting = true;
     if (editForm.role !== selectedUser.role) {
-      await api.updateUserRole(selectedUser.username, roleId(editForm.role));
+      const roleRes = await api.updateUserRole(selectedUser.username, roleId(editForm.role));
+      if (!roleRes.success) {
+        submitting = false;
+        errors = { action: localizeUserRefusal(roleRes.message || roleRes.error || '') || translate('users.role_update_failed') };
+        return;
+      }
     }
     const res = await api.updateUserGroups(selectedUser.username, groupsSelected);
     submitting = false;
     if (res.success) { await refreshAll(); errors = { saved: translate('users.groups_saved') }; }
-    else { errors = { action: res.message || res.error || translate('users.groups_update_failed') }; }
+    else { errors = { action: localizeUserRefusal(res.message || res.error || '') || translate('users.groups_update_failed') }; }
   }
 
   async function saveHome() {
@@ -760,7 +827,7 @@
       // the backing filesystem refused the limit the save just stored.
       await refreshAll();
       errors = { saved: translate('users.home_saved') };
-    } else { errors = { action: res.message || res.error || translate('users.home_update_failed') }; }
+    } else { errors = { action: localizeUserRefusal(res.message || res.error || '') || translate('users.home_update_failed') }; }
   }
 
   async function handleDeleteHome() {
@@ -768,20 +835,32 @@
     if (!(await dlg.ask(translate('users.delete_home_confirm', { path: selectedUser.home_path || '' })))) return;
     const res = await api.deleteUserHome(selectedUser.username);
     if (res.success) { await refreshAll(); }
-    else { errors = { action: res.message || res.error || translate('users.home_delete_failed') }; }
+    else { errors = { action: localizeUserRefusal(res.message || res.error || '') || translate('users.home_delete_failed') }; }
   }
 
   async function changePassword() {
     if (!selectedUser) return;
     errors = {};
+    const isSelf = selectedUser.username === $authStore.user?.username;
+    // An administrator changing their own password is still a self-service
+    // change: the server verifies the current password, so ask for it here
+    // instead of letting the request fail after the fact.
+    if (isSelf && !passwordCurrent) {
+      errors = { current: translate('account.current_password_required') };
+      return;
+    }
     if (!passwordValue) { errors = { password: translate('users.password_required') }; return; }
     if (passwordValue.length < 12) { errors = { password: translate('users.password_min') }; return; }
     submitting = true;
-    const isSelf = selectedUser.username === $authStore.user?.username;
-    const res = await api.updateUserPassword(selectedUser.username, passwordValue);
+    const res = await api.updateUserPassword(
+      selectedUser.username,
+      passwordValue,
+      isSelf ? passwordCurrent : undefined,
+    );
     submitting = false;
     if (res.success) {
       passwordValue = '';
+      passwordCurrent = '';
       if (isSelf) {
         // Changing your own password invalidates every session for this
         // account server-side, including the one used for this very request.
@@ -792,7 +871,16 @@
         errors = { passwordOk: translate('users.password_updated') };
       }
     } else {
-      errors = { password: res.message || res.error || translate('users.password_update_failed') };
+      const raw = res.message || res.error || '';
+      errors = {
+        password: /current password is required/i.test(raw)
+          ? translate('account.current_password_required')
+          : /current password is incorrect/i.test(raw)
+            ? translate('account.current_password_wrong')
+            : /was used recently/i.test(raw)
+              ? translate('account.password_reused')
+              : raw || translate('users.password_update_failed'),
+      };
     }
   }
 
@@ -812,7 +900,7 @@
       // Re-read the row so the reset date shown is the one the server saved.
       await loadQuota(selectedUser);
     } else {
-      errors = { action: res.message || res.error || translate('users.quota_update_failed') };
+      errors = { action: localizeUserRefusal(res.message || res.error || '') || translate('users.quota_update_failed') };
     }
   }
 
@@ -823,7 +911,7 @@
     // visibly updated within the cache's 5s TTL.
     const res = await api.setUserLocked(selectedUser.username, !selectedUser.locked);
     if (res.success) { await refreshAll(); }
-    else { errors = { action: res.message || res.error || translate('users.status_update_failed') }; }
+    else { errors = { action: localizeUserRefusal(res.message || res.error || '') || translate('users.status_update_failed') }; }
   }
 
   async function handleDisable2FA() {
@@ -918,7 +1006,7 @@
   // Decorative tile beside a setting (not interactive): a 12px surface corner.
   const settingIco =
     'flex-none w-[46px] h-[46px] rounded-xl grid place-items-center bg-[var(--hv-shell-fill)] text-[var(--hv-shell-text-2)]';
-  const settingIcoPrimary = cn(settingIco, 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]');
+  const settingIcoPrimary = cn(settingIco, 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]');
   const settingIcoOk = cn(settingIco, 'bg-[var(--hv-success-bg)] text-[var(--hv-success-text)]');
   const settingIcoDanger = cn(settingIco, 'bg-[var(--hv-error-bg)] text-[var(--hv-error)]');
   const segBtn =
@@ -1005,7 +1093,7 @@
             class:active={currentFilter === f.id}
             aria-pressed={currentFilter === f.id}
             onclick={() => (currentFilter = f.id)}
-            class={cn(filterBtn, currentFilter === f.id && 'bg-[var(--hv-primary-selected-bg)] text-[var(--hv-primary)] font-semibold')}
+            class={cn(filterBtn, currentFilter === f.id && 'bg-[var(--hv-primary-selected-bg)] text-[var(--hv-primary-700)] font-semibold')}
           >
             {$t(f.label)}
             <span class="text-c-xs font-bold opacity-75">{counts[f.id]}</span>
@@ -1055,7 +1143,7 @@
               <span class="flex min-w-0 flex-1 flex-col">
                 <span class="flex min-w-0 items-center gap-1.5">
                   <span class="truncate text-c-base font-semibold text-[var(--hv-shell-text-strong)]">{u.fullname || u.username}</span>
-                  <span data-testid="users-badge" class:admin={u.role === 'admin'} class={cn('inline-flex items-center h-5 flex-none px-2 rounded-full bg-[var(--hv-shell-border)] text-c-xs font-bold text-[var(--hv-shell-text-2)]', u.role === 'admin' && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]')}>{u.role === 'admin' ? $t('users.role_admin2') : $t('users.role_user2')}</span>
+                  <span data-testid="users-badge" class:admin={u.role === 'admin'} class={cn('inline-flex items-center h-5 flex-none px-2 rounded-full bg-[var(--hv-shell-border)] text-c-xs font-bold text-[var(--hv-shell-text-2)]', u.role === 'admin' && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]')}>{u.role === 'admin' ? $t('users.role_admin2') : $t('users.role_user2')}</span>
                   {#if u.is_host_account}
                     <span data-testid="users-host-badge" class="inline-flex items-center h-5 flex-none px-2 rounded-full border border-[var(--hv-shell-border-strong)] text-c-xs font-bold text-[var(--hv-shell-text-2)]">{$t('users.host_account_badge')}</span>
                   {/if}
@@ -1079,7 +1167,12 @@
   {/snippet}
 
   <div data-testid="users-split" bind:this={splitEl} class="flex flex-col flex-1 min-h-0 min-w-0">
-    {#if !narrow || detailOpen}
+    <!-- The inner chain covers all three states. The guard used to be
+         `!narrow || detailOpen`, which left a blank pane whenever the window
+         was narrow (≈1065px, i.e. the default window size) with nothing
+         selected — the empty state below existed in the source but never
+         rendered. -->
+    {#if !narrow || detailOpen || !selectedUser}
       {#if creating}
         <!-- ───────────── Create form ───────────── -->
         <div data-testid="users-view" class="flex w-full flex-col gap-3">
@@ -1105,7 +1198,7 @@
                   {#if errors.username}<span id="c-username-err" data-testid="users-err" class={errTxt} role="alert">{errors.username}</span>{/if}
                 </div>
                 <div class={field}>
-                  <label for="c-fullname" class={fieldLabel}>{$t('users.fullname_label')}</label>
+                  <label for="c-fullname" class={fieldLabel}>{$t('users.fullname_label')} <span class="req text-[var(--hv-error)]" aria-hidden="true">*</span><span class="sr-only">{$t('users.required_field')}</span></label>
                   <input id="c-fullname" class={inp} bind:value={createForm.fullname} placeholder={$t('users.fullname_example')} autocomplete="off" />
                 </div>
                 <div class={field}>
@@ -1320,7 +1413,7 @@
                   <span class="flex h-11 items-center truncate rounded-lg border border-[var(--hv-shell-border)] bg-[var(--hv-shell-fill)] px-3 font-[family-name:var(--hv-font-mono)] text-c-base text-[var(--hv-shell-text-2)]" title={selectedUser.username}>{selectedUser.username}</span>
                 </div>
                 <div class={field}>
-                  <label for="d-fullname" class={fieldLabel}>{$t('users.fullname_label')}</label>
+                  <label for="d-fullname" class={fieldLabel}>{$t('users.fullname_label')} <span class="req text-[var(--hv-error)]" aria-hidden="true">*</span><span class="sr-only">{$t('users.required_field')}</span></label>
                   <input id="d-fullname" class={inp} bind:value={editForm.fullname} autocomplete="off" />
                 </div>
                 <div class={field}>
@@ -1455,7 +1548,7 @@
                 ><span class={switchKnob}></span></button>
               </div>
             {/snippet}
-            <p class={hint}>{$t('users.sheet_home')} · {$t('users.home_small_off')}</p>
+            <p class={hint}>{$t('users.sheet_home')} · {homeForm.home_enabled ? $t('users.home_small_on') : $t('users.home_small_off')}</p>
             {#if selectedUser.home_enabled && selectedUser.home_path}
               <p class={cn(hint, 'mt-1 break-all font-[family-name:var(--hv-font-mono)]')}>{selectedUser.home_path}</p>
               {@const q = homeQuota}
@@ -1591,7 +1684,7 @@
                   {#if quotaForm.uploadEnabled}
                     <div class="flex gap-2.5 mt-2.5">
                       <input data-testid="users-quota-input" class={cn(inpSm, 'flex-1')} type="number" min="0" step="1" bind:value={quotaForm.uploadValue} aria-label={$t('users.quota_value_label')} />
-                      <select data-testid="users-quota-input" class={cn(inpSm, 'flex-[0_0_90px]')} bind:value={quotaForm.uploadUnit} aria-label={$t('users.quota_unit_label')}><option value="MB">MB</option><option value="TB">TB</option><option value="PB">PB</option></select>
+                      <select data-testid="users-quota-input" class={cn(inpSm, 'flex-[0_0_90px]')} bind:value={quotaForm.uploadUnit} aria-label={$t('users.quota_unit_label')}><option value="MB">MB</option><option value="GB">GB</option><option value="TB">TB</option><option value="PB">PB</option></select>
                     </div>
                     <div class="h-2 mt-2.5 rounded-full bg-[var(--hv-shell-border-soft)] overflow-hidden" role="progressbar" aria-valuenow={quotaBarPct(quotaUsage.uploadUsedBytes, quotaForm.uploadValue, quotaForm.uploadUnit)} aria-valuemin="0" aria-valuemax="100"><span class="block h-full rounded-full bg-[var(--hv-primary)]" style="width:{quotaBarPct(quotaUsage.uploadUsedBytes, quotaForm.uploadValue, quotaForm.uploadUnit)}%"></span></div>
                     <p class={hint}>{$t('users.quota_used', { used: formatBytes(quotaUsage.uploadUsedBytes) })}</p>
@@ -1606,7 +1699,7 @@
                   {#if quotaForm.downloadEnabled}
                     <div class="flex gap-2.5 mt-2.5">
                       <input data-testid="users-quota-input" class={cn(inpSm, 'flex-1')} type="number" min="0" step="1" bind:value={quotaForm.downloadValue} aria-label={$t('users.quota_value_label')} />
-                      <select data-testid="users-quota-input" class={cn(inpSm, 'flex-[0_0_90px]')} bind:value={quotaForm.downloadUnit} aria-label={$t('users.quota_unit_label')}><option value="MB">MB</option><option value="TB">TB</option><option value="PB">PB</option></select>
+                      <select data-testid="users-quota-input" class={cn(inpSm, 'flex-[0_0_90px]')} bind:value={quotaForm.downloadUnit} aria-label={$t('users.quota_unit_label')}><option value="MB">MB</option><option value="GB">GB</option><option value="TB">TB</option><option value="PB">PB</option></select>
                     </div>
                     <div class="h-2 mt-2.5 rounded-full bg-[var(--hv-shell-border-soft)] overflow-hidden" role="progressbar" aria-valuenow={quotaBarPct(quotaUsage.downloadUsedBytes, quotaForm.downloadValue, quotaForm.downloadUnit)} aria-valuemin="0" aria-valuemax="100"><span class="block h-full rounded-full bg-[var(--hv-primary)]" style="width:{quotaBarPct(quotaUsage.downloadUsedBytes, quotaForm.downloadValue, quotaForm.downloadUnit)}%"></span></div>
                     <p class={hint}>{$t('users.quota_used', { used: formatBytes(quotaUsage.downloadUsedBytes) })}</p>
@@ -1722,6 +1815,20 @@
                 <label for="d-password" class="text-c-card-title font-semibold text-[var(--hv-shell-text-strong)]">{$t('users.sheet_password')}</label>
                 <small class="text-xs text-[var(--hv-shell-text)]">{$t('users.new_password_label')}</small>
               </div>
+              {#if selectedUser && $authStore.user?.username === selectedUser.username}
+                <label for="d-password-current" class="mt-2.5 block text-c-label font-semibold text-[var(--hv-shell-text-strong)]">{$t('account.current_password_label')}</label>
+                <input
+                  id="d-password-current"
+                  class={cn('w-full h-11 px-3 border border-[var(--hv-shell-border-strong)] rounded-lg bg-[var(--hv-shell-border-soft)] text-sm outline-none focus:border-[var(--hv-primary)] mt-1', errors.current && 'border-[var(--hv-error)]')}
+                  type="password"
+                  autocomplete="current-password"
+                  aria-invalid={errors.current ? 'true' : undefined}
+                  aria-describedby={errors.current ? 'd-password-current-err' : undefined}
+                  bind:value={passwordCurrent}
+                  placeholder={$t('account.current_password_label')}
+                />
+                {#if errors.current}<span id="d-password-current-err" data-testid="users-err" class={errTxt} role="alert">{errors.current}</span>{/if}
+              {/if}
               <div class={cn('flex items-center gap-2 h-11 px-3 border border-[var(--hv-shell-border-strong)] rounded-lg bg-[var(--hv-shell-border-soft)] mt-2.5', errors.password && 'border-[var(--hv-error)]')}>
                 <input id="d-password" class="flex-1 min-w-0 border-none bg-transparent h-10 font-[family-name:var(--hv-font-mono)] text-sm text-[var(--hv-shell-text-strong)] outline-none" type={passwordShown ? 'text' : 'password'} autocomplete="new-password" aria-invalid={errors.password ? 'true' : undefined} aria-describedby={errors.password ? 'd-password-err' : undefined} bind:value={passwordValue} placeholder={$t('users.password_min')} />
                 <button type="button" data-testid="users-inp-btn" class="ghost grid place-items-center w-7 h-8 p-0 border-none bg-transparent text-[var(--hv-shell-text-2)] cursor-pointer hover:text-[var(--hv-shell-text-strong)]" onclick={() => (passwordShown = !passwordShown)} aria-pressed={passwordShown} aria-label={passwordShown ? $t('users.password_hide') : $t('users.password_show')}>
@@ -1797,7 +1904,7 @@
           </SectionCard>
         </div>
       {:else}
-        <div data-testid="users-noselect" class="flex flex-1 min-h-0 flex-col items-center justify-center gap-3 py-10 text-center text-[var(--hv-shell-text)]">
+        <div data-testid="users-noselect" class:hidden={hideEmptyPane} class="flex flex-1 min-h-0 flex-col items-center justify-center gap-3 py-10 text-center text-[var(--hv-shell-text)]">
           <IconUsers size={54} strokeWidth={1.3} class="text-[var(--hv-shell-border-strong)]" aria-hidden="true" />
           <div class="text-c-xl font-semibold text-[var(--hv-shell-text-strong)]">{$t('users.no_selection_title')}</div>
           <p class="m-0 mb-2 max-w-xs text-c-base">{$t('users.no_selection_desc')}</p>

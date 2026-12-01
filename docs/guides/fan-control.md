@@ -33,6 +33,14 @@ cook the disks.
 
 - **Hardware first, then disk.** `apply_config` runs before `save_config`, so a
   profile the host refused never becomes the one a restart would re-apply.
+- **No writable channel is a `412`, not a hollow success.** `apply_config`
+  returns the channels it actually wrote. When that list is empty — a
+  firmware-only fan, a `pwmN_enable` with no companion `pwmN` (this
+  development laptop is exactly that case), or a driver that refuses writes —
+  the endpoint answers `412` with a sentence saying no profile can be applied
+  and that nothing was saved. It used to answer `{"applied": true}` after
+  changing nothing, so the card claimed a fan profile was active while the fan
+  never moved. `restore_auto` reports the channels it handed back the same way.
 - **A laptop is refused, not guessed at.** `is_laptop` short-circuits every
   mutation with a `400` and a sentence explaining that the embedded controller
   owns the fan. A generic Linux device name is never treated as evidence.

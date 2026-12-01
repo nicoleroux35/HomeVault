@@ -155,6 +155,50 @@ fn groups_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// A username no Linux account can collide with.
+///
+/// The group endpoints answer questions about *real* host accounts (`id -nG`,
+/// `getent`), so a fixed fixture name such as `regular1` makes a test depend on
+/// whichever /etc/passwd entry a previous run left behind: `id -nG regular1`
+/// then succeeds and the handler answers `200 []` instead of `400`. A unique
+/// name keeps the test about the handler, not about the machine.
+fn unique_fixture_user(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}{}_{}", std::process::id(), n)
+}
+
+/// The status contract for the endpoints that mutate real Linux groups.
+///
+/// `create`/`delete`/member writes shell out to `sudo groupadd`, `groupdel`,
+/// `usermod`, … — a capability the HomeVault service account holds on a
+/// provisioned appliance (an installed sudoers rule) but not on a bare dev
+/// process or an unprivileged CI runner, where sudo refuses with
+/// `a terminal is required to read the password`.
+///
+/// Both outcomes are correct and must stay *clean*: `200` when the host allows
+/// it, `503` + an actionable message when it does not. What this suite pins is
+/// that a missing privilege is never a `400` ("you sent something wrong"), a
+/// `500`, or a panic — the old flat-`400` expectation hid the capability
+/// failure behind a status that blamed the caller.
+fn assert_privileged_op_contract(status: StatusCode, body: &Value, what: &str) {
+    if status == StatusCode::OK && body["success"] == json!(true) {
+        return; // the host granted the privilege and the operation ran
+    }
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{what}: a refused privileged command must answer 503 (capability absent), got {status} — {body}"
+    );
+    assert_eq!(body["success"], json!(false));
+    let message = body["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("sudoers"),
+        "{what}: the 503 must name the missing sudoers grant, got {message:?}"
+    );
+}
+
 /// Insert a user directly into the DB for testing.
 async fn create_test_user(state: &AppState, username: &str, password: &str, role_id: i64) {
     let password_hash = state.auth.hash_password(password).unwrap();
@@ -367,24 +411,25 @@ async fn test_group_create_requires_admin() {
 
 #[tokio::test]
 async fn test_group_create_fails_cleanly_without_sudo() {
-    // Real group creation needs `sudo groupadd` — unavailable in this
-    // sandbox. This confirms the admin-gated endpoint reaches
-    // `GroupService::create_group` and gets back a clean error response
-    // (not a panic / 500) when the underlying command can't run.
+    // Real group creation needs `sudo groupadd`. This confirms the
+    // admin-gated endpoint reaches `GroupService::create_group` and gets back
+    // a clean, actionable response when the underlying command cannot run —
+    // `503` + the sudoers explanation, not a panic, a `500`, or a `400` that
+    // blames the caller's body.
     let (state, _tmp, _g) = setup_state().await;
     create_test_user(&state, "admin1", "Passw0rd!123", 2).await;
     let mut r = groups_router(state);
     let token = login(&mut r, "admin1", "Passw0rd!123").await;
+    let name = unique_fixture_user("hvtestgrp");
     let (status, body) = send(
         &mut r,
         Method::POST,
         "/api/groups",
         Some(&token),
-        Some(json!({"name": "hvtestgroup", "members": []})),
+        Some(json!({"name": name, "members": []})),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["success"], json!(false));
+    assert_privileged_op_contract(status, &body, "create group");
 }
 
 // ===========================================================================
@@ -478,8 +523,16 @@ async fn test_group_delete_nonexistent_group_fails_cleanly() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["success"], json!(false));
+    // `delete_group` shells out to `sudo groupdel` before it can read the
+    // "does not exist" wording, so a host without the sudoers grant answers
+    // the capability refusal (503) rather than the 400 that describes the
+    // name. Both are correct; a 500 or a panic is not.
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        assert_privileged_op_contract(status, &body, "delete a missing group");
+    } else {
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["success"], json!(false));
+    }
 }
 
 // ===========================================================================
@@ -551,8 +604,8 @@ async fn test_group_add_member_admin_group_rejects_non_admin_user() {
 #[tokio::test]
 async fn test_group_add_member_fails_cleanly_without_sudo() {
     // Non-admin-group adds always call `ensure_linux_user` first, which
-    // needs `sudo useradd`-class privileges — unavailable here. Confirms a
-    // clean error, not a panic.
+    // needs `sudo useradd`-class privileges — unavailable on a dev host.
+    // Confirms a clean, actionable refusal, not a panic or a `500`.
     let (state, _tmp, _g) = setup_state().await;
     create_test_user(&state, "admin1", "Passw0rd!123", 2).await;
     create_test_user(&state, "regular1", "Passw0rd!123", 1).await;
@@ -566,8 +619,7 @@ async fn test_group_add_member_fails_cleanly_without_sudo() {
         Some(json!({"username": "regular1"})),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["success"], json!(false));
+    assert_privileged_op_contract(status, &body, "add a member");
 }
 
 // ===========================================================================
@@ -645,8 +697,7 @@ async fn test_group_remove_member_fails_cleanly_without_sudo() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["success"], json!(false));
+    assert_privileged_op_contract(status, &body, "remove a member");
 }
 
 // ===========================================================================
@@ -671,21 +722,48 @@ async fn test_user_groups_no_token() {
 #[tokio::test]
 async fn test_user_groups_allows_any_valid_session() {
     let (state, _tmp, _g) = setup_state().await;
-    create_test_user(&state, "regular1", "Passw0rd!123", 1).await;
+    // A name no host account can have: `id -nG` fails for it. The account
+    // exists in HomeVault though, so it is a member of **no** OS group — an
+    // empty list, not a 400 (a bare dev/CI process creates the row only).
+    let username = unique_fixture_user("grpuser");
+    create_test_user(&state, &username, "Passw0rd!123", 1).await;
     let mut r = groups_router(state);
-    let token = login(&mut r, "regular1", "Passw0rd!123").await;
-    // A DB-only test user has no real Linux account, so `id -nG` fails and
-    // the handler surfaces that as an error — still a clean, non-panicking
-    // response, and it confirms the auth gate itself passes.
-    let (status, _) = send(
+    let token = login(&mut r, &username, "Passw0rd!123").await;
+    let (status, body) = send(
         &mut r,
         Method::GET,
-        "/api/users/regular1/groups",
+        &format!("/api/users/{username}/groups"),
         Some(&token),
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["success"], json!(true));
+    assert_eq!(body["data"], json!([]));
+}
+
+#[tokio::test]
+async fn test_user_groups_unknown_account_is_a_400() {
+    let (state, _tmp, _g) = setup_state().await;
+    // An **admin** caller asks about an account that has no HomeVault row: the
+    // shell-out's `UserNotFound` is the real answer and stays a refusal. Only a
+    // row-less *host* name versus an existing HomeVault account with no Linux
+    // identity is the distinction the handler draws.
+    let admin_name = unique_fixture_user("grpadmin");
+    create_test_user(&state, &admin_name, "Passw0rd!123", 2).await;
+    let mut r = groups_router(state);
+    let admin = login(&mut r, &admin_name, "Passw0rd!123").await;
+    let unknown = unique_fixture_user("grmissing");
+    let (status, body) = send(
+        &mut r,
+        Method::GET,
+        &format!("/api/users/{unknown}/groups"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["success"], json!(false));
 }
 
 // ===========================================================================

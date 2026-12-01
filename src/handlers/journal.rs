@@ -134,10 +134,10 @@ pub struct JournalQuery {
     pub unit: Option<String>,
     /// Only show entries at or above this priority (0=emerg .. 7=debug).
     /// Defaults to 6 (info and above).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::utils::deserialize_opt_number")]
     pub priority: Option<u8>,
     /// Maximum number of lines to return (most recent first). Default 200.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::utils::deserialize_opt_number")]
     pub limit: Option<usize>,
     /// Free-text case-insensitive substring filter on the message.
     #[serde(default)]
@@ -164,7 +164,7 @@ pub struct JournalQuery {
     #[serde(default)]
     pub action: Option<String>,
     /// Audit page offset; ignored by the host sources.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::utils::deserialize_opt_number")]
     pub offset: Option<usize>,
 }
 
@@ -1125,7 +1125,10 @@ fn read_entries(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Command failed: {}", stderr.trim()));
+        return Err(format!(
+            "The journal could not be read: {}",
+            crate::utils::process::describe_failure(&stderr)
+        ));
     }
 
     let raw = String::from_utf8_lossy(&output.stdout);

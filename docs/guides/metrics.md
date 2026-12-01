@@ -19,7 +19,7 @@ existed (Dashboard widgets) — this adds the *history*.
 
 | Endpoint | Auth | Notes |
 |----------|------|-------|
-| `GET /metrics/history?range=1h\|24h\|7d` | auth | bucketed averages: 60×1 min / 96×15 min / 84×2 h (+ the in-progress trailing bucket) |
+| `GET /metrics/history?range=1h\|24h\|7d` | auth | bucketed averages: 60×1 min / 96×15 min / 84×2 h (+ the in-progress trailing bucket); a DB read failure is a `500`, not a bad request |
 | `GET /metrics/latest` | auth | most recent stored sample; `200` with `data: null` when nothing has been collected yet |
 | `GET /metrics/settings` | auth | `retention_days`, `default_days`, `min_days`, `max_days` |
 | `PUT /metrics/settings` | admin | `{ "retention_days": 1..365 }`; out of range is a `400` naming the field |
@@ -66,9 +66,11 @@ adds the singleton `metrics_settings` row (`retention_days`, default 8), and
 the collector reads it **every tick** so a change applies without a restart.
 `retention_secs` clamps to `1..=365`: a hand-edited `0` cannot wipe the table
 and a huge value cannot keep it forever. The Metrics app header exposes a
-select (8 / 30 / 90 days); a value stored outside that list is still shown so
-an API-set value is never hidden. A DB read failure falls back to the default
-rather than stopping collection.
+select (8 / 30 / 90 days) **to administrators only**; a value stored outside
+that list is still shown so an API-set value is never hidden. A non-admin sees
+the stored value as read-only text, because `PUT /metrics/settings` answers
+`403` for that session. A DB read failure falls back to the default rather
+than stopping collection.
 
 Tests: `tests/metrics_integration.rs` — auth matrix (read = any session,
 write = admin), round-trip, `0`/`366` refused, and the pure clamp
@@ -95,6 +97,17 @@ write = admin), round-trip, `0`/`366` refused, and the pure clamp
     screen, so a slow `24h` answer can no longer repaint a newer `1h` range.
   - A series with no value in the window shows `—` in the card header, not
     `0.0`.
+  - **Chart ceilings adapt.** CPU and memory stay 0–100 %, but load has a
+    floor of 4.0 (a busy host at load 50 or 143 used to be clipped into a
+    flat line at the top edge) and temperature a floor of 100 °C; values
+    above the floor raise the axis with 10 % headroom. The network chart uses
+    **one** ceiling for rx and tx (floor 1 KiB/s), so 10 KB/s can no longer
+    look as tall as 1 MB/s merely because each line was normalised to its own
+    maximum. The pure helper is `frontend/src/lib/utils/metricsChart.ts`,
+    unit-tested by `metricsChart.test.ts`.
+  - **Retention is admin-only in the UI too.** An administrator gets the
+    select; every other session sees the stored value as text, matching the
+    `403` of `PUT /metrics/settings`.
 - `frontend/src/lib/services/api.ts`: `getMetricsHistory(range)`,
   `getMetricsLatest`.
 - i18n keys: `metrics.*` (4 locales at key parity).
@@ -115,7 +128,13 @@ write = admin), round-trip, `0`/`366` refused, and the pure clamp
   not drag down its neighbours, `latest` keeps a null series null and
   answers `200` + `data: null` on a fresh install).
 - E2E: `tests/e2e/metrics/metrics.spec.ts` (live server, read-only screen;
-  §5 stubs the API to pin the two frontend invariants above).
+  §5 stubs the API to pin the frontend invariants: a temperature-only dataset
+  still renders, a slow `24h` answer cannot repaint `1h`, load above 4.0
+  raises the axis instead of clipping, rx and tx share one network scale).
+  §4.1 also opens the screen as a freshly created non-admin (whose forced
+  password change is cleared first) and requires the retention select to be
+  absent. The suite waits for the dock and dismisses the once-per-version
+  What's New modal before clicking it, and its API login has a 30 s budget.
 
 ## Related
 

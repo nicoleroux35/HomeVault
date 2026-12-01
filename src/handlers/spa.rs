@@ -379,6 +379,59 @@ mod tests {
     const BROTLI: &[u8] = b"\x0b\x02\x80body";
     const GZIP: &[u8] = b"\x1f\x8b\x08\x00gz";
 
+    /// The service worker is shipped from `frontend/public/sw.js` (Vite copies
+    /// it into `static/dist`), and nothing drives it in a test — so the two
+    /// rules that cost a real outage are pinned here, on the source.
+    ///
+    /// 2026-11-22: the worker served the document cache-first. Vite names every
+    /// asset by content hash, so after an upgrade the cached shell asked for
+    /// chunks the binary no longer embeds: every app window that was not
+    /// already open failed with "this window could not be loaded", and a
+    /// reload returned the same cached shell. A navigation must go to the
+    /// network first, with the cache as the offline fallback only.
+    const SW_SOURCE: &str = include_str!("../../frontend/public/sw.js");
+
+    #[test]
+    fn the_service_worker_never_serves_the_document_cache_first() {
+        let fetch_handler = SW_SOURCE
+            .split("self.addEventListener('fetch'")
+            .nth(1)
+            .expect("sw.js must register a fetch handler");
+        let navigation_branch = fetch_handler
+            .find("request.mode === 'navigate'")
+            .expect("the fetch handler must special-case navigations");
+        let cache_first = fetch_handler
+            .find("caches.match(request)")
+            .expect("the fetch handler must use the cache");
+        assert!(
+            navigation_branch < cache_first,
+            "a navigation must take the network-first branch before the \
+             cache-first one, or an upgrade strands every open client"
+        );
+        assert!(
+            fetch_handler[navigation_branch..cache_first].contains("fetch(request)"),
+            "the navigation branch must try the network before the cache"
+        );
+    }
+
+    #[test]
+    fn the_service_worker_cache_names_carry_a_version() {
+        // A version bump is what makes `activate` drop the previous caches, so
+        // a client that hit the stale-shell failure recovers on its next load.
+        assert!(
+            SW_SOURCE.contains("const SW_VERSION = 'v"),
+            "sw.js must declare a versioned cache prefix"
+        );
+        assert!(
+            SW_SOURCE.contains("`homevault-dynamic-${SW_VERSION}`"),
+            "the dynamic cache name must be built from SW_VERSION"
+        );
+        assert!(
+            !SW_SOURCE.contains("homevault-dynamic-v1"),
+            "a hardcoded old cache name would survive the version bump"
+        );
+    }
+
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
         for (name, value) in pairs {

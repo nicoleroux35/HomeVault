@@ -989,6 +989,7 @@ mod tests {
     /// a 1 GB upload in 8 MB chunks forked ~128 times.
     #[test]
     fn a_fresh_entry_is_served_from_the_cache() {
+        let _guard = cache_test_guard();
         clear_group_cache();
         let now = Instant::now();
         store_groups("alice", vec!["homevault_media".into()], now);
@@ -999,11 +1000,22 @@ mod tests {
         clear_group_cache();
     }
 
+    /// The group cache is process-wide, so the tests that call
+    /// `clear_group_cache()` race each other under cargo's parallel runner
+    /// (one test's clear wiped another's fixture mid-assertion — the failure
+    /// moved between runs). Every cache test takes this lock.
+    static CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn cache_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Past the TTL the entry is a miss, so a group added to the account applies
     /// within one window. This is the bounded staleness documented in
     /// `docs/guides/transfer-quotas.md`.
     #[test]
     fn an_expired_entry_is_a_miss() {
+        let _guard = cache_test_guard();
         clear_group_cache();
         let now = Instant::now();
         store_groups("bob", vec!["homevault_media".into()], now);
@@ -1022,6 +1034,7 @@ mod tests {
     /// for another (the cross-account leak this cache could introduce).
     #[test]
     fn the_cache_is_keyed_per_username() {
+        let _guard = cache_test_guard();
         clear_group_cache();
         let now = Instant::now();
         store_groups("carol", vec!["homevault_media".into()], now);
@@ -1042,6 +1055,7 @@ mod tests {
     /// Groups screen calls it after a membership change.
     #[test]
     fn invalidate_drops_one_account_only() {
+        let _guard = cache_test_guard();
         clear_group_cache();
         let now = Instant::now();
         store_groups("frank", vec!["homevault_media".into()], now);
@@ -1055,6 +1069,7 @@ mod tests {
     /// Pruning drops only the expired entries.
     #[test]
     fn pruning_keeps_the_fresh_entries() {
+        let _guard = cache_test_guard();
         clear_group_cache();
         let now = Instant::now();
         store_groups("heidi", vec!["homevault_media".into()], now);
@@ -1067,6 +1082,7 @@ mod tests {
     /// mystery to the user, and long enough to collapse a chunked upload.
     #[test]
     fn the_ttl_is_a_short_bound_that_is_actually_documented() {
+        let _guard = cache_test_guard();
         assert!(GROUP_MEMBERSHIP_TTL <= Duration::from_secs(30));
         assert!(GROUP_MEMBERSHIP_TTL >= Duration::from_secs(1));
         assert!(

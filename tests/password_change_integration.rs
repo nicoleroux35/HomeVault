@@ -389,7 +389,7 @@ async fn test_admin_self_change_does_not_flag() {
         Method::PUT,
         "/api/users/admin1/password",
         Some(admin["token"].as_str().unwrap()),
-        Some(json!({"new_password": "AdminPass005"})),
+        Some(json!({"new_password": "AdminPass005", "current_password": "AdminPass123"})),
     )
     .await;
     assert_eq!(changed["success"], json!(true));
@@ -555,7 +555,7 @@ async fn test_unflagged_session_is_not_intercepted() {
         Method::PUT,
         "/api/users/admin1/password",
         Some(token),
-        Some(json!({"new_password": "AdminPass005"})),
+        Some(json!({"new_password": "AdminPass005", "current_password": "AdminPass123"})),
     )
     .await;
     assert_eq!(status_self, StatusCode::OK);

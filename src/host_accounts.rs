@@ -123,6 +123,12 @@ pub fn host_sync_enabled() -> bool {
 /// best-effort — the database write stays authoritative for the web login.
 fn samba_sync_is_noop(stderr: &str) -> bool {
     stderr.contains("Failed to find user")
+        // `smbpasswd -x` on a host where Samba is installed but has no passdb
+        // entry for the account: "Failed to find entry for user <name>." — the
+        // real wording, which the old list did not cover (it only matched
+        // "Failed to find user"), so deleting the credential of an account
+        // that never had one reported a failure.
+        || stderr.contains("Failed to find entry for user")
         || stderr.contains("does not exist")
         || stderr.contains("No such user")
         || stderr.contains("When run by root")
@@ -880,6 +886,7 @@ mod tests {
     fn test_samba_sync_treats_a_missing_entry_or_privilege_as_a_noop() {
         for benign in [
             "Failed to find user hv-x in passdb",
+            "Failed to find entry for user hv-x.",
             "user hv-x does not exist",
             "No such user hv-x",
             "When run by root:\n    smbpasswd [options] [username]",

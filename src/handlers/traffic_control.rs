@@ -69,8 +69,29 @@ impl TrafficControlRequest {
 
 /// `{ interface, type, status, ipv4 }` — enough for the picker without
 /// shipping counters.
+///
+/// Ordered so the interface a home NAS actually sends through comes first: the
+/// one carrying the default route, then the addressable ones, then the
+/// container peers. A Docker host carries one ephemeral `veth*` per running
+/// container, and they were listed ahead of the real uplink — eight of them,
+/// uplink last, on the development box. Nothing is hidden (an admin may
+/// legitimately shape a bridge or a VLAN); the noisy ones just sort last.
 fn interfaces_json() -> Vec<serde_json::Value> {
-    crate::network::list_interfaces()
+    let mut interfaces = crate::network::list_interfaces();
+    let primary = crate::network::default_route_interface();
+    interfaces.sort_by(|a, b| {
+        let key = |i: &crate::network::NetworkInterface| {
+            (
+                Some(&i.name) != primary.as_ref(), // default-route interface first
+                i.ipv4.is_none(),                  // then an addressable one
+                !matches!(i.status, crate::network::InterfaceStatus::Up),
+                i.name.starts_with("veth"), // container peers last
+                i.name.clone(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+    interfaces
         .into_iter()
         .map(|i| {
             serde_json::json!({
@@ -85,15 +106,46 @@ fn interfaces_json() -> Vec<serde_json::Value> {
 
 fn state_json(settings: &TrafficControlSettings) -> serde_json::Value {
     let now = Utc::now();
+    // The wanted state (the policy) and the real one (the kernel) are kept
+    // apart: `shaping` reports what the interface *actually* carries, so a
+    // failed apply, a reboot or a hand-run `tc qdisc del` cannot leave the card
+    // claiming a queue that is not there.
+    let wanted = settings.should_shape(now);
+    let iface = settings.interface.trim();
+    let shaping = wanted && !iface.is_empty() && traffic_control::queue_present(iface);
+    let reason_code = if wanted && !shaping {
+        // The policy asks for shaping and the kernel has no queue: the apply
+        // did not take, and the screen must say so instead of claiming success.
+        Some("apply_failed")
+    } else {
+        settings.inactive_reason_code(now)
+    };
     serde_json::json!({
-        "shaping": settings.should_shape(now),
+        "shaping": shaping,
+        "wanted": wanted,
         "reason": settings.inactive_reason(now),
-        "reason_code": settings.inactive_reason_code(now),
+        "reason_code": reason_code,
         "commands": traffic_control::build_commands(settings)
             .iter()
             .map(|c| c.describe())
             .collect::<Vec<_>>(),
     })
+}
+
+/// `state_json` shells out to `tc qdisc show`; keep it off the async workers.
+async fn build_state(settings: &TrafficControlSettings) -> serde_json::Value {
+    let owned = settings.clone();
+    tokio::task::spawn_blocking(move || state_json(&owned))
+        .await
+        .unwrap_or_else(|e| {
+            serde_json::json!({
+                "shaping": false,
+                "wanted": false,
+                "reason": format!("The traffic-control state could not be read: {e}"),
+                "reason_code": "apply_failed",
+                "commands": [],
+            })
+        })
 }
 
 fn report_json(report: &ApplyReport) -> serde_json::Value {
@@ -116,12 +168,12 @@ fn settings_json(settings: &TrafficControlSettings) -> serde_json::Value {
     })
 }
 
-fn payload(settings: &TrafficControlSettings) -> serde_json::Value {
+fn payload(settings: &TrafficControlSettings, state: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "settings": settings_json(settings),
         "capabilities": traffic_control::capabilities(),
         "interfaces": interfaces_json(),
-        "state": state_json(settings),
+        "state": state,
     })
 }
 
@@ -147,7 +199,8 @@ pub async fn handle_traffic_control_get(
         return resp;
     }
     let settings = traffic_control::load();
-    ResponseHelper::json_success(payload(&settings))
+    let state = build_state(&settings).await;
+    ResponseHelper::json_success(payload(&settings, state))
 }
 
 /// `PUT /api/network/traffic-control`
@@ -180,7 +233,7 @@ pub async fn handle_traffic_control_put(
         "settings": settings_json(&settings),
         "capabilities": traffic_control::capabilities(),
         "interfaces": interfaces_json(),
-        "state": state_json(&settings),
+        "state": build_state(&settings).await,
         "apply": report_json(&report),
     }))
 }
@@ -217,7 +270,7 @@ pub async fn handle_traffic_control_pause(
     ));
     ResponseHelper::json_success(serde_json::json!({
         "settings": settings_json(&settings),
-        "state": state_json(&settings),
+        "state": build_state(&settings).await,
         "apply": report_json(&report),
     }))
 }
@@ -248,7 +301,7 @@ pub async fn handle_traffic_control_apply(
     ));
     ResponseHelper::json_success(serde_json::json!({
         "settings": settings_json(&settings),
-        "state": state_json(&settings),
+        "state": build_state(&settings).await,
         "apply": report_json(&report),
     }))
 }

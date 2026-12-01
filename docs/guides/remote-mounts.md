@@ -11,7 +11,12 @@ grants, with an allowlisted set of options.
 - **One fixed root.** Every mount lands on `/mnt/homevault-remote/<name>`,
   where `<name>` is a validated slug (`[a-z0-9-]`, ≤ 32 chars). A request never
   names a target path, so a location can never be mounted over `/etc`, another
-  pool or a share.
+  pool or a share. `/mnt` is root-owned, so the per-location target directory is
+  created with the scoped `mkdir -p /mnt/*` grant (`ensure_target_dir`), the same
+  grant pools use — a plain `create_dir_all` fails under the optional
+  `HV_SERVICE_USER=homevault` deployment. The installer pre-creates
+  `/mnt/homevault-remote` itself so only the named sub-directory is created at
+  runtime.
 - **The admin picks a configured definition, not a command line.** A location
   is stored in `data/remote_mounts.json` (name, protocol, server, share/export,
   options, read-only, reconnect-at-boot). The server builds the `mount` argv
@@ -92,7 +97,8 @@ the panel shows under the entry.
 
 - Unit (`src/remote_mounts.rs`): name/server/source/option validation, argv
   shape for CIFS and NFS, credentials body, `/proc/mounts` parsing (octal
-  escapes and segment boundaries), store round-trip and forward compatibility.
+  escapes and segment boundaries), store round-trip and forward compatibility,
+  and that the target is always a child of the fixed root (`the_target_is_always_a_child_of_the_fixed_root`).
 - Unit (`src/snapshots.rs`): the Btrfs version-path builders used by the
   Explorer timeline.
 - Integration (`tests/remote_mounts_integration.rs`): admin gate, unsafe name,
@@ -100,7 +106,11 @@ the panel shows under the entry.
   validation before any syscall, reconcile with nothing configured. **No mount
   is ever executed** by the suite.
 - E2E (`tests/e2e/explorer/explorer.spec.ts` §19): the panel and its dialog,
-  the refusal shown verbatim, and "the API never leaks a password".
+  the refusal shown verbatim, "the API never leaks a password", a
+  save-without-connect that keeps the tool's `last_error`, and — when the
+  operator sets `HV_E2E_NFS_SERVER` + `HV_E2E_NFS_EXPORT` — a real
+  mount→sidebar-`network`-root→browse→unmount→remount round trip. **5/5 Firefox
+  and Chromium** against a live NFS export (2026-12-01).
 
 ## Related
 

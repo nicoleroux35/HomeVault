@@ -669,6 +669,12 @@ impl SetupService {
         // src/network.rs. It had no grant at all, so a DHCP interface could
         // never be renewed as the unprivileged service account.
         let dhclient = Self::resolve_bin("dhclient", "/usr/sbin/dhclient");
+        // DHCP conflict detection (`DhcpServerService::detect_conflict`, src/
+        // dhcp_server.rs): `nmap --script broadcast-dhcp-discover -e <iface>`
+        // sends a discovery packet, which needs raw sockets. Without the grant
+        // the check could not run as the service account and the "another
+        // server is answering" guard never fired.
+        let nmap = Self::resolve_bin("nmap", "/usr/bin/nmap");
         let ufw = Self::resolve_bin("ufw", "/usr/sbin/ufw");
         let mdadm = Self::resolve_bin("mdadm", "/usr/sbin/mdadm");
         let wpa_cli = Self::resolve_bin("wpa_cli", "/usr/sbin/wpa_cli");
@@ -790,6 +796,10 @@ impl SetupService {
         // `crate::webdav::cleanup_legacy_service` can `rm -f` them (scoped to
         // exactly these two paths) when an upgraded host still has them.
         let exportfs = Self::resolve_bin("exportfs", "/usr/sbin/exportfs");
+        // NFS protocol versions live in /etc/nfs.conf with nfs-utils 2.6+.
+        // Grant only the five [nfsd] version keys Shares updates, never the
+        // bare configuration tool (which can rewrite every NFS section).
+        let nfsconf = Self::resolve_bin("nfsconf", "/usr/sbin/nfsconf");
         let chmod = Self::resolve_bin("chmod", "/usr/bin/chmod");
         // POSIX ACLs (`src/acl.rs`) and host ownership (`src/handlers/
         // user_homes.rs`, `src/storage/database.rs`). `setfacl`/`chmod` are
@@ -965,6 +975,7 @@ impl SetupService {
             kill: &kill,
             ip: &ip,
             dhclient: &dhclient,
+            nmap: &nmap,
             netplan: &netplan,
             wpa_cli: &wpa_cli,
             ufw: &ufw,
@@ -978,7 +989,9 @@ impl SetupService {
         let firewall_grants = sudoers_line(&host.firewall_grants());
         let raid_grants = sudoers_line(&host.raid_grants());
         let diagnostics_grants = sudoers_line(&host.diagnostics_grants());
-        let nut_sudoers = sudoers_line(&nut_grants(&systemctl, &tee, ups_conf));
+        let nut_sudoers = sudoers_line(&nut_grants(
+            &systemctl, &tee, &chown, &chmod, ups_conf, true,
+        ));
 
         let sudoers_content = format!(
             r#"# HomeVault sudoers configuration
@@ -1180,7 +1193,12 @@ homevault ALL=(root) NOPASSWD: {systemctl} start docker, {systemctl} enable dock
 # files rather than the whole `tee` binary. The two `rm -f` grants exist only
 # to retire the legacy generated WebDAV service, and are scoped to those two
 # exact paths.
-homevault ALL=(root) NOPASSWD: {tee} {smb_conf}, {tee} {smb_conf}.bak, {tee} -a {smb_conf}, {tee} {vsftpd_conf}, {tee} {vsftpd_conf}.bak, {tee} {exports}, {tee} {exports}.bak, {tee} -a {exports}, {tee} /etc/systemd/system/homevault-wsdd.service, {exportfs} -ra, {rm} -f {webdav_py}, {rm} -f {webdav_service}, {rm} -f /etc/systemd/system/homevault-wsdd.service
+homevault ALL=(root) NOPASSWD: {tee} {smb_conf}, {tee} {smb_conf}.bak, {tee} -a {smb_conf}, {tee} {vsftpd_conf}, {tee} {vsftpd_conf}.bak, {tee} /etc/pam.d/homevault-ftp, {tee} {exports}, {tee} {exports}.bak, {tee} -a {exports}, {tee} /etc/systemd/system/homevault-wsdd.service, {exportfs} -ra, {rm} -f {webdav_py}, {rm} -f {webdav_service}, {rm} -f /etc/systemd/system/homevault-wsdd.service
+
+# NFS protocol selection is service-wide with nfs-utils 2.6+. Only the five
+# version switches src/shares.rs writes are granted; nfsconf remains unable to
+# change mountd, gssd, exports, or any other root-owned NFS setting.
+homevault ALL=(root) NOPASSWD: {nfsconf} --set nfsd vers3 on, {nfsconf} --set nfsd vers3 off, {nfsconf} --set nfsd vers4 on, {nfsconf} --set nfsd vers4 off, {nfsconf} --set nfsd vers4.0 on, {nfsconf} --set nfsd vers4.0 off, {nfsconf} --set nfsd vers4.1 on, {nfsconf} --set nfsd vers4.1 off, {nfsconf} --set nfsd vers4.2 on, {nfsconf} --set nfsd vers4.2 off
 
 # Filesystem ownership, permissions and POSIX ACLs on the trees HomeVault
 # manages (user home folders, pools and shares). These calls used to work
@@ -1189,7 +1207,7 @@ homevault ALL=(root) NOPASSWD: {tee} {smb_conf}, {tee} {smb_conf}.bak, {tee} -a 
 # stay confined to those trees — never `/etc`, `/usr` or another user's data.
 # `chown` is recursive because a new home folder inherits the user's uid/gid
 # all the way down; `chmod`/`setfacl` are one path per call.
-homevault ALL=(root) NOPASSWD: {chown} -R * {homes_base}/*, {chown} * {apps_root}/*, {chmod} * {homes_base}/*, {chmod} * /mnt/*, {chmod} * /media/*, {chmod} * /run/media/*, {chmod} * /srv/*, {setfacl} * {homes_base}/*, {setfacl} * /mnt/*, {setfacl} * /srv/*
+homevault ALL=(root) NOPASSWD: {chown} -R * {homes_base}/*, {chown} * {apps_root}/*, {chown} * /home/*, {chmod} * {homes_base}/*, {chmod} * /home/*, {chmod} * /mnt/*, {chmod} * /media/*, {chmod} * /run/media/*, {chmod} * /srv/*, {setfacl} * {homes_base}/*, {setfacl} * /mnt/*, {setfacl} * /srv/*
 
 # Removable media (`src/usb_copy.rs` and Explorer's eject): udisks2's polkit
 # policy only auto-authorises an active local session, so a system service
@@ -1204,8 +1222,10 @@ homevault ALL=(root) NOPASSWD: {mount} -t zfs * /tmp/restic-snap-*, {mount} --bi
 # VM install media (`src/iso_mount.rs`): a loop device over the image, a
 # read-only mount under the app's own ISO root, and the reverse. `losetup -d`
 # is confined to `/dev/loop*` so it cannot detach a device HomeVault did not
-# create with `--find`.
-homevault ALL=(root) NOPASSWD: {losetup} --find --show --read-only *, {losetup} -d /dev/loop*, {mount} -o loop\,ro\,nosuid\,nodev * {iso_root}/*, {umount} {iso_root}/*
+# create with `--find`. The `mount` grant deliberately omits `loop`: the
+# image is already on a loop device, and `-o loop` would wrap it in a second
+# one, halving the kernel's fixed loop pool (see `iso_mount::mount_args`).
+homevault ALL=(root) NOPASSWD: {losetup} --find --show --read-only *, {losetup} -d /dev/loop*, {mount} -o ro\,nosuid\,nodev * {iso_root}/*, {umount} {iso_root}/*
 
 # Machine export/import (`src/vm_export.rs`). `incus export` takes an
 # instance, an optional snapshot and a target file; `incus import` takes a
@@ -1215,8 +1235,11 @@ homevault ALL=(root) NOPASSWD: {losetup} --find --show --read-only *, {losetup} 
 homevault ALL=(root) NOPASSWD: {incus} export * {vm_export_root}/*, {incus} export --compressed * {vm_export_root}/*, {incus} import {vm_export_root}/*, {incus} import {vm_export_root}/* *
 
 # Traffic shaping (`src/traffic_control.rs`): `tc` is dedicated to qdiscs and
-# classes, and every grant names the object family the module builds.
-homevault ALL=(root) NOPASSWD: {tc} qdisc replace dev * root handle * htb default *, {tc} qdisc del dev * root, {tc} class replace dev * parent * classid * htb rate * ceil *, {tc} filter replace dev * protocol ip parent * prio * u32 match ip sport * * flowid *
+# classes, and every grant names the object family the module builds. The root
+# qdisc is deleted then added (never `replace`d): `tc qdisc replace` on an
+# existing HTB root fails with "Change operation not supported by specified
+# qdisc", which made every second save fail and keep the previous limits.
+homevault ALL=(root) NOPASSWD: {tc} qdisc add dev * root handle * htb default *, {tc} qdisc del dev * root, {tc} class replace dev * parent * classid * htb rate * ceil *, {tc} filter replace dev * protocol ip parent * prio * u32 match ip sport * * flowid *
 
 # iSCSI targets (`src/iscsi.rs`): the four LIO modules and the targetcli
 # configuration shell. `targetcli` is the feature's whole interface, like
@@ -1356,6 +1379,7 @@ homevault ALL=(root) NOPASSWD: {power_grants}
             test_bin = test_bin,
             systemctl = systemctl,
             exportfs = exportfs,
+            nfsconf = nfsconf,
             chmod = chmod,
             setfacl = setfacl,
             chown = chown,
@@ -1605,6 +1629,10 @@ impl StorageBins<'_> {
             grant(self.mkdir, "-p /etc/homevault-rsync"),
             grant(self.mkdir, "-p /etc/homevault-backup"),
             grant(self.mkdir, "-p /mnt/*"),
+            // FTP enters the passwd home before its per-share jail. Share-only
+            // accounts are created with useradd -M, so reconciliation creates
+            // that empty home under the same validated account-name boundary.
+            grant(self.mkdir, "-p /home/*"),
             grant(self.mkdir, "-p /media/*"),
             grant(self.mkdir, "-p /run/media/*"),
             grant(self.mkdir, "-p /var/lib/homevault-sftp/*"),
@@ -1658,6 +1686,7 @@ struct HostBins<'a> {
     kill: &'a str,
     ip: &'a str,
     dhclient: &'a str,
+    nmap: &'a str,
     netplan: &'a str,
     wpa_cli: &'a str,
     ufw: &'a str,
@@ -1719,6 +1748,10 @@ impl HostBins<'_> {
             grant(self.ip, "link add * type bond *"),
             grant(self.ip, "link add link * type vlan *"),
             grant(self.dhclient, "*"),
+            // DHCP conflict detection (src/dhcp_server.rs). Scoped to the one
+            // script and the interface flag: this is a discovery query, never
+            // a scan of arbitrary ports/hosts.
+            grant(self.nmap, "--script broadcast-dhcp-discover -e *"),
             grant(self.netplan, "apply"),
             grant(self.wpa_cli, "-i * list_networks"),
             grant(self.wpa_cli, "-i * status"),
@@ -1819,10 +1852,57 @@ fn grant(bin: &str, args: &str) -> String {
 /// loop iterates, so the grant and the command can never drift apart — the
 /// original defect was exactly that drift (`restart_nut` named two units that
 /// no grant covered).
-fn nut_grants(systemctl: &str, tee: &str, ups_conf: &str) -> Vec<String> {
+/// UPS **server** mode (`src/ups_server.rs`) needs three things the client
+/// mode never did:
+///
+/// - the two credential files (`upsd.conf`, `upsd.users`) written through
+///   `sudo tee`, and re-owned `root:nut` / `0640` so the `nut` account running
+///   `upsd` can read them (a `0600` root file made the daemon refuse to start);
+/// - `systemctl start|stop nut-server` for the start/stop buttons;
+/// - one `systemctl stop <unit>` per share unit in the orderly shutdown.
+///
+/// The original defect was drift: the module named commands no grant covered,
+/// so every save reported success and the daemon never came up.
+/// UPS grants: the client half always, the server half when `ups_server`.
+///
+/// Client mode (`src/ups.rs`) writes only `ups.conf` and reloads the two NUT
+/// units. Server mode (`src/ups_server.rs`) additionally owns
+/// `upsd.conf`/`upsd.users` — which must be re-owned `root:nut` + `0640`
+/// because `upsd` runs as the `nut` account and a `0600` root file made the
+/// daemon refuse to start — plus the start/stop buttons and the per-unit stops
+/// of the orderly shutdown. The original defect was drift: the module named
+/// commands no grant covered, so every save reported success and the daemon
+/// never came up.
+fn nut_grants(
+    systemctl: &str,
+    tee: &str,
+    chown: &str,
+    chmod: &str,
+    ups_conf: &str,
+    ups_server: bool,
+) -> Vec<String> {
     let mut grants = vec![grant(tee, ups_conf)];
     for unit in crate::ups::NUT_UNITS {
         grants.push(grant(systemctl, &format!("restart {unit}")));
+    }
+    if ups_server {
+        for path in ["/etc/nut/upsd.conf", "/etc/nut/upsd.users"] {
+            grants.push(grant(tee, path));
+            // `:` separates a sudoers command from its arguments, so the
+            // `root:nut` ownership has to escape it. The escaping is what makes
+            // the rendered file pass `visudo` (see
+            // `test_rendered_sudoers_is_visudo_valid`); without it the whole
+            // file stops parsing and every grant is lost.
+            grants.push(grant(chown, &format!("root\\:nut {path}")));
+            grants.push(grant(chmod, &format!("0640 {path}")));
+        }
+        for verb in ["start", "stop"] {
+            grants.push(grant(systemctl, &format!("{verb} nut-server")));
+        }
+        // One unit per call: sudoers cannot express a multi-unit stop.
+        for unit in ["smbd", "nmbd", "nfs-server"] {
+            grants.push(grant(systemctl, &format!("stop {unit}")));
+        }
     }
     grants
 }
@@ -2603,6 +2683,7 @@ mod tests {
     fn test_mkdir_and_rmdir_stay_inside_the_appliance_roots() {
         let grants = storage_bins().mount_grants();
         assert!(grants.contains(&"/usr/bin/mkdir -p /mnt/*".to_string()));
+        assert!(grants.contains(&"/usr/bin/mkdir -p /home/*".to_string()));
         assert!(grants.contains(&"/usr/bin/mkdir -p /etc/homevault".to_string()));
         assert!(grants.contains(&"/usr/bin/rmdir /mnt/*".to_string()));
         // Never `mkdir -p *` / `rmdir *`: that could create or remove any
@@ -2691,7 +2772,14 @@ mod tests {
     /// reloaded — this test is the regression guard for the drift.
     #[test]
     fn test_nut_grants_cover_the_conf_file_and_both_units() {
-        let grants = nut_grants("/usr/bin/systemctl", "/usr/bin/tee", "/etc/nut/ups.conf");
+        let grants = nut_grants(
+            "/usr/bin/systemctl",
+            "/usr/bin/tee",
+            "/usr/bin/chown",
+            "/usr/bin/chmod",
+            "/etc/nut/ups.conf",
+            false,
+        );
 
         assert_eq!(
             grants,
@@ -2700,7 +2788,7 @@ mod tests {
                 "/usr/bin/systemctl restart nut-driver-enumerator.service".to_string(),
                 "/usr/bin/systemctl restart nut-server".to_string(),
             ],
-            "the UPS grants must be the file plus the two units, nothing else"
+            "the client-mode UPS grants must be the file plus the two units, nothing else"
         );
         // The runtime argv and the grant must be the same shape: `sudo` is
         // added by the caller, and the unit list comes from one constant.
@@ -2721,6 +2809,45 @@ mod tests {
         // `systemctl` unscoped can stop sshd.
         assert!(!grants.iter().any(|g| g == "/usr/bin/tee"));
         assert!(!grants.iter().any(|g| g == "/usr/bin/systemctl"));
+    }
+
+    /// The server half names four commands the client half never does: the two
+    /// credential files, their `root:nut` / `0640` re-permissioning, and the
+    /// start/stop verbs. Every one of them is a command `src/ups_server.rs`
+    /// actually spawns, and a missing grant is what kept a configured server
+    /// from ever starting on a real host.
+    #[test]
+    fn test_nut_grants_include_the_server_half_when_enabled() {
+        let grants = nut_grants(
+            "/usr/bin/systemctl",
+            "/usr/bin/tee",
+            "/usr/bin/chown",
+            "/usr/bin/chmod",
+            "/etc/nut/ups.conf",
+            true,
+        );
+
+        for expected in [
+            "/usr/bin/tee /etc/nut/upsd.conf",
+            "/usr/bin/tee /etc/nut/upsd.users",
+            "/usr/bin/chown root\\:nut /etc/nut/upsd.conf",
+            "/usr/bin/chown root\\:nut /etc/nut/upsd.users",
+            "/usr/bin/chmod 0640 /etc/nut/upsd.conf",
+            "/usr/bin/chmod 0640 /etc/nut/upsd.users",
+            "/usr/bin/systemctl start nut-server",
+            "/usr/bin/systemctl stop nut-server",
+            "/usr/bin/systemctl stop smbd",
+            "/usr/bin/systemctl stop nmbd",
+            "/usr/bin/systemctl stop nfs-server",
+        ] {
+            assert!(
+                grants.iter().any(|g| g == expected),
+                "missing grant `{expected}` from {grants:?}"
+            );
+        }
+        // The client half is still there: enabling the server must not drop
+        // the UPS-section writer `src/ups.rs` keeps using.
+        assert!(grants.iter().any(|g| g == "/usr/bin/tee /etc/nut/ups.conf"));
     }
 
     #[test]
@@ -2759,6 +2886,7 @@ mod tests {
             kill: "/usr/bin/kill",
             ip: "/sbin/ip",
             dhclient: "/usr/sbin/dhclient",
+            nmap: "/usr/bin/nmap",
             netplan: "/usr/bin/netplan",
             wpa_cli: "/usr/sbin/wpa_cli",
             ufw: "/usr/sbin/ufw",
@@ -2957,6 +3085,46 @@ mod tests {
                 "no grant covers `ip {joined}` — grants: {link_grants:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_iso_mount_grant_is_read_only_without_the_loop_option() {
+        let sudoers = SetupService::sudoers_body_for_tests();
+        // The image is attached with `losetup --find --show --read-only`, so
+        // the device handed to `mount` is already a loop node. A `loop` option
+        // in the grant would let the argv re-wrap it and double the kernel's
+        // loop-pool consumption per image (verified live: `max_loop` 8, four
+        // concurrent ISOs cost eight nodes).
+        assert!(
+            sudoers.contains("-o ro\\,nosuid\\,nodev"),
+            "the ISO mount must be granted read-only/nosuid/nodev"
+        );
+        for line in sudoers.lines().filter(|l| l.contains("/iso/")) {
+            assert!(
+                !line.contains("loop\\,"),
+                "'{line}' must not re-wrap the loop device it already attached"
+            );
+        }
+        // `losetup` is only reachable as attach-to-any-file or detach-a-loop.
+        assert!(sudoers.contains("losetup --find --show --read-only *"));
+        assert!(sudoers.contains("losetup -d /dev/loop*"));
+    }
+
+    #[test]
+    fn test_nfs_version_grants_are_scoped_to_nfsd_version_keys() {
+        let sudoers = SetupService::sudoers_body_for_tests();
+        for tag in ["vers3", "vers4", "vers4.0", "vers4.1", "vers4.2"] {
+            for value in ["on", "off"] {
+                let command = format!("nfsconf --set nfsd {tag} {value}");
+                assert!(
+                    sudoers.contains(&command),
+                    "missing scoped grant for `{command}`"
+                );
+            }
+        }
+        assert!(!sudoers.contains("NOPASSWD: /usr/sbin/nfsconf,"));
+        assert!(!sudoers.contains("nfsconf --set mountd"));
+        assert!(!sudoers.contains("nfsconf --set exports"));
     }
 
     #[test]

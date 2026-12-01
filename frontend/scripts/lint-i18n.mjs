@@ -44,6 +44,22 @@ const ALLOWED_WORDS = new Set(
 );
 
 const ATTRS = ['aria-label', 'aria-description', 'aria-placeholder', 'alt', 'placeholder', 'title'];
+
+/**
+ * `placeholder` values that are an *example value*, not prose: a host, an
+ * e-mail, a path, a Docker network driver, a shell command, a file name.
+ * They are copied verbatim into the field and must not be translated, so the
+ * gate lets them through instead of forcing 70 `i18n-ignore` comments on
+ * fields whose whole point is the example. Anything with a sentence shape
+ * ("Type the name of the share you want to create") still fails.
+ */
+function isExamplePlaceholder(value) {
+  const words = value.split(/\s+/).filter(Boolean);
+  if (/\bexample\.(com|org|net|test)\b/i.test(value)) return true;
+  if (!/\s/.test(value)) return true; // a single token: path, host, driver, file
+  // A command line: every word is a flag, a path or a bare token.
+  return words.every((word) => /^[-./\w*:=]+$/.test(word)) && !/[.!?]$/.test(value);
+}
 const SKIP_DIRS = new Set(['node_modules', 'dist', '.svelte-kit']);
 
 function walk(dir) {
@@ -83,6 +99,52 @@ function stripExpressions(text) {
   return out;
 }
 
+/**
+ * Blank out `{...}` Svelte expressions in the *markup* before it is scanned.
+ *
+ * Scanning raw markup splits text nodes on `<` / `>`, so an attribute holding
+ * an arrow function (`onCheckedChange={(v) => ...}`) opens a fake text node at
+ * the `>` of `=>` and the remainder of the expression gets reported as a
+ * hard-coded string. Replacing each expression (nested braces included) with
+ * spaces of the same length keeps line numbers intact and removes the corner
+ * case for both the attribute and the tag regexes.
+ */
+function blankExpressions(markup) {
+  let out = '';
+  let i = 0;
+  while (i < markup.length) {
+    const ch = markup[i];
+    if (ch !== '{') {
+      out += ch;
+      i++;
+      continue;
+    }
+    const start = i;
+    let depth = 0;
+    let inString = null;
+    while (i < markup.length) {
+      const c = markup[i];
+      if (inString) {
+        if (c === '\\') i++;
+        else if (c === inString) inString = null;
+      } else if (c === '"' || c === "'" || c === '`') {
+        inString = c;
+      } else if (c === '{') {
+        depth++;
+      } else if (c === '}') {
+        depth--;
+        if (depth === 0) {
+          i++;
+          break;
+        }
+      }
+      i++;
+    }
+    out += ' '.repeat(i - start);
+  }
+  return out;
+}
+
 function lineOf(source, index) {
   return source.slice(0, index).split('\n').length;
 }
@@ -93,9 +155,11 @@ function scanFile(file) {
   if (source.includes('i18n-ignore-file')) return [];
   const hits = [];
 
-  const markup = stripTagBlocks(stripTagBlocks(source, 'script'), 'style').replace(
-    /<!--[\s\S]*?-->/g,
-    (m) => ' '.repeat(m.length),
+  const markup = blankExpressions(
+    stripTagBlocks(stripTagBlocks(source, 'script'), 'style').replace(
+      /<!--[\s\S]*?-->/g,
+      (m) => ' '.repeat(m.length),
+    ),
   );
 
   // Attributes — only literal values; `{...}` and `$t(...)` are dynamic.
@@ -107,6 +171,7 @@ function scanFile(file) {
       if (!value || !hasLetters(value)) continue;
       if (/[{}]/.test(value)) continue;
       if (onlyAllowedWords(value)) continue;
+      if (attr === 'placeholder' && isExamplePlaceholder(value)) continue;
       if (/^(https?:|\/|#|\.|\{\{)/.test(value)) continue;
       const line = lineOf(markup, match.index);
       if (isIgnored(markup, match.index)) continue;

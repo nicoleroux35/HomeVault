@@ -27,12 +27,17 @@
     id,
     placeholder = '',
     required = false,
+    ariaLabel = '',
   }: {
     value?: string;
     mode?: 'folder' | 'file';
     id?: string;
     placeholder?: string;
     required?: boolean;
+    /** Accessible name for call sites whose visible context is a placeholder
+     *  (a repeated row in a form), so the field is never unnamed for a
+     *  screen reader. A `<label for>` beside the field still wins. */
+    ariaLabel?: string;
   } = $props();
 
   let pickerOpen = $state(false);
@@ -51,6 +56,7 @@
     bind:value
     {placeholder}
     {required}
+    aria-label={ariaLabel || undefined}
   />
   <button
     type="button"

@@ -9,10 +9,18 @@
  *   validation path, the backstore/target CRUD round-trip and the refusal to
  *   forget a backstore a LUN still serves.
  *
- *   Nothing here touches the host. The test box has no `targetcli`, so every
- *   apply reports `no_targetcli` with an empty command list; the assertions
- *   say so explicitly and skip the reason check on a machine that does have
- *   the LIO stack installed.
+ *   Nothing here touches the host. On a test box without `targetcli` every
+ *   apply reports `no_targetcli` with an empty command list, and the
+ *   assertions say so explicitly; on a box that *does* have the LIO stack the
+ *   one test that applies branches on `targetcli_available` instead of
+ *   asserting the absent-stack answer.
+ *
+ *   Three cases must complete a real teardown (`sudo targetcli … delete`):
+ *   forgetting a target, forgetting a backstore, and deleting a backing file.
+ *   They are unreachable on a non-root shell that cannot `sudo` while
+ *   `targetcli` is installed — the appliance runs as root and the root CI
+ *   runner covers them — so they skip there with a printed reason
+ *   (`skip_teardown`), never a silent pass.
  *
  * Dependencies:
  *   - none (test crate: axum router + tower oneshot)
@@ -211,6 +219,55 @@ async fn signed_in(h: &Harness) -> (Router, String, String) {
     let admin = login(&mut router, "admin", "pass").await;
     let member = login(&mut router, "member", "pass").await;
     (router, admin, member)
+}
+
+/// Why the teardown cases cannot run here, or `None` when they can.
+///
+/// `iscsi::capabilities()` reports the LIO stack as usable as soon as
+/// `targetcli`, configfs and the modules are present — which is true on a
+/// developer workstation that has the `targetcli-fb` package. The handlers
+/// then take their **real** teardown path (`sudo targetcli … delete`), and
+/// that needs either root or a passwordless grant. The appliance runs as root
+/// (`installer/install.sh` writes `User=root` by default) and the root CI
+/// runner covers it; a non-root shell that cannot `sudo` is the only state
+/// where the path is unreachable, so the three cases that *must* complete a
+/// teardown skip there with a printed reason instead of asserting a success
+/// they cannot obtain. Nothing is weakened: the refusal itself is asserted by
+/// `test_apply_reports_the_missing_host_stack_without_running_anything` and by
+/// `unexport_target_blocking`'s unit tests.
+fn teardown_unreachable() -> Option<String> {
+    let caps = homevault::iscsi::capabilities();
+    if !caps.usable {
+        return None;
+    }
+    let ok = std::process::Command::new("sudo")
+        .args(["-n", "true"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        return None;
+    }
+    Some(format!(
+        "the LIO stack is installed here (targetcli={}, configfs={}) but `sudo` needs a \
+         password, so a real teardown cannot run; the appliance runs as root and the root \
+         CI runner covers it",
+        caps.targetcli_available, caps.configfs_available
+    ))
+}
+
+/// Prints the reason and answers "skip". Mirrors `iscsi_hardware_integration.rs`:
+/// a green result must never be mistaken for "the teardown was exercised".
+fn skip_teardown(test: &str) -> bool {
+    match teardown_unreachable() {
+        Some(reason) => {
+            eprintln!("SKIPPED {test}: {reason}");
+            true
+        }
+        None => false,
+    }
 }
 
 /// A backstore body pointing at a file this test owns, under the data
@@ -552,6 +609,9 @@ async fn test_backstore_write_policy_round_trip_and_validation() {
 
 #[tokio::test]
 async fn test_backstore_and_target_round_trip_keeps_chap_sealed() {
+    if skip_teardown("test_backstore_and_target_round_trip_keeps_chap_sealed") {
+        return;
+    }
     let h = setup().await;
     let (mut router, admin, _member) = signed_in(&h).await;
 
@@ -653,6 +713,9 @@ async fn test_backstore_and_target_round_trip_keeps_chap_sealed() {
 
 #[tokio::test]
 async fn test_a_backstore_served_by_a_lun_cannot_be_forgotten() {
+    if skip_teardown("test_a_backstore_served_by_a_lun_cannot_be_forgotten") {
+        return;
+    }
     let h = setup().await;
     let (mut router, admin, _member) = signed_in(&h).await;
 
@@ -704,7 +767,7 @@ async fn test_a_backstore_served_by_a_lun_cannot_be_forgotten() {
         None,
     )
     .await;
-    let (status, _) = send(
+    let (status, body) = send(
         &mut router,
         Method::DELETE,
         &format!("/api/storage/iscsi/backstores/{store_id}"),
@@ -712,11 +775,14 @@ async fn test_a_backstore_served_by_a_lun_cannot_be_forgotten() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 #[tokio::test]
 async fn test_deleting_a_backing_file_needs_the_typed_confirmation() {
+    if skip_teardown("test_deleting_a_backing_file_needs_the_typed_confirmation") {
+        return;
+    }
     let h = setup().await;
     let (mut router, admin, _member) = signed_in(&h).await;
 

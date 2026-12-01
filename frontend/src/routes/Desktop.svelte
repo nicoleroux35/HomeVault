@@ -52,6 +52,7 @@
   import BackupProgressIsland from '$lib/components/backup/BackupProgressIsland.svelte';
   import WidgetHeader from '$lib/components/desktop/WidgetHeader.svelte';
   import { monitorStore, DEFAULT_REFRESH_MS, type MonitorPositions } from '$lib/stores/monitorStore';
+  import { widgetLayoutStore, stackOffset } from '$lib/stores/widgetLayout';
   import { weatherLocationStore } from '$lib/stores/weatherLocation';
   import { weatherDisplayPrefsStore } from '$lib/stores/weatherDisplayPrefs';
   import Icon from '$lib/components/theme/Icon.svelte';
@@ -999,7 +1000,20 @@
     resource: '#2E72C9', raid: '#6A45D6', security: '#C0392B', vpn: '#167A4D',
     downloader: '#2560AC', syncthing: '#96601A', calendar: '#2E72C9', docker: '#6A45D6',
     weather: '#0E7F92', sessions: '#6A45D6', health: '#167A4D',
-  };
+  }
+
+  // The account's widget layout (Edit Widgets) is the monitor stack: a
+  // featured widget floats above the others, and within a band the earlier
+  // saved entry wins. Until 2026-11-21 nothing consumed that layout, so the
+  // editor's star and its order changed nothing on the desktop.
+  $: widgetLayout = $widgetLayoutStore;
+  function monitorZStyle(id: string): string {
+    const offset = stackOffset(widgetLayout, id);
+    return draggingMonitor === id
+      ? 'z-index: var(--hv-z-monitor-drag);'
+      : `z-index: calc(var(--hv-z-monitor) + ${offset});`;
+  }
+;
 
   function getMonitorPosition(pos: MonitorPositions, type: MonitorKind): { x: number; y: number } {
     switch (type) {
@@ -1417,6 +1431,12 @@
     const result = await api.getNotifications(50, 0);
     if (result.success && result.data) {
       notificationsStore.setFromServer(result.data);
+      // The first page cannot know about older unread rows: ask the server for
+      // the real badge instead of counting the 50 shown here.
+      const unread = await api.getNotificationsUnreadCount();
+      if (unread.success && unread.data) {
+        notificationsStore.setUnreadCount(Number(unread.data.count ?? 0));
+      }
     }
   }
 
@@ -1997,7 +2017,7 @@
             <span class="hv-notification-badge">{$notificationsStore.unreadCount > 99 ? '99+' : $notificationsStore.unreadCount}</span>
           {/if}
         </button>
-        <NotificationCenter isOpen={showNotifications} onRefresh={loadNotifications} />
+        <NotificationCenter isOpen={showNotifications} onRefresh={loadNotifications} onClose={() => (showNotifications = false)} />
       </div>
 
       <!-- Power — stays LAST (section 15.3 pins that order). The accessible
@@ -2041,7 +2061,7 @@
     <div
       class="hv-resource-monitor"
       class:dragging={draggingMonitor === 'resource'}
-      style="left: {draggingMonitor === 'resource' ? monitorCurrentX : resourceMonitorClamped.x}px; top: {draggingMonitor === 'resource' ? monitorCurrentY : resourceMonitorClamped.y}px;"
+      style="left: {draggingMonitor === 'resource' ? monitorCurrentX : resourceMonitorClamped.x}px; top: {draggingMonitor === 'resource' ? monitorCurrentY : resourceMonitorClamped.y}px; {monitorZStyle('resource')}"
       onpointerdown={(e) => handleMonitorDragStart(e, 'resource')}
     >
       <WidgetHeader
@@ -2182,7 +2202,7 @@
     <div
       class="hv-raid-monitor"
       class:dragging={draggingMonitor === 'raid'}
-      style="left: {draggingMonitor === 'raid' ? monitorCurrentX : raidMonitorClamped.x}px; top: {draggingMonitor === 'raid' ? monitorCurrentY : raidMonitorClamped.y}px;"
+      style="left: {draggingMonitor === 'raid' ? monitorCurrentX : raidMonitorClamped.x}px; top: {draggingMonitor === 'raid' ? monitorCurrentY : raidMonitorClamped.y}px; {monitorZStyle('raid')}"
       onpointerdown={(e) => handleMonitorDragStart(e, 'raid')}
     >
       <WidgetHeader
@@ -2260,7 +2280,7 @@
     <div
       class="hv-security-monitor"
       class:dragging={draggingMonitor === 'security'}
-      style="left: {draggingMonitor === 'security' ? monitorCurrentX : securityMonitorClamped.x}px; top: {draggingMonitor === 'security' ? monitorCurrentY : securityMonitorClamped.y}px;"
+      style="left: {draggingMonitor === 'security' ? monitorCurrentX : securityMonitorClamped.x}px; top: {draggingMonitor === 'security' ? monitorCurrentY : securityMonitorClamped.y}px; {monitorZStyle('security')}"
       onpointerdown={(e) => handleMonitorDragStart(e, 'security')}
     >
       <WidgetHeader
@@ -2370,7 +2390,7 @@
     <div
       class="hv-vpn-monitor"
       class:dragging={draggingMonitor === 'vpn'}
-      style="left: {draggingMonitor === 'vpn' ? monitorCurrentX : vpnMonitorClamped.x}px; top: {draggingMonitor === 'vpn' ? monitorCurrentY : vpnMonitorClamped.y}px;"
+      style="left: {draggingMonitor === 'vpn' ? monitorCurrentX : vpnMonitorClamped.x}px; top: {draggingMonitor === 'vpn' ? monitorCurrentY : vpnMonitorClamped.y}px; {monitorZStyle('vpn')}"
       onpointerdown={(e) => handleMonitorDragStart(e, 'vpn')}
     >
       <WidgetHeader
@@ -2425,7 +2445,7 @@
     <div
       class="hv-downloader-monitor"
       class:dragging={draggingMonitor === 'downloader'}
-      style="left: {draggingMonitor === 'downloader' ? monitorCurrentX : downloaderMonitorClamped.x}px; top: {draggingMonitor === 'downloader' ? monitorCurrentY : downloaderMonitorClamped.y}px;"
+      style="left: {draggingMonitor === 'downloader' ? monitorCurrentX : downloaderMonitorClamped.x}px; top: {draggingMonitor === 'downloader' ? monitorCurrentY : downloaderMonitorClamped.y}px; {monitorZStyle('downloader')}"
       onpointerdown={(e) => handleMonitorDragStart(e, 'downloader')}
     >
       <WidgetHeader
@@ -2487,7 +2507,7 @@
     <div
       class="hv-syncthing-monitor"
       class:dragging={draggingMonitor === 'syncthing'}
-      style="left: {draggingMonitor === 'syncthing' ? monitorCurrentX : syncthingMonitorClamped.x}px; top: {draggingMonitor === 'syncthing' ? monitorCurrentY : syncthingMonitorClamped.y}px;"
+      style="left: {draggingMonitor === 'syncthing' ? monitorCurrentX : syncthingMonitorClamped.x}px; top: {draggingMonitor === 'syncthing' ? monitorCurrentY : syncthingMonitorClamped.y}px; {monitorZStyle('syncthing')}"
       onpointerdown={(e) => handleMonitorDragStart(e, 'syncthing')}
     >
       <WidgetHeader
@@ -2543,7 +2563,7 @@
     <div
       class="hv-calendar-monitor"
       class:dragging={draggingMonitor === 'calendar'}
-      style="left: {draggingMonitor === 'calendar' ? monitorCurrentX : calendarMonitorClamped.x}px; top: {draggingMonitor === 'calendar' ? monitorCurrentY : calendarMonitorClamped.y}px;"
+      style="left: {draggingMonitor === 'calendar' ? monitorCurrentX : calendarMonitorClamped.x}px; top: {draggingMonitor === 'calendar' ? monitorCurrentY : calendarMonitorClamped.y}px; {monitorZStyle('calendar')}"
       onpointerdown={(e) => handleMonitorDragStart(e, 'calendar')}
     >
       <WidgetHeader
@@ -2598,7 +2618,7 @@
     <div
       class="hv-docker-monitor"
       class:dragging={draggingMonitor === 'docker'}
-      style="left: {draggingMonitor === 'docker' ? monitorCurrentX : dockerMonitorClamped.x}px; top: {draggingMonitor === 'docker' ? monitorCurrentY : dockerMonitorClamped.y}px;"
+      style="left: {draggingMonitor === 'docker' ? monitorCurrentX : dockerMonitorClamped.x}px; top: {draggingMonitor === 'docker' ? monitorCurrentY : dockerMonitorClamped.y}px; {monitorZStyle('docker')}"
       onpointerdown={(e) => handleMonitorDragStart(e, 'docker')}
     >
       <WidgetHeader
@@ -2689,7 +2709,7 @@
     <div
       class="hv-weather-monitor"
       class:dragging={draggingMonitor === 'weather'}
-      style="left: {draggingMonitor === 'weather' ? monitorCurrentX : weatherMonitorClamped.x}px; top: {draggingMonitor === 'weather' ? monitorCurrentY : weatherMonitorClamped.y}px;"
+      style="left: {draggingMonitor === 'weather' ? monitorCurrentX : weatherMonitorClamped.x}px; top: {draggingMonitor === 'weather' ? monitorCurrentY : weatherMonitorClamped.y}px; {monitorZStyle('weather')}"
       onpointerdown={(e) => handleMonitorDragStart(e, 'weather')}
     >
       <WidgetHeader
@@ -2751,7 +2771,7 @@
     <div
       class="hv-sessions-monitor"
       class:dragging={draggingMonitor === 'sessions'}
-      style="left: {draggingMonitor === 'sessions' ? monitorCurrentX : sessionsMonitorClamped.x}px; top: {draggingMonitor === 'sessions' ? monitorCurrentY : sessionsMonitorClamped.y}px;"
+      style="left: {draggingMonitor === 'sessions' ? monitorCurrentX : sessionsMonitorClamped.x}px; top: {draggingMonitor === 'sessions' ? monitorCurrentY : sessionsMonitorClamped.y}px; {monitorZStyle('sessions')}"
       onpointerdown={(e) => handleMonitorDragStart(e, 'sessions')}
     >
       <WidgetHeader
@@ -2779,7 +2799,7 @@
     <div
       class="hv-health-monitor"
       class:dragging={draggingMonitor === 'health'}
-      style="left: {draggingMonitor === 'health' ? monitorCurrentX : healthMonitorClamped.x}px; top: {draggingMonitor === 'health' ? monitorCurrentY : healthMonitorClamped.y}px;"
+      style="left: {draggingMonitor === 'health' ? monitorCurrentX : healthMonitorClamped.x}px; top: {draggingMonitor === 'health' ? monitorCurrentY : healthMonitorClamped.y}px; {monitorZStyle('health')}"
       onpointerdown={(e) => handleMonitorDragStart(e, 'health')}
     >
       <WidgetHeader
@@ -2794,7 +2814,12 @@
                 ? { bg: 'bg-[var(--hv-success-bg)]', fg: 'text-[var(--hv-success-text)]', dot: 'bg-[var(--hv-success)]' }
                 : healthData.data.overall === 'warning'
                   ? { bg: 'bg-[var(--hv-warning-bg)]', fg: 'text-[var(--hv-warning-text)]', dot: 'bg-[var(--hv-warning)]' }
-                  : { bg: 'bg-[var(--hv-error-bg)]', fg: 'text-[var(--hv-error-text)]', dot: 'bg-[var(--hv-error)]' }}
+                  : healthData.data.overall === 'unhealthy'
+                    ? { bg: 'bg-[var(--hv-error-bg)]', fg: 'text-[var(--hv-error-text)]', dot: 'bg-[var(--hv-error)]' }
+                    // `unknown` is not a failure: it means some checks could
+                    // not run here (no smartctl, no RAID array). The old
+                    // fallback painted it with the error colours.
+                    : { bg: 'bg-[var(--hv-shell-fill)]', fg: 'text-[var(--hv-shell-text-2)]', dot: 'bg-[var(--hv-shell-text-3)]' }}
             <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-c-xs font-semibold {tone.bg} {tone.fg}">
               <span class="w-1.5 h-1.5 rounded-full {tone.dot}" aria-hidden="true"></span>
               {#if healthData.data.overall === 'healthy'}{$t('health.healthy')}
@@ -2813,8 +2838,12 @@
       {:else if healthData.status === 'ready'}
         <div class="hv-health-summary">
           <div class="hv-health-summary-title">
-            {#if healthData.data.warning + healthData.data.critical === 0}
+            {#if healthData.data.overall === 'healthy'}
               {$t('desktop.all_operational')}
+            {:else if healthData.data.overall === 'unknown'}
+              <!-- 7 healthy + 2 uncheckable used to read "All systems
+                   operational" while the badge said "Unknown". -->
+              {$t('desktop.health_unknown_summary')}
             {:else}
               {$t('desktop.checks_attention', { count: String(healthData.data.warning + healthData.data.critical) })}
             {/if}

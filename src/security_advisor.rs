@@ -216,6 +216,14 @@ pub struct AdvisorFacts {
     pub auto_block_enabled: Option<bool>,
     pub config_backup_exists: Option<bool>,
 
+    // Isolation
+    /// The effective UID, AppArmor mode and active systemd hardening (P2-7).
+    pub process_isolation: Option<crate::isolation::ProcessIsolation>,
+
+    // Durability
+    /// The active SQLite `PRAGMA synchronous` (`NORMAL`/`FULL`, FIAB-23).
+    pub sqlite_synchronous: Option<String>,
+
     // Updates
     pub update_available: Option<bool>,
     pub latest_version: Option<String>,
@@ -943,6 +951,111 @@ pub fn evaluate(facts: &AdvisorFacts, generated_at: &str, app_version: &str) -> 
         },
     );
 
+    // ---- Process isolation (P2-7) --------------------------------------
+    push(
+        &mut findings,
+        "process-isolation",
+        facts.process_isolation.clone(),
+        |isolation| {
+            let evidence = format!(
+                "uid={} · apparmor={} · NoNewPrivileges={} · ProtectSystem={}",
+                isolation.uid,
+                isolation.apparmor.as_str(),
+                isolation
+                    .no_new_privs
+                    .map(|value| if value { "yes" } else { "no" })
+                    .unwrap_or("unknown"),
+                isolation.protect_system.as_deref().unwrap_or("unknown"),
+            );
+            if isolation.uid == 0 {
+                (
+                    Severity::Warn,
+                    "The service runs as root".to_string(),
+                    evidence,
+                    Some(
+                        "Reinstall with HV_SERVICE_USER=homevault so the process runs under the \
+                         scoped service account and sudoers grants"
+                            .to_string(),
+                    ),
+                    Some(DeepLink::settings("system")),
+                )
+            } else if isolation.apparmor != crate::isolation::AppArmorMode::Enforce {
+                (
+                    Severity::Warn,
+                    "The AppArmor profile is not enforcing".to_string(),
+                    evidence,
+                    Some(
+                        "Validate the profile with dmesg | grep -i apparmor and aa-logprof, then \
+                         reinstall with HV_APPARMOR=1 HV_APPARMOR_ENFORCE=1"
+                            .to_string(),
+                    ),
+                    Some(DeepLink::settings("security")),
+                )
+            } else {
+                (
+                    Severity::Pass,
+                    "The service runs unprivileged with AppArmor enforcing".to_string(),
+                    evidence,
+                    None,
+                    None,
+                )
+            }
+        },
+        |_| {
+            (
+                Severity::Info,
+                "The process-isolation posture could not be read".to_string(),
+                "unreadable".to_string(),
+                Some(
+                    "Check the service unit and AppArmor with systemctl cat homevault and \
+                     aa-status"
+                        .to_string(),
+                ),
+                Some(DeepLink::settings("system")),
+            )
+        },
+    );
+
+    // ---- Durability -----------------------------------------------------
+    push(
+        &mut findings,
+        "sqlite-synchronous",
+        facts.sqlite_synchronous.clone(),
+        |mode| {
+            if mode.eq_ignore_ascii_case("FULL") {
+                (
+                    Severity::Pass,
+                    "Every SQLite commit is durable".to_string(),
+                    format!("synchronous={mode}"),
+                    None,
+                    None,
+                )
+            } else {
+                (
+                    Severity::Warn,
+                    "The last SQLite transaction can be lost on a power cut".to_string(),
+                    format!("synchronous={mode}"),
+                    Some(
+                        "Set HOMEVAULT_SQLITE_FULL_SYNC=1 in the service environment and restart \
+                         if the last transaction must survive a power cut; FULL costs write \
+                         throughput"
+                            .to_string(),
+                    ),
+                    Some(DeepLink::settings("system")),
+                )
+            }
+        },
+        |_| {
+            (
+                Severity::Info,
+                "The SQLite durability mode could not be read".to_string(),
+                "unreadable".to_string(),
+                Some("Check the service environment for HOMEVAULT_SQLITE_FULL_SYNC".to_string()),
+                Some(DeepLink::settings("system")),
+            )
+        },
+    );
+
     // ---- Updates --------------------------------------------------------
     push(
         &mut findings,
@@ -1152,7 +1265,13 @@ fn config_backup_archives() -> Option<usize> {
 fn collect_host_facts() -> AdvisorFacts {
     use std::os::unix::fs::PermissionsExt;
 
-    let mut facts = AdvisorFacts::default();
+    let mut facts = AdvisorFacts {
+        sqlite_synchronous: Some(
+            crate::storage::database::Database::sqlite_synchronous_pragma().to_string(),
+        ),
+        process_isolation: Some(crate::isolation::read()),
+        ..AdvisorFacts::default()
+    };
 
     // ---- Transport ----
     let tls = crate::tls::load_settings();
@@ -1318,6 +1437,8 @@ pub async fn collect(state: &crate::handlers::AppState) -> AdvisorFacts {
     facts.smb_min_protocol = host.smb_min_protocol;
     facts.shares_total = host.shares_total;
     facts.shares_world_writable = host.shares_world_writable;
+    facts.sqlite_synchronous = host.sqlite_synchronous;
+    facts.process_isolation = host.process_isolation;
     facts.storage_pools = host.storage_pools;
     facts.config_backup_exists = host.config_backup_exists;
     facts.firewall_available = host.firewall_available;
@@ -1370,6 +1491,13 @@ mod tests {
             storage_pools: Some(1),
             auto_block_enabled: Some(true),
             config_backup_exists: Some(true),
+            process_isolation: Some(crate::isolation::ProcessIsolation {
+                uid: 1000,
+                apparmor: crate::isolation::AppArmorMode::Enforce,
+                no_new_privs: Some(true),
+                protect_system: Some("strict".to_string()),
+            }),
+            sqlite_synchronous: Some("FULL".to_string()),
             update_available: Some(false),
             latest_version: Some("1.0.0".to_string()),
         }

@@ -42,6 +42,7 @@
 
 use std::path::Path;
 use std::process::Command as ProcessCommand;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -61,7 +62,10 @@ pub const MODULES: &[&str] = &[
     "target_core_iblock",
 ];
 
-/// Where the kernel exposes configfs, which is what `targetcli` writes into.
+/// Where the kernel exposes configfs. The `target` subtree appears only after
+/// `target_core_mod` is loaded, so capability detection checks the root.
+pub const CONFIGFS_ROOT_PATH: &str = "/sys/kernel/config";
+/// The LIO subtree `targetcli` writes into.
 pub const CONFIGFS_TARGET_PATH: &str = "/sys/kernel/config/target";
 
 /// Default portal: every interface, the IANA-assigned iSCSI port.
@@ -90,6 +94,11 @@ pub const TARGETCLI_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Deadline for one `modprobe`.
 pub const MODPROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Serializes apply passes in this process. `targetcli` preferences and the
+/// LIO object tree are global, so two API calls must never rebuild them at the
+/// same time.
+static APPLY_LOCK: Mutex<()> = Mutex::new(());
 
 /// What kind of storage a backstore exports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,7 +173,11 @@ pub struct IscsiBackstore {
 
 impl IscsiBackstore {
     pub fn kind(&self) -> BackstoreKind {
-        if self.kind == "block" {
+        // A zvol is a ZFS block device. LIO must export it through the block
+        // backstore, never through fileio (which would also reject its size
+        // and read-only arguments). The persisted `kind` stays `zvol` so the
+        // snapshot/clone UI keeps its dataset identity.
+        if self.kind == "block" || self.kind == "zvol" {
             BackstoreKind::Block
         } else {
             BackstoreKind::Fileio
@@ -248,7 +261,7 @@ pub fn capabilities() -> IscsiCapabilities {
         .filter(|m| !Path::new(&format!("/sys/module/{m}")).exists())
         .map(|m| m.to_string())
         .collect();
-    let configfs_available = Path::new(CONFIGFS_TARGET_PATH).exists();
+    let configfs_available = Path::new(CONFIGFS_ROOT_PATH).exists();
     let targetcli_available =
         crate::dependencies::binary_available("targetcli", "/usr/sbin/targetcli");
     // A module list is "available" when the tree provides them: either loaded
@@ -548,11 +561,10 @@ pub fn backstore_create_command(backstore: &IscsiBackstore) -> IscsiCommand {
             &backstore.name,
             &backstore.path,
             &backstore.size_bytes.to_string(),
-            if backstore.readonly {
-                "readonly=1"
-            } else {
-                "readonly=0"
-            },
+            // `targetcli-fb` fileio create accepts size/write_back/sparse/wwn,
+            // not `readonly`. Read-only fileio exports are enforced on each
+            // initiator's mapped LUN (`write_protect=1`) in
+            // `target_apply_commands`.
         ])
         .with_sudo(),
         BackstoreKind::Block => IscsiCommand::new(&[
@@ -562,9 +574,9 @@ pub fn backstore_create_command(backstore: &IscsiBackstore) -> IscsiCommand {
             &backstore.name,
             &format!("dev={}", backstore.path),
             if backstore.readonly {
-                "readonly=1"
+                "readonly=true"
             } else {
-                "readonly=0"
+                "readonly=false"
             },
         ])
         .with_sudo(),
@@ -641,7 +653,21 @@ pub fn free_bytes_at(path: &str) -> Option<u64> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
 
-    let c_path = CString::new(std::ffi::OsStr::new(path).as_bytes()).ok()?;
+    let requested = Path::new(path);
+    // A fileio backstore is metadata-only until the first apply creates its
+    // file. Measuring the not-yet-existing file returned None, so the space
+    // guard silently flipped every new writable disk to read-only. Measure the
+    // containing directory in that case; a missing directory still returns None
+    // (an unmounted pool must not be mistaken for its parent filesystem).
+    let probe = if requested.exists() {
+        requested
+    } else {
+        requested.parent().unwrap_or(requested)
+    };
+    if !probe.exists() {
+        return None;
+    }
+    let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
     // SAFETY: `statvfs` only writes into the struct we own and reads the
     // NUL-terminated path; both pointers are valid for the call.
     let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -728,8 +754,18 @@ pub fn target_apply_commands(
 
     for acl in &target.acls {
         let acl_path = format!("{tpg}/acls");
+        // Create the ACL without targetcli's automatic writable mappings. We
+        // create each mapping explicitly below so a read-only fileio backstore
+        // is actually enforced with `write_protect=1`.
         commands.push(
-            IscsiCommand::new(&["targetcli", &acl_path, "create", &acl.initiator_iqn]).with_sudo(),
+            IscsiCommand::new(&[
+                "targetcli",
+                &acl_path,
+                "create",
+                &acl.initiator_iqn,
+                "add_mapped_luns=false",
+            ])
+            .with_sudo(),
         );
         if let Some(userid) = &acl.userid {
             commands.push(
@@ -758,7 +794,45 @@ pub fn target_apply_commands(
                 );
             }
         }
+        for lun in &target.luns {
+            let Some(backstore) = backstores.iter().find(|b| b.id == lun.backstore_id) else {
+                continue;
+            };
+            commands.push(
+                IscsiCommand::new(&[
+                    "targetcli",
+                    &format!("{acl_path}/{}", acl.initiator_iqn),
+                    "create",
+                    &lun.lun.to_string(),
+                    &lun.lun.to_string(),
+                    if backstore.readonly {
+                        "write_protect=1"
+                    } else {
+                        "write_protect=0"
+                    },
+                ])
+                .with_sudo(),
+            );
+        }
     }
+
+    // LIO creates TPGs with authentication disabled. CHAP credentials on an
+    // ACL are not enforced until the TPG attribute is explicitly enabled.
+    let requires_auth = target.acls.iter().any(|acl| acl.userid.is_some());
+    commands.push(
+        IscsiCommand::new(&[
+            "targetcli",
+            &tpg,
+            "set",
+            "attribute",
+            if requires_auth {
+                "authentication=1"
+            } else {
+                "authentication=0"
+            },
+        ])
+        .with_sudo(),
+    );
 
     // `demo_mode_write_protect` is the LIO default and silently makes every
     // LUN read-only; an explicit `0` is what makes a read/write export work.
@@ -794,7 +868,23 @@ pub fn unexport_target_blocking(iqn: &str) -> Result<(), String> {
     if !capabilities().usable {
         return Ok(());
     }
-    run(&target_teardown_command(iqn), TARGETCLI_TIMEOUT)
+    match run(&target_teardown_command(iqn), TARGETCLI_TIMEOUT) {
+        Ok(()) => Ok(()),
+        Err(e) if is_missing_targetcli_object(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether a targetcli teardown failed only because the object was never
+/// applied (or was already removed). Metadata deletion is idempotent: a row
+/// that only exists in SQLite must be removable without a matching configfs
+/// object. Other failures remain fatal.
+pub fn is_missing_targetcli_object(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("no storage object named")
+        || error.contains("no such path")
+        || error.contains("no such target in configfs")
+        || error.contains("does not exist")
 }
 
 /// Execute one [`IscsiCommand`] with the standard deadline. Exposed so the
@@ -852,6 +942,97 @@ fn run(command: &IscsiCommand, deadline: Duration) -> Result<(), String> {
     }
 }
 
+fn targetcli_preferences_command(
+    auto_add_default_portal: bool,
+    auto_enable_tpgt: bool,
+) -> IscsiCommand {
+    IscsiCommand {
+        argv: vec![
+            "targetcli".to_string(),
+            "/".to_string(),
+            "set".to_string(),
+            "global".to_string(),
+            format!("auto_add_default_portal={auto_add_default_portal}"),
+            format!("auto_enable_tpgt={auto_enable_tpgt}"),
+        ],
+    }
+    .with_sudo()
+}
+
+fn parse_targetcli_preference(name: &str, output: &str) -> Result<bool, String> {
+    let value = output.trim();
+    let value = value
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('='))
+        .unwrap_or(value)
+        .trim();
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!("unknown preference value: {other}")),
+    }
+}
+
+fn targetcli_preference(name: &str) -> Result<bool, String> {
+    let command = IscsiCommand {
+        argv: vec![
+            "targetcli".to_string(),
+            "/".to_string(),
+            "get".to_string(),
+            "global".to_string(),
+            name.to_string(),
+        ],
+    }
+    .with_sudo();
+    let mut cmd = ProcessCommand::new(&command.argv[0]);
+    cmd.args(&command.argv[1..]);
+    let output = run_timed(&mut cmd, TARGETCLI_TIMEOUT)
+        .map_err(|e| format!("`{}` did not finish: {e}", command.describe()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`{}` failed: {}",
+            command.describe(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    parse_targetcli_preference(name, &String::from_utf8_lossy(&output.stdout))
+        .map_err(|e| format!("`{}` returned an {e}", command.describe()))
+}
+
+/// Temporarily disables targetcli's automatic default portal and TPG enable.
+///
+/// Both default to `true` in targetcli-fb. left alone, `/iscsi create` publishes
+/// `0.0.0.0:3260` before HomeVault adds the admin's portal (so the explicit
+/// portal fails with "already in use") and exposes a half-built target. The
+/// previous values are restored even when apply returns early.
+struct TargetcliCreationPreferences {
+    auto_add_default_portal: bool,
+    auto_enable_tpgt: bool,
+}
+
+impl TargetcliCreationPreferences {
+    fn strict() -> Result<Self, String> {
+        let guard = Self {
+            auto_add_default_portal: targetcli_preference("auto_add_default_portal")?,
+            auto_enable_tpgt: targetcli_preference("auto_enable_tpgt")?,
+        };
+        run(
+            &targetcli_preferences_command(false, false),
+            TARGETCLI_TIMEOUT,
+        )?;
+        Ok(guard)
+    }
+}
+
+impl Drop for TargetcliCreationPreferences {
+    fn drop(&mut self) {
+        let _ = run(
+            &targetcli_preferences_command(self.auto_add_default_portal, self.auto_enable_tpgt),
+            TARGETCLI_TIMEOUT,
+        );
+    }
+}
+
 /// Apply the whole export configuration to the host. Blocking; call it on the
 /// blocking pool.
 ///
@@ -864,6 +1045,7 @@ pub fn apply_sync(
     targets: &[IscsiTarget],
     chap_secrets: &[(String, String, String)],
 ) -> IscsiApplyReport {
+    let _apply_guard = APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let caps = capabilities();
     if !caps.targetcli_available {
         return IscsiApplyReport {
@@ -928,6 +1110,40 @@ pub fn apply_sync(
             };
         }
     }
+
+    // Loading target_core_mod creates /sys/kernel/config/target. A cold host
+    // therefore has configfs mounted but no target subtree yet; only reject
+    // after modprobe has had its chance.
+    let loaded_caps = capabilities();
+    if !loaded_caps.modules_missing.is_empty() || !Path::new(CONFIGFS_TARGET_PATH).exists() {
+        return IscsiApplyReport {
+            applied: false,
+            reason: Some("The iSCSI kernel modules are not available on this host".to_string()),
+            reason_code: Some("no_kernel"),
+            commands: executed,
+            failed: None,
+        };
+    }
+
+    // targetcli-fb defaults to adding a 0.0.0.0:3260 portal and enabling the
+    // TPG inside `/iscsi create`. That makes the admin's explicit portal fail
+    // ("address already in use") and briefly publishes a half-built target.
+    // Disable both automatic behaviours for this rebuild and restore the
+    // operator's preferences when the guard drops.
+    let _creation_preferences = match TargetcliCreationPreferences::strict() {
+        Ok(guard) => guard,
+        Err(e) => {
+            return IscsiApplyReport {
+                applied: false,
+                reason: Some(
+                    "The targetcli creation preferences could not be prepared".to_string(),
+                ),
+                reason_code: None,
+                commands: executed,
+                failed: Some(e),
+            }
+        }
+    };
 
     // Apply always rebuilds from the metadata. An export edited in place (a
     // LUN or a portal removed) or turned off must stop being live, and a
@@ -1221,7 +1437,9 @@ mod tests {
         let line = backstore_create_command(&fileio).describe();
         assert!(line.contains("/backstores/fileio create data"));
         assert!(line.contains("5242880"));
-        assert!(line.contains("readonly=0"));
+        // targetcli-fb's fileio create has no readonly parameter; the mapping
+        // carries write_protect instead.
+        assert!(!line.contains("readonly="), "{line}");
 
         let mut block = backstore(2, "raw");
         block.kind = "block".to_string();
@@ -1229,7 +1447,19 @@ mod tests {
         block.readonly = true;
         let line = backstore_create_command(&block).describe();
         assert!(line.contains("/backstores/block create raw dev=/dev/sdb1"));
-        assert!(line.contains("readonly=1"));
+        assert!(line.contains("readonly=true"));
+
+        // A zvol is a block device to LIO even though its persisted kind stays
+        // `zvol` for snapshot/clone management.
+        let mut zvol = backstore(3, "thin");
+        zvol.kind = "zvol".to_string();
+        zvol.path = "/dev/zvol/tank/homevault-iscsi/thin".to_string();
+        let line = backstore_create_command(&zvol).describe();
+        assert!(
+            line.contains("/backstores/block create thin dev=/dev/zvol/"),
+            "{line}"
+        );
+        assert!(!line.contains("/backstores/fileio"), "{line}");
     }
 
     #[test]
@@ -1294,7 +1524,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let free = free_bytes_at(dir.path().to_str().unwrap()).expect("statvfs");
         assert!(free > 0);
-        assert!(free_bytes_at("/this/path/does/not/exist").is_none());
+        // A metadata-only backstore has no file yet; its containing directory
+        // is the correct filesystem to measure.
+        assert!(free_bytes_at(dir.path().join("not-created.img").to_str().unwrap()).is_some());
+        // A missing directory is not a not-yet-created file: an unmounted pool
+        // must remain unreadable rather than falling back to its parent.
+        assert!(free_bytes_at(dir.path().join("missing/disk.img").to_str().unwrap()).is_none());
     }
 
     #[test]
@@ -1332,7 +1567,13 @@ mod tests {
         assert!(pos("/iscsi create iqn.2026-11.local.homevault:disk0") < pos("portals create"));
         assert!(pos("portals create") < pos("/luns create /backstores/fileio/data 0"));
         assert!(pos("/luns create") < pos("acls create"));
-        assert!(pos("acls create") < pos("demo_mode_write_protect=0"));
+        assert!(pos("acls create") < pos("write_protect=0"));
+        assert!(pos("write_protect=0") < pos("demo_mode_write_protect=0"));
+        assert!(joined.contains("add_mapped_luns=false"), "{joined}");
+        assert!(
+            joined.contains("/acls/iqn.2026-11.local.client:laptop create 0 0 write_protect=0"),
+            "{joined}"
+        );
         assert!(
             commands
                 .last()
@@ -1347,6 +1588,8 @@ mod tests {
         // rendered into the report.
         assert!(joined.contains("userid=homevault"));
         assert!(joined.contains("password=***"));
+        assert!(joined.contains("authentication=1"));
+        assert!(pos("authentication=1") < pos("demo_mode_write_protect=0"));
         assert!(!joined.contains("TwelveChars!"));
     }
 
@@ -1363,6 +1606,26 @@ mod tests {
     }
 
     #[test]
+    fn test_readonly_fileio_is_write_protected_on_every_mapping() {
+        let mut store = backstore(1, "data");
+        store.readonly = true;
+        let commands: Vec<String> = target_apply_commands(&target(), &[store], &[])
+            .iter()
+            .map(IscsiCommand::describe)
+            .collect();
+        let joined = commands.join("\n");
+        assert!(joined.contains("add_mapped_luns=false"), "{joined}");
+        assert!(
+            joined.contains("/acls/iqn.2026-11.local.client:laptop create 0 0 write_protect=1"),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains("/acls/iqn.2026-11.local.client:laptop create 0 0 write_protect=0"),
+            "{joined}"
+        );
+    }
+
+    #[test]
     fn test_teardown_names_exactly_one_iqn() {
         assert_eq!(
             target_teardown_command("iqn.2026-11.local.homevault:disk0").describe(),
@@ -1371,11 +1634,46 @@ mod tests {
     }
 
     #[test]
+    fn test_missing_targetcli_object_is_an_idempotent_teardown() {
+        assert!(is_missing_targetcli_object(
+            "`targetcli … delete guard-probe2` failed: No storage object named guard-probe2."
+        ));
+        assert!(is_missing_targetcli_object(
+            "`targetcli … delete iqn.…` failed: No such path /iscsi/iqn.…"
+        ));
+        assert!(is_missing_targetcli_object(
+            "`targetcli … delete iqn.…` failed: No such Target in configfs: /sys/kernel/config/target/iscsi/iqn.…"
+        ));
+        assert!(!is_missing_targetcli_object(
+            "`targetcli … delete data` failed: permission denied"
+        ));
+    }
+
+    #[test]
     fn test_module_commands_only_cover_the_missing_ones() {
         let commands = module_commands(&["target_core_mod".to_string()]);
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].describe(), "sudo modprobe target_core_mod");
         assert!(module_commands(&[]).is_empty());
+    }
+
+    #[test]
+    fn test_targetcli_creation_preferences_disable_auto_portal_and_enable() {
+        assert_eq!(
+            targetcli_preferences_command(false, false).describe(),
+            "sudo targetcli / set global auto_add_default_portal=false auto_enable_tpgt=false"
+        );
+        assert_eq!(
+            targetcli_preferences_command(true, true).describe(),
+            "sudo targetcli / set global auto_add_default_portal=true auto_enable_tpgt=true"
+        );
+        assert!(parse_targetcli_preference(
+            "auto_add_default_portal",
+            "auto_add_default_portal=true \n"
+        )
+        .unwrap());
+        assert!(!parse_targetcli_preference("auto_enable_tpgt", "auto_enable_tpgt=false").unwrap());
+        assert!(parse_targetcli_preference("auto_enable_tpgt", "unexpected").is_err());
     }
 
     #[test]

@@ -140,9 +140,12 @@ pub fn extract_command(archive: &Path, destination: &Path) -> Option<(&'static s
             archive.to_string_lossy().into_owned(),
             "-C".to_string(),
             destination.to_string_lossy().into_owned(),
-            // GNU tar refuses absolute member names and `..` by default; the
-            // flag makes the intent explicit in the argv a support log shows.
-            "--no-absolute-names".to_string(),
+            // Do NOT add `--no-absolute-names`: GNU tar 1.35 (the version the
+            // installer's archive group ships) does not know that option and
+            // exits 64, which made every `.tar*` extraction fail. GNU tar's
+            // *default* already strips a leading `/` and refuses a `..`
+            // member; `-P` is the switch that would allow them, so the argv
+            // stays without it.
         ],
     ))
 }
@@ -277,16 +280,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(program, "tar");
+        // GNU tar 1.35 rejects `--no-absolute-names` (it exits 64); plain
+        // `-xf` already strips a leading `/` and refuses `..` members. `-P`
+        // must never appear here.
         assert_eq!(
             args,
             vec![
                 "-xf",
                 "/srv/downloads/Show/ep12.tar.gz",
                 "-C",
-                "/srv/downloads/Show",
-                "--no-absolute-names"
+                "/srv/downloads/Show"
             ]
         );
+        assert!(!args
+            .iter()
+            .any(|arg| arg == "-P" || arg.contains("absolute")));
 
         assert!(extract_command(Path::new("/d/a.rar"), Path::new("/d")).is_none());
     }

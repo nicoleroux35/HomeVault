@@ -19,6 +19,7 @@
 //! Backup repository definitions (restic).
 
 use crate::restic::ResticRepo;
+use crate::storage::secret_box;
 use chrono::Utc;
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -33,14 +34,39 @@ impl ResticRepository {
         Self { pool }
     }
 
+    fn secret_scope(id: &str) -> String {
+        format!("restic-repo:{id}")
+    }
+
+    /// Upgrade rows written before repository passwords were sealed. This is
+    /// lazy and idempotent: the first read replaces the plaintext value, and a
+    /// failed seal is surfaced instead of silently continuing with a secret at
+    /// rest in clear text.
+    async fn seal_legacy_passwords(&self, rows: &[ResticRepoRow]) -> Result<(), sqlx::Error> {
+        for row in rows {
+            if secret_box::is_sealed(&row.password) {
+                continue;
+            }
+            let sealed = secret_box::seal(&Self::secret_scope(&row.id), &row.password)
+                .map_err(sqlx::Error::Protocol)?;
+            sqlx::query("UPDATE restic_repos SET password = ? WHERE id = ?")
+                .bind(sealed)
+                .bind(&row.id)
+                .execute(self.pool.as_ref())
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn list_all(&self) -> Result<Vec<ResticRepo>, sqlx::Error> {
         let rows = sqlx::query_as::<_, ResticRepoRow>(
             "SELECT id, name, repository, password, retention_policy_id, source_paths, exclude_patterns, tags, snapshot_source, snapshot_pool, snapshot_dataset, snapshot_create_before_backup, last_check_ok, last_check_at, last_check_error, created_at, updated_at FROM restic_repos ORDER BY name",
         )
         .fetch_all(self.pool.as_ref())
         .await?;
+        self.seal_legacy_passwords(&rows).await?;
 
-        Ok(rows.into_iter().map(|r| r.into_model()).collect())
+        rows.into_iter().map(|r| r.into_model()).collect()
     }
 
     pub async fn get_by_id(&self, id: &str) -> Result<Option<ResticRepo>, sqlx::Error> {
@@ -50,8 +76,12 @@ impl ResticRepository {
         .bind(id)
         .fetch_optional(self.pool.as_ref())
         .await?;
+        if let Some(row) = row.as_ref() {
+            self.seal_legacy_passwords(std::slice::from_ref(row))
+                .await?;
+        }
 
-        Ok(row.map(|r| r.into_model()))
+        row.map(|r| r.into_model()).transpose()
     }
 
     pub async fn get_by_name(&self, name: &str) -> Result<Option<ResticRepo>, sqlx::Error> {
@@ -61,8 +91,12 @@ impl ResticRepository {
         .bind(name)
         .fetch_optional(self.pool.as_ref())
         .await?;
+        if let Some(row) = row.as_ref() {
+            self.seal_legacy_passwords(std::slice::from_ref(row))
+                .await?;
+        }
 
-        Ok(row.map(|r| r.into_model()))
+        row.map(|r| r.into_model()).transpose()
     }
 
     /// Records the verdict of a scheduled `restic check` (FIAB-14). The Backup
@@ -108,6 +142,8 @@ impl ResticRepository {
         let now = Utc::now().to_rfc3339();
         let source_paths_json =
             serde_json::to_string(source_paths).unwrap_or_else(|_| "[]".to_string());
+        let sealed_password =
+            secret_box::seal(&Self::secret_scope(&id), password).map_err(sqlx::Error::Protocol)?;
 
         sqlx::query(
             "INSERT INTO restic_repos (id, name, repository, password, retention_policy_id, source_paths, exclude_patterns, tags, snapshot_source, snapshot_pool, snapshot_dataset, snapshot_create_before_backup, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -115,7 +151,7 @@ impl ResticRepository {
         .bind(&id)
         .bind(name)
         .bind(repository)
-        .bind(password)
+        .bind(sealed_password)
         .bind(retention_policy_id)
         .bind(&source_paths_json)
         .bind(exclude_patterns)
@@ -191,13 +227,15 @@ impl ResticRepository {
         let final_snap_before =
             snapshot_create_before_backup.unwrap_or(repo.snapshot_create_before_backup);
         let now = Utc::now().to_rfc3339();
+        let sealed_password = secret_box::seal(&Self::secret_scope(id), final_password)
+            .map_err(sqlx::Error::Protocol)?;
 
         sqlx::query(
             "UPDATE restic_repos SET name = ?, repository = ?, password = ?, retention_policy_id = ?, source_paths = ?, exclude_patterns = ?, tags = ?, snapshot_source = ?, snapshot_pool = ?, snapshot_dataset = ?, snapshot_create_before_backup = ?, updated_at = ? WHERE id = ?",
         )
         .bind(final_name)
         .bind(final_repository)
-        .bind(final_password)
+        .bind(sealed_password)
         .bind(final_retention_policy_id)
         .bind(&final_source_paths)
         .bind(final_exclude)
@@ -363,7 +401,13 @@ struct ResticRepoRow {
 }
 
 impl ResticRepoRow {
-    fn into_model(self) -> ResticRepo {
+    fn into_model(self) -> Result<ResticRepo, sqlx::Error> {
+        let password = if secret_box::is_sealed(&self.password) {
+            secret_box::open(&ResticRepository::secret_scope(&self.id), &self.password)
+                .map_err(sqlx::Error::Protocol)?
+        } else {
+            self.password.clone()
+        };
         let source_paths: Vec<String> =
             serde_json::from_str(&self.source_paths).unwrap_or_default();
 
@@ -373,11 +417,11 @@ impl ResticRepoRow {
                 .unwrap_or_else(|_| Utc::now())
         };
 
-        ResticRepo {
+        Ok(ResticRepo {
             id: self.id,
             name: self.name,
             repository: self.repository,
-            password: self.password,
+            password,
             retention_policy_id: self.retention_policy_id,
             source_paths,
             exclude_patterns: self.exclude_patterns,
@@ -391,7 +435,7 @@ impl ResticRepoRow {
             last_check_error: self.last_check_error,
             created_at: parse_dt(&self.created_at),
             updated_at: parse_dt(&self.updated_at),
-        }
+        })
     }
 }
 

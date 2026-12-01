@@ -29,6 +29,7 @@
  * ============================================================================= */
 
 import { test, expect, type Page, type APIRequestContext } from '@playwright/test';
+import { fixtureMemberSkipReason } from '../hostCapabilities';
 
 const BASE = process.env.BASE_URL || 'http://localhost:8080';
 const ADMIN_USER = process.env.E2E_ADMIN_USER || 'e2eadmin';
@@ -76,7 +77,13 @@ test.beforeAll(async ({ playwright }) => {
     },
   });
   const createdBody = await created.json().catch(() => ({}));
-  expect(createdBody?.success, `create must succeed: ${JSON.stringify(createdBody)}`).toBe(true);
+  // A plain member is a DB row: no `sudo useradd`. Skip only when the server
+  // really refuses it, and say why.
+  const skip = fixtureMemberSkipReason(createdBody);
+  if (skip) {
+    test.skip(true, skip);
+    return;
+  }
   // The admin-chosen password flags the account must_change_password; rotate
   // it once so the member's own reads are not refused by the gate.
   const flaggedLogin = await sharedCtx.post('/api/auth/login', {

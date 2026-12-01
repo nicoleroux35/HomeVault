@@ -119,11 +119,27 @@ pub async fn run_job(state: &Arc<AppState>, job: &ReplicationJob) -> Result<RunO
             Ok(outcome)
         }
         Err(e) => {
-            // A failed run keeps the old `next_run_at` — retried next tick.
-            repo.record_run(job.id, false, &e, None, job.next_run_at.as_deref())
+            // A failed run waits for the next normal interval. Keeping the old
+            // (already-due) `next_run_at` made the 60-second schedule poll retry
+            // for ever and emit a fresh notification every minute; the three
+            // in-run attempts above already cover transient failures.
+            let next = next_run_at(job, Utc::now()).map(|at| at.to_rfc3339());
+            repo.record_run(job.id, false, &e, None, next.as_deref())
                 .await
                 .ok();
             crate::events::log_event(format!("Replication job '{}' failed: {}", job.name, e));
+            // A replication failure is a broken off-site copy: it must be
+            // visible in the notification center, not only in the journal.
+            crate::notification_engine::notify(
+                state,
+                "backup.replication",
+                &format!("Replication: {}", job.name),
+                &format!("Replication job '{}' failed: {e}", job.name),
+                "error",
+                "backup",
+                "replication_scheduler",
+            )
+            .await;
             Err(e)
         }
     }
@@ -275,13 +291,32 @@ async fn run_job_inner(job: &ReplicationJob) -> Result<RunOutcome, String> {
     let base = replication::choose_base(job_id, recorded.as_deref(), &source_list);
 
     // 2. Create this run's source snapshot.
+    //
+    // ZFS snapshots the named dataset (`tank/data@…`). Btrfs has no dataset
+    // names: `btrfs subvolume snapshot` needs a real path, and `btrfs send`
+    // additionally refuses a read-write subvolume. So the Btrfs branch resolves
+    // the job's stored label/subvolume to its mount path and creates a
+    // **read-only** snapshot (`-r`) — the generic `create_snapshot` would pass
+    // the label as a path and produce a writable snapshot, failing both ways.
+    let backend_for_create = backend;
     let create = tokio::task::spawn_blocking({
         let pool = pool.clone();
         let dataset = job.source_dataset.clone();
         let name = snapshot.clone();
-        move || {
-            SnapshotService::create_snapshot(&pool, &name, Some(&dataset), false)
-                .map_err(|e| e.to_string())
+        move || -> Result<(), String> {
+            match backend_for_create {
+                ReplicationBackend::Zfs => {
+                    SnapshotService::create_snapshot(&pool, &name, Some(&dataset), false)
+                        .map_err(|e| e.to_string())
+                }
+                ReplicationBackend::Btrfs => {
+                    let source = SnapshotService::btrfs_source_subvolume(&pool, &dataset)
+                        .map_err(|e| e.to_string())?;
+                    SnapshotService::create_btrfs_readonly_snapshot(&pool, &source, &name)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+            }
         }
     })
     .await
@@ -338,10 +373,10 @@ async fn run_job_inner(job: &ReplicationJob) -> Result<RunOutcome, String> {
         return Err(format!("the transfer failed after 3 attempts: {e}"));
     }
 
-    // 3b. Prove the destination: a readable checksum property (ZFS) or a
-    // present subvolume (Btrfs). A transfer that cannot be read back is not a
-    // backup yet.
-    if let Some(verify) = replication::destination_verify_command(job) {
+    // 3b. Prove the destination holds the exact snapshot just sent: an exact
+    // `dataset@snapshot` listing (ZFS) or the received subvolume (Btrfs). A
+    // readable destination root alone is not proof that the receive succeeded.
+    if let Some(verify) = replication::destination_verify_command(job, &snapshot) {
         let verified = tokio::task::spawn_blocking(move || {
             replication::run_stage(&verify, replication::REPLICATION_QUERY_TIMEOUT)
         })

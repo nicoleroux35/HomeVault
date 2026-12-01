@@ -164,6 +164,33 @@ fn test_parse_lsblk_json_removable_device() {
 }
 
 #[test]
+fn test_parse_lsblk_json_accepts_native_boolean_and_number() {
+    // Real `lsblk -nbo … -J` output uses JSON booleans and numbers.
+    let json = r#"{
+        "blockdevices": [{
+            "name": "sdc",
+            "size": 268435456,
+            "rm": true,
+            "type": "disk",
+            "children": [{
+                "name": "sdc1",
+                "uuid": "E187-DEAC",
+                "label": "HVUSB",
+                "size": 267386880,
+                "mountpoint": "/media/nicolas/HVUSB",
+                "rm": true,
+                "type": "part"
+            }]
+        }]
+    }"#;
+    let devices = UsbCopyService::parse_lsblk_json(json).unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].device, "/dev/sdc1");
+    assert_eq!(devices[0].size, 267_386_880);
+    assert!(devices[0].mounted);
+}
+
+#[test]
 fn test_parse_lsblk_json_ignores_non_removable() {
     let json = r#"{
         "blockdevices": [

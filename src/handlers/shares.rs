@@ -357,7 +357,18 @@ pub async fn handle_share_definition_create(
                 })
                 .await;
             }
-            return ResponseHelper::json_error(format!("Failed to create share: {e}"));
+            {
+                let raw = e.to_string();
+                let message = format!(
+                    "Failed to create share: {}",
+                    crate::utils::process::describe_failure(&raw)
+                );
+                return if crate::utils::process::is_privilege_failure(&raw) {
+                    ResponseHelper::json_unavailable(message)
+                } else {
+                    ResponseHelper::json_error(message)
+                };
+            }
         }
         created.push(kind.clone());
     }
@@ -607,7 +618,7 @@ pub async fn handle_share_get(
     .await
     {
         Ok(share) => ResponseHelper::json_success(share),
-        Err(e) => ResponseHelper::json_error(format!("Share not found: {}", e)),
+        Err(e) => ResponseHelper::json_error(e.to_string()),
     }
 }
 
@@ -720,7 +731,18 @@ pub async fn handle_share_create(
             }
             ResponseHelper::json_success("Share created successfully".to_string())
         }
-        Err(e) => ResponseHelper::json_error(format!("Failed to create share: {}", e)),
+        Err(e) => {
+            let raw = e.to_string();
+            let message = format!(
+                "Failed to create share: {}",
+                crate::utils::process::describe_failure(&raw)
+            );
+            if crate::utils::process::is_privilege_failure(&raw) {
+                ResponseHelper::json_unavailable(message)
+            } else {
+                ResponseHelper::json_error(message)
+            }
+        }
     }
 }
 

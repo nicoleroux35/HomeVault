@@ -232,7 +232,13 @@ test.describe('1 — Page load', () => {
 test.describe('2 — Form fields', () => {
   test('2.1 — the "Add device" modal exposes a required name field', async ({ page }) => {
     await gotoVpn(page, adminTokens);
-    const addBtn = win(page).locator('[data-testid="vpn-btn"]', { hasText: /New WireGuard|new_wireguard/i });
+    const addBtn = win(page).locator('[data-testid="vpn-btn"]', {
+      // The WireGuard "add" button is the device one: `vpn.new_wireguard`
+      // ("Add device" / "Ajouter un appareil"). It shipped as
+      // "New WireGuard", and a guard pinned to that old wording made every
+      // test below skip itself silently on a host where WireGuard works.
+      hasText: /Add device|Ajouter un appareil|new_wireguard/i,
+    });
     if ((await addBtn.count()) === 0) test.skip(true, 'WireGuard not available on this host');
     await addBtn.first().click();
     await expect(page.locator('#wg-peer-name')).toHaveAttribute('type', 'text');
@@ -323,7 +329,13 @@ test.describe('4 — All user interactions', () => {
 
   test('4.2 — the Add-device modal opens and Cancel closes it', async ({ page }) => {
     await gotoVpn(page, adminTokens);
-    const addBtn = win(page).locator('[data-testid="vpn-btn"]', { hasText: /New WireGuard|new_wireguard/i });
+    const addBtn = win(page).locator('[data-testid="vpn-btn"]', {
+      // The WireGuard "add" button is the device one: `vpn.new_wireguard`
+      // ("Add device" / "Ajouter un appareil"). It shipped as
+      // "New WireGuard", and a guard pinned to that old wording made every
+      // test below skip itself silently on a host where WireGuard works.
+      hasText: /Add device|Ajouter un appareil|new_wireguard/i,
+    });
     if ((await addBtn.count()) === 0) test.skip(true, 'WireGuard not available on this host');
     await addBtn.first().click();
     await expect(page.locator('#wg-peer-name')).toBeVisible();
@@ -333,10 +345,16 @@ test.describe('4 — All user interactions', () => {
 
   test('4.3 — Create device stays disabled until a name is typed', async ({ page }) => {
     await gotoVpn(page, adminTokens);
-    const addBtn = win(page).locator('[data-testid="vpn-btn"]', { hasText: /New WireGuard|new_wireguard/i });
+    const addBtn = win(page).locator('[data-testid="vpn-btn"]', {
+      // The WireGuard "add" button is the device one: `vpn.new_wireguard`
+      // ("Add device" / "Ajouter un appareil"). It shipped as
+      // "New WireGuard", and a guard pinned to that old wording made every
+      // test below skip itself silently on a host where WireGuard works.
+      hasText: /Add device|Ajouter un appareil|new_wireguard/i,
+    });
     if ((await addBtn.count()) === 0) test.skip(true, 'WireGuard not available on this host');
     await addBtn.first().click();
-    const createBtn = page.locator('button', { hasText: /Create Device|create_device/i });
+    const createBtn = page.locator('[data-testid="vpn-create-device-btn"]');
     await expect(createBtn).toBeDisabled();
     await page.locator('#wg-peer-name').fill('e2e-temp-name');
     await expect(createBtn).toBeEnabled();
@@ -369,7 +387,13 @@ test.describe('4 — All user interactions', () => {
 test.describe('5 — Submission flows', () => {
   test('5.1 — Create device with an empty name does not fire a request', async ({ page }) => {
     await gotoVpn(page, adminTokens);
-    const addBtn = win(page).locator('[data-testid="vpn-btn"]', { hasText: /New WireGuard|new_wireguard/i });
+    const addBtn = win(page).locator('[data-testid="vpn-btn"]', {
+      // The WireGuard "add" button is the device one: `vpn.new_wireguard`
+      // ("Add device" / "Ajouter un appareil"). It shipped as
+      // "New WireGuard", and a guard pinned to that old wording made every
+      // test below skip itself silently on a host where WireGuard works.
+      hasText: /Add device|Ajouter un appareil|new_wireguard/i,
+    });
     if ((await addBtn.count()) === 0) test.skip(true, 'WireGuard not available on this host');
     await addBtn.first().click();
     let requestFired = false;
@@ -378,7 +402,7 @@ test.describe('5 — Submission flows', () => {
     });
     // The button is disabled for an empty name — force-clicking (if it were
     // enabled) is not attempted; this only confirms the guard holds.
-    const createBtn = page.locator('button', { hasText: /Create Device|create_device/i });
+    const createBtn = page.locator('[data-testid="vpn-create-device-btn"]');
     await expect(createBtn).toBeDisabled();
     await page.waitForTimeout(300);
     expect(requestFired).toBe(false);
@@ -417,7 +441,7 @@ test.describe('6 — Navigation', () => {
   test('6.2 — switching tabs preserves the window (no reload)', async ({ page }) => {
     await gotoVpn(page, adminTokens);
     const openvpnTab = page.getByRole('tab', { name: /OpenVPN/ });
-    const wgTab = page.getByRole('tab', { name: /WireGuard/ });
+    const wgTab = page.getByRole('tab', { name: /^WireGuard(?! client)/ });
     if ((await openvpnTab.count()) === 0 || (await wgTab.count()) === 0) {
       test.skip(true, 'both WireGuard and OpenVPN tabs are required');
     }
@@ -468,7 +492,13 @@ test.describe('8 — Accessibility', () => {
 
   test('8.2 — the Add-device field has an associated label', async ({ page }) => {
     await gotoVpn(page, adminTokens);
-    const addBtn = win(page).locator('[data-testid="vpn-btn"]', { hasText: /New WireGuard|new_wireguard/i });
+    const addBtn = win(page).locator('[data-testid="vpn-btn"]', {
+      // The WireGuard "add" button is the device one: `vpn.new_wireguard`
+      // ("Add device" / "Ajouter un appareil"). It shipped as
+      // "New WireGuard", and a guard pinned to that old wording made every
+      // test below skip itself silently on a host where WireGuard works.
+      hasText: /Add device|Ajouter un appareil|new_wireguard/i,
+    });
     if ((await addBtn.count()) === 0) test.skip(true, 'WireGuard not available on this host');
     await addBtn.first().click();
     await expect(page.locator('label[for="wg-peer-name"]')).toBeVisible();
@@ -594,7 +624,13 @@ test.describe('10 — Security', () => {
     page,
   }) => {
     await gotoVpn(page, adminTokens);
-    const addBtn = win(page).locator('[data-testid="vpn-btn"]', { hasText: /New WireGuard|new_wireguard/i });
+    const addBtn = win(page).locator('[data-testid="vpn-btn"]', {
+      // The WireGuard "add" button is the device one: `vpn.new_wireguard`
+      // ("Add device" / "Ajouter un appareil"). It shipped as
+      // "New WireGuard", and a guard pinned to that old wording made every
+      // test below skip itself silently on a host where WireGuard works.
+      hasText: /Add device|Ajouter un appareil|new_wireguard/i,
+    });
     if ((await addBtn.count()) === 0) test.skip(true, 'WireGuard not available on this host');
     await addBtn.first().click();
     const payload = '<img src=x onerror="window.__vpnXss=true">';
@@ -614,24 +650,53 @@ test.describe('11 — Keyboard', () => {
     page,
   }) => {
     await gotoVpn(page, adminTokens);
-    const addBtn = win(page).locator('[data-testid="vpn-btn"]', { hasText: /New WireGuard|new_wireguard/i });
+    const addBtn = win(page).locator('[data-testid="vpn-btn"]', {
+      // The WireGuard "add" button is the device one: `vpn.new_wireguard`
+      // ("Add device" / "Ajouter un appareil"). It shipped as
+      // "New WireGuard", and a guard pinned to that old wording made every
+      // test below skip itself silently on a host where WireGuard works.
+      hasText: /Add device|Ajouter un appareil|new_wireguard/i,
+    });
     if ((await addBtn.count()) === 0) test.skip(true, 'WireGuard not available on this host');
     await addBtn.first().click();
     let requestFired = false;
     page.on('request', (req) => {
       if (req.url().includes('/api/vpn/wireguard/peers') && req.method() === 'POST') requestFired = true;
     });
-    await page.locator('#wg-peer-name').fill(`e2e-kbd-${Date.now().toString(36)}`);
+    const peerName = `e2e-kbd-${Date.now().toString(36)}`;
+    await page.locator('#wg-peer-name').fill(peerName);
     await page.locator('#wg-peer-name').press('Enter');
     await page.waitForTimeout(1_000);
     expect(requestFired).toBe(true);
     // Whatever the real outcome (host may lack sudo), close whatever is open.
     await page.keyboard.press('Escape').catch(() => {});
+
+    // Clean up after the test: the name is unique, so the created peer is
+    // found by name and revoked. A test that leaves real devices behind turns
+    // every later run's peer list into a growing pile (the suite had leaked
+    // `e2e-kbd-*` devices on this host).
+    const listRes = await page.request.get('/api/vpn/wireguard/peers', {
+      headers: { 'x-session-token': adminTokens.token, 'x-csrf-token': adminTokens.csrf },
+    });
+    const listed = await listRes.json().catch(() => ({}));
+    const peer = (listed?.data?.peers ?? []).find((p: { name?: string }) => p.name === peerName);
+    if (peer?.id) {
+      const del = await page.request.delete(`/api/vpn/wireguard/peers/${peer.id}`, {
+        headers: { 'x-session-token': adminTokens.token, 'x-csrf-token': adminTokens.csrf },
+      });
+      expect(del.status()).toBe(200);
+    }
   });
 
   test('11.2 — Escape closes the Add-device modal', async ({ page }) => {
     await gotoVpn(page, adminTokens);
-    const addBtn = win(page).locator('[data-testid="vpn-btn"]', { hasText: /New WireGuard|new_wireguard/i });
+    const addBtn = win(page).locator('[data-testid="vpn-btn"]', {
+      // The WireGuard "add" button is the device one: `vpn.new_wireguard`
+      // ("Add device" / "Ajouter un appareil"). It shipped as
+      // "New WireGuard", and a guard pinned to that old wording made every
+      // test below skip itself silently on a host where WireGuard works.
+      hasText: /Add device|Ajouter un appareil|new_wireguard/i,
+    });
     if ((await addBtn.count()) === 0) test.skip(true, 'WireGuard not available on this host');
     await addBtn.first().click();
     await expect(page.locator('#wg-peer-name')).toBeVisible();
@@ -650,7 +715,7 @@ test.describe('12 — Console & network', () => {
     page.on('pageerror', (e) => errors.push(e.message));
     await gotoVpn(page, adminTokens);
     const openvpnTab = page.getByRole('tab', { name: /OpenVPN/ });
-    const wgTab = page.getByRole('tab', { name: /WireGuard/ });
+    const wgTab = page.getByRole('tab', { name: /^WireGuard(?! client)/ });
     if ((await openvpnTab.count()) > 0 && (await wgTab.count()) > 0) {
       await openvpnTab.click();
       await wgTab.click();
@@ -658,7 +723,7 @@ test.describe('12 — Console & network', () => {
     expect(errors).toEqual([]);
   });
 
-  test('12.2 — no failed (4xx/5xx) requests during a normal page load', async ({ page }) => {
+  test('12.2 — a normal page load has no unexplained failures', async ({ page }) => {
     const failed: string[] = [];
     page.on('response', (res) => {
       if (res.status() >= 400 && res.url().includes('/api/')) {
@@ -666,7 +731,16 @@ test.describe('12 — Console & network', () => {
       }
     });
     await gotoVpn(page, adminTokens);
-    expect(failed).toEqual([]);
+
+    // `GET /api/vpn/wireguard/server` provisions the server on first call and
+    // answers `503` (a named capability refusal) when the service account has
+    // no sudoers grant — the documented answer, and exactly what the screen's
+    // status card explains. A `500` there was the bug this assertion caught
+    // (fixed 2026-11-29); a `503` is the host saying what it cannot do.
+    const unexplained = failed.filter(
+      (line) => !/^503 .*\/api\/vpn\/wireguard\/server$/.test(line),
+    );
+    expect(unexplained).toEqual([]);
   });
 });
 
@@ -705,6 +779,12 @@ test.describe('13 — Real device lifecycle (best-effort, always cleaned up)', (
       );
     }
     peerId = createStatus.id ?? null;
+
+    // The device was created through the API, not from this window: reopen
+    // the app the way a person does so the new peer is listed (the screen
+    // revalidates on focus and on a 30 s poll, so a fresh open is the
+    // deterministic path).
+    await gotoVpn(page, adminTokens);
 
     try {
       await expect(win(page).locator('[data-testid="vpn-card-name"]', { hasText: name })).toBeVisible({
@@ -758,6 +838,9 @@ test.describe('13 — Real device lifecycle (best-effort, always cleaned up)', (
     }
 
     try {
+      // Same as 13.1: the connection record was written through the API, so
+      // reopen the app to list it (revalidation is on focus + a 30 s poll).
+      await gotoVpn(page, adminTokens);
       const openvpnTab = page.getByRole('tab', { name: /OpenVPN/ });
       if ((await openvpnTab.count()) === 0) {
         test.skip(true, 'OpenVPN is not available on this host');
@@ -791,7 +874,13 @@ test.describe('14 — Edge cases & memory regression', () => {
     page,
   }) => {
     await gotoVpn(page, adminTokens);
-    const addBtn = win(page).locator('[data-testid="vpn-btn"]', { hasText: /New WireGuard|new_wireguard/i });
+    const addBtn = win(page).locator('[data-testid="vpn-btn"]', {
+      // The WireGuard "add" button is the device one: `vpn.new_wireguard`
+      // ("Add device" / "Ajouter un appareil"). It shipped as
+      // "New WireGuard", and a guard pinned to that old wording made every
+      // test below skip itself silently on a host where WireGuard works.
+      hasText: /Add device|Ajouter un appareil|new_wireguard/i,
+    });
     if ((await addBtn.count()) === 0) test.skip(true, 'WireGuard not available on this host');
     await addBtn.first().click();
     await page.locator('#wg-peer-name').fill("配列-🔧-John's iPhone");
@@ -801,7 +890,13 @@ test.describe('14 — Edge cases & memory regression', () => {
 
   test('14.2 — a very long device name does not break layout', async ({ page }) => {
     await gotoVpn(page, adminTokens);
-    const addBtn = win(page).locator('[data-testid="vpn-btn"]', { hasText: /New WireGuard|new_wireguard/i });
+    const addBtn = win(page).locator('[data-testid="vpn-btn"]', {
+      // The WireGuard "add" button is the device one: `vpn.new_wireguard`
+      // ("Add device" / "Ajouter un appareil"). It shipped as
+      // "New WireGuard", and a guard pinned to that old wording made every
+      // test below skip itself silently on a host where WireGuard works.
+      hasText: /Add device|Ajouter un appareil|new_wireguard/i,
+    });
     if ((await addBtn.count()) === 0) test.skip(true, 'WireGuard not available on this host');
     await addBtn.first().click();
     await page.locator('#wg-peer-name').fill('a'.repeat(300));
@@ -815,7 +910,7 @@ test.describe('14 — Edge cases & memory regression', () => {
   test('14.3 — rapidly switching tabs does not crash the page', async ({ page }) => {
     await gotoVpn(page, adminTokens);
     const openvpnTab = page.getByRole('tab', { name: /OpenVPN/ });
-    const wgTab = page.getByRole('tab', { name: /WireGuard/ });
+    const wgTab = page.getByRole('tab', { name: /^WireGuard(?! client)/ });
     if ((await openvpnTab.count()) === 0) test.skip(true, 'only one/no tab available');
     // The WireGuard tab only exists when wireguard-tools is installed (the
     // screen hides a protocol it cannot run), so a host without `wg` has
@@ -842,7 +937,13 @@ test.describe('14 — Edge cases & memory regression', () => {
     page,
   }) => {
     await gotoVpn(page, adminTokens);
-    const addBtn = win(page).locator('[data-testid="vpn-btn"]', { hasText: /New WireGuard|new_wireguard/i });
+    const addBtn = win(page).locator('[data-testid="vpn-btn"]', {
+      // The WireGuard "add" button is the device one: `vpn.new_wireguard`
+      // ("Add device" / "Ajouter un appareil"). It shipped as
+      // "New WireGuard", and a guard pinned to that old wording made every
+      // test below skip itself silently on a host where WireGuard works.
+      hasText: /Add device|Ajouter un appareil|new_wireguard/i,
+    });
     if ((await addBtn.count()) === 0) test.skip(true, 'WireGuard not available on this host');
     const before = await getHeapMB(page).catch(() => 0);
     for (let i = 0; i < 5; i++) {

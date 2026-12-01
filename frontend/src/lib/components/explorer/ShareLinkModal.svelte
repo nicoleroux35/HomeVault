@@ -287,7 +287,7 @@
       </div>
       <div class="mt-3 flex items-center gap-3 flex-wrap">
         {#if qrDataUrl && qrUrl === fileLink.share_path}
-          <img data-testid="share-link-qr" src={qrDataUrl} alt="QR" class="w-[120px] h-[120px] rounded-lg bg-white p-1.5" />
+          <img data-testid="share-link-qr" src={qrDataUrl} alt={$t('explorer.share_link_qr_alt')} class="w-[120px] h-[120px] rounded-lg bg-white p-1.5" />
         {/if}
         <div class="flex-1 min-w-0">
           <p class="m-0 text-xs text-[var(--hv-shell-text-2)] mb-1">{$t('explorer.share_link_url')}</p>

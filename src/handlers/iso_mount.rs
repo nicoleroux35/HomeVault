@@ -297,6 +297,10 @@ fn attach(iso_root: &Path, image: &Path) -> Result<iso_mount::IsoMount, String> 
         return Err("Refusing to mount outside the ISO directory".to_string());
     }
 
+    // The mount point lives under `{DATA_DIRECTORY}/iso`, a directory the
+    // installer hands to the service account in both deployment modes (root
+    // in the default mode, `homevault` under `HV_SERVICE_USER=homevault`), so
+    // the service creates it directly. Only `mount` itself needs root.
     std::fs::create_dir_all(&mount_point)
         .map_err(|e| format!("Cannot create {}: {e}", mount_point.display()))?;
 

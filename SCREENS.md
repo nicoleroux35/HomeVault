@@ -516,12 +516,12 @@ a failed mount detaches its loop device.
 ### Share list
 - List: name, path, type (SMB/NFS/FTP/WebDAV/SFTP), enabled status, comment
 - Size quota per share: a ceiling on one shared folder, enforced by the filesystem that holds it (ZFS `refquota`, a Btrfs subvolume's qgroup, an XFS project quota) so network clients are bound too; shown as a used-of-quota bar with the percentage, set in GB, cleared with one button, and explained instead of offered when the filesystem cannot enforce one. The Explorer also refuses an upload or copy that would cross it
-- Share creation: name, path, type, comment
+- Share creation: name, path, protocol(s), comment; missing required fields are explained in the dialog without sending a request
 
 ### Configuration tabs (7: the share list + 5 protocols + Rsync)
 - **Shares** — CRUD, service start/stop, status badges
 - **SMB** — workgroup, security mode (*User*, *Share* or *Active Directory/ADS* with realm + idmap range), protocol minimum (SMB2/SMB3; NT1 refused), guest access, **SMB Multichannel** toggle (off by default), **Windows network discovery** (WS-Discovery via `wsdd2`, on by default, discovery only — the card says when `wsdd2` is not installed), **durable handles**, **transport encryption** (`off`/`desired`/`required`), **server signing** (`off`/`desired`/`mandatory`), **strict sync**, **AIO read/write size**, `use sendfile`, three oplock levels, advanced options, per-share recycle bin toggle (files deleted over the network are kept and shown in the Explorer's Trash), and per-share **Time Machine** (`vfs_fruit`, with an optional maximum size in GB; the share is advertised over Bonjour `_adisk._tcp` so macOS lists it without typing an address — AFP is not used)
-- **NFS** — networks (one client clause per line), default access, version (Auto or 3/4/4.1/4.2), root squash, **Kerberos security** (`sys`/`krb5`/`krb5i`/`krb5p`), custom options; the values are applied to `/etc/exports` on save, not merely persisted
+- **NFS** — networks (one client clause per line), default access, version (Auto or 3/4/4.1/4.2), root squash, **Kerberos security** (`sys`/`krb5`/`krb5i`/`krb5p`), custom options; networks/access/squash/options are applied to `/etc/exports`, while the version is applied to `[nfsd]` in `/etc/nfs.conf` on save, not merely persisted
 - **FTP** — port, passive ports, max clients, TLS, anonymous, chroot, welcome message, and an optional account whitelist (`/etc/vsftpd.user_list`)
 - **WebDAV** — port, path prefix, SSL, auth, compression, locking, allowed methods
 - **SFTP** — port, list of beneficiaries (user + shares + key state), user addition, public key addition, jail rebuild
@@ -831,14 +831,17 @@ creation, not at run time.
 - Five chart cards: CPU, memory, load average, network throughput and max
   temperature
 - Range toggle group: 1 h / 24 h / 7 d
-- **History retention** select (8 / 30 / 90 days; admin-only write, 1–365
-  accepted by the API)
+- **History retention** select (8 / 30 / 90 days) on an administrator's
+  session; a non-admin sees the stored value as read-only text, because the
+  write is admin-only (1–365 accepted by the API)
 - Empty state when the collector has not stored a sample yet
 
 **Invariants:** the charts are read-only (`require_auth`, same class as
 Dashboard) and samples come from the one-minute collector only; the single
 write path is the admin retention setting. Empty buckets render a gap, never a
-flat line at zero.
+flat line at zero. A chart ceiling is a floor, not a cap: load above 4.0 and
+temperature above 100 °C raise the axis instead of being clipped, and the
+network card draws rx and tx on one shared scale so their heights compare.
 
 ---
 
@@ -850,11 +853,14 @@ flat line at zero.
 - **Secrets are shown exactly once**, on creation or rotation: repository address, token, repository password, plus a copy-paste `restic init` block
 - Quota per tenant in GB (empty = unlimited); over quota the computer's access is revoked until the quota is raised
 - Rotate a token (asks first — the old token stops working immediately), check integrity now, optional daily check
+- **Backups kept from removed computers**: every repository folder no live tenant owns is listed with its measured size, and one can be purged — behind a confirmation that names the folder and the space it frees — to reclaim the space or reuse the name
 - Warnings when the programs the role needs (`rest-server`, `restic`) are missing
 
 **Invariants:** every repository is append-only and private to its tenant, so a
 compromised source cannot prune the history it depends on; no read ever returns
-a token or a password; mutations are admin-only.
+a token or a password; mutations are admin-only; deleting a tenant keeps its
+data by default, and a kept folder is purgeable only while no live tenant owns
+that name, always confined to the repository root.
 
 ---
 
@@ -1045,11 +1051,13 @@ appends one `usb_copy` row to the Explorer transfer history.
   parity overhead
 - Disk/available summary at the top; filtering by minimum redundancy
 
-**Invariants:** reading needs a session, `apply` is admin-only; every layout id
-is stable (`raid0`, `raid1`, `raid5`, `raid6`, `raid10`, `raid1_spare`,
-`single`); RAID 0 and RAID 5 are never offered together; safety outweighs raw
-capacity in the ranking; in-use disks are excluded; **creating the array is not
-implemented** — `apply` answers `501` and the dialog says so before the click.
+**Invariants:** reading needs a session, `apply` is admin-only and destructive;
+every layout id is stable (`raid0`, `raid1`, `raid5`, `raid6`, `raid10`,
+`raid1_spare`, `single`); RAID 0 and RAID 5 are never offered together; safety
+outweighs raw capacity in the ranking; in-use disks are excluded; **apply
+creates the array** through the same `handle_raid_create` path as Storage →
+Create, after a second click that names the erase, and refuses a single-disk
+layout.
 
 **Guides:** [guides/guided-redundancy.md](./guides/guided-redundancy.md)
 

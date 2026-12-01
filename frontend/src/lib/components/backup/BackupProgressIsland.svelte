@@ -18,12 +18,28 @@
      ======================================================================== -->
 <script lang="ts">
   import { trackedJobs, dismissJob } from '$lib/stores/backupJobs.svelte';
-  import { t } from '$lib/stores/i18n';
+  import { api } from '$lib/services/api';
+  import { notifyError } from '$lib/utils/notify';
+  import { t, translate } from '$lib/stores/i18n';
+  import { localizeProgressMessage } from '$lib/utils/progressMessages';
   import { IconCheck, IconLoader, IconX, IconAlertCircle } from '$lib/icons/lucide';
 
   /** Floating persistent island for backup/restore progress. Lives outside the
    *  Backup window so a long run stays visible while doing something else. */
   let jobs = $derived(trackedJobs());
+  let cancelling = $state<Record<string, boolean>>({});
+
+  async function cancel(jobId: string) {
+    cancelling[jobId] = true;
+    try {
+      const response = await api.cancelJob(jobId);
+      if (!response.success) notifyError(response);
+    } catch {
+      notifyError({ message: translate('common.action_failed') });
+    } finally {
+      cancelling[jobId] = false;
+    }
+  }
 </script>
 
 {#if jobs.length > 0}
@@ -40,14 +56,22 @@
           {/if}
           <div class="min-w-0 flex-1">
             <p class="m-0 truncate text-c-sm font-medium text-[var(--hv-shell-text-strong)]">{job.label}</p>
-            <p class="m-0 truncate text-c-xs text-[var(--hv-shell-text-2)]">{job.message}</p>
+            <p class="m-0 truncate text-c-xs text-[var(--hv-shell-text-2)]">{localizeProgressMessage(job.message)}</p>
             {#if job.state === 'running'}
               <div class="mt-1 h-1.5 overflow-hidden rounded-full bg-[var(--hv-shell-border-soft)]" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(job.progress)}>
                 <div class="h-full rounded-full bg-[var(--hv-primary)] transition-all" style="width: {job.progress}%"></div>
               </div>
             {/if}
           </div>
-          {#if job.state !== 'running'}
+          {#if job.state === 'running'}
+            <button
+              class="grid h-8 w-8 flex-none place-items-center rounded-lg border-none bg-transparent text-[var(--hv-shell-text-2)] cursor-pointer hover:bg-[var(--hv-error-bg)] hover:text-[var(--hv-error)] disabled:cursor-wait hv-ic"
+              onclick={() => cancel(job.jobId)}
+              disabled={cancelling[job.jobId] === true}
+              aria-label={$t('common.cancel')}
+              data-testid="backup-progress-cancel"
+            ><IconX size={14} /></button>
+          {:else}
             <button class="grid h-8 w-8 flex-none place-items-center rounded-lg border-none bg-transparent text-[var(--hv-shell-text-2)] cursor-pointer hover:bg-[var(--hv-subtle-hover)] hv-ic" onclick={() => dismissJob(job.jobId)} aria-label={$t('common.close')}><IconX size={14} /></button>
           {/if}
         </div>

@@ -28,11 +28,11 @@
   import PasskeysCard from '$lib/components/account/PasskeysCard.svelte';
   import RescueEmailCard from '$lib/components/account/RescueEmailCard.svelte';
   import { createConfirmState } from '$lib/utils/confirmDialog.svelte';
+  import { onAppVisible } from '$lib/utils/autoRevalidate';
+  import { formatDate as fmtDate, formatDateTime as fmtDateTime } from '$lib/utils/datetime';
   import { cn } from '$lib/utils.js';
   import type { User as UserType } from '$lib/types/api';
   import { IconUser as UserIcon, IconKey, IconShieldCheckered, IconShieldOff, IconRefresh, IconDeviceDesktop, IconDeviceMobile, IconLogout, IconHistory } from '$lib/icons/lucide';
-
-  const LOCALE_MAP: Record<string, string> = { en: 'en-US', fr: 'fr-FR', de: 'de-DE', es: 'es-ES' };
 
   let user: UserType | null = null;
   let loading = true;
@@ -76,10 +76,20 @@
     'transition-colors placeholder:text-[var(--hv-shell-text-3)] focus:border-[var(--hv-primary)] ' +
     'disabled:text-[var(--hv-shell-text-2)] disabled:opacity-80 disabled:cursor-not-allowed';
 
-  onMount(async () => {
-    await load();
+  onMount(() => {
+    // `loadHistory()` reads the caller's own username, so it runs after the
+    // profile resolves (the sessions list needs no profile).
+    void load().then(() => loadHistory());
     loadSessions();
-    loadHistory();
+
+    // No manual "Refresh" button (CLAUDE.md, 2026-09-08): the session list and
+    // the sign-in history revalidate when the window regains attention. The
+    // profile form is deliberately left alone — reloading it would overwrite
+    // whatever the person was typing.
+    return onAppVisible(() => {
+      loadSessions();
+      loadHistory();
+    });
   });
 
   async function load(silent = false) {
@@ -94,8 +104,7 @@
   }
 
   function formatDate(s: string): string {
-    if (!s) return '—';
-    return new Date(s).toLocaleDateString(LOCALE_MAP[$languageStore] || 'en-US', { day: 'numeric', month: 'short', year: 'numeric' });
+    return fmtDate(s, $languageStore);
   }
 
   function generateSeed(): string {
@@ -114,7 +123,9 @@
     avatarRegenerating = true;
     const seed = generateSeed();
     const res = await api.updateMyAvatar(seed);
-    if (res.success && res.data) {
+    if (!res.success) {
+      profileError = res.message || res.error || translate('account.avatar_failed');
+    } else if (res.data) {
       user.avatar_seed = res.data.seed || seed;
       user.avatar_url = res.data.avatar_url || user.avatar_url;
       authStore.set({
@@ -176,7 +187,16 @@
       window.history.pushState({}, '', '/login');
       window.dispatchEvent(new PopStateEvent('popstate'));
     } else {
-      passwordErrors = { current: res.message || res.error || translate('common.error') };
+      const raw = res.message || res.error || '';
+      // The API answers in English; name the two refusals a person can act on
+      // in their own language instead of printing the server text.
+      passwordErrors = {
+        current: /current password is incorrect/i.test(raw)
+          ? translate('account.current_password_wrong')
+          : /was used recently/i.test(raw)
+            ? translate('account.password_reused')
+            : raw || translate('common.error'),
+      };
     }
   }
 
@@ -363,14 +383,7 @@
   }
 
   function formatDateTime(s: string): string {
-    if (!s) return '—';
-    return new Date(s).toLocaleString(LOCALE_MAP[$languageStore] || 'en-US', {
-      day: 'numeric',
-      month: 'short',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
+    return fmtDateTime(s, $languageStore);
   }
 
   // Each SectionCard renders its own icon + label header via `titleSnippet`.
@@ -419,7 +432,7 @@
             class={cn(
               'flex-none inline-flex items-center gap-1.5 h-7 px-3 rounded-full text-c-xs font-bold tracking-wide border transition-colors @max-[560px]:order-3',
               user.two_fa_enabled
-                ? 'bg-[var(--hv-primary-light)] border-[var(--hv-primary)]/40 text-[var(--hv-primary)]'
+                ? 'bg-[var(--hv-primary-light)] border-[var(--hv-primary)]/40 text-[var(--hv-primary-700)]'
                 : 'bg-[var(--hv-shell-fill)] border-[var(--hv-shell-border)] text-[var(--hv-shell-text-2)]',
             )}
           >
@@ -559,7 +572,7 @@
             </div>
           {:else}
             <div data-testid="account-toggle-row" class="flex items-center gap-3 px-3 py-3 rounded-xl bg-[var(--hv-shell-border-soft)] border border-[var(--hv-shell-border)]">
-              <span data-testid="account-status-ico" class:on={user.two_fa_enabled} class={cn('flex-none grid place-items-center w-11 h-11 rounded-lg transition-colors', user.two_fa_enabled ? 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]' : 'bg-[var(--hv-shell-border)] text-[var(--hv-shell-text-2)]')}>
+              <span data-testid="account-status-ico" class:on={user.two_fa_enabled} class={cn('flex-none grid place-items-center w-11 h-11 rounded-lg transition-colors', user.two_fa_enabled ? 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]' : 'bg-[var(--hv-shell-border)] text-[var(--hv-shell-text-2)]')}>
                 {#if user.two_fa_enabled}<IconShieldCheckered size={20} strokeWidth={1.8} />{:else}<IconShieldOff size={20} strokeWidth={1.8} />{/if}
               </span>
               <div class="min-w-0">
@@ -605,7 +618,7 @@
                   <div class="flex-1 min-w-0">
                     <div class="flex items-center gap-2 flex-wrap">
                       <strong class="font-[family-name:var(--hv-font-mono)] text-sm text-[var(--hv-shell-text-strong)]">{s.ip_address}</strong>
-                      {#if s.is_current}<span data-testid="session-current" class="flex-none inline-flex items-center h-7 px-2 rounded-full text-c-xs font-bold bg-[var(--hv-primary-light)] text-[var(--hv-primary)]">{$t('account.this_device')}</span>{/if}
+                      {#if s.is_current}<span data-testid="session-current" class="flex-none inline-flex items-center h-7 px-2 rounded-full text-c-xs font-bold bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]">{$t('account.this_device')}</span>{/if}
                     </div>
                     <small class="block text-xs text-[var(--hv-shell-text)] mt-0.5">
                       {$t('account.signed_in')}: {formatDateTime(s.created_at)} — {$t('account.expires')}: {formatDateTime(s.expires_at)}
@@ -630,7 +643,6 @@
           {/if}
 
           <div class="flex flex-wrap gap-2.5 mt-4">
-            <Button variant="ghost" onclick={loadSessions} disabled={sessionsLoading}>{$t('common.refresh')}</Button>
             <Button variant="danger" onclick={revokeAllOtherSessions} disabled={sessionsBusy || sessions.length <= 1}>
               {$t('account.revoke_all_others')}
             </Button>

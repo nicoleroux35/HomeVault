@@ -84,7 +84,7 @@ impl BackupTenantRepository {
             "INSERT INTO backup_tenants \
              (name, auth_hash, token_hash, repo_password_sealed, repo_path, quota_bytes, \
               verify_enabled, created_by, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
         )
         .bind(name)
         .bind(auth_hash)
@@ -102,25 +102,22 @@ impl BackupTenantRepository {
             .ok_or(DbError::NotFound)
     }
 
-    /// Rotate a tenant's credentials (a new token and a new repository
-    /// password). Existing backups stay readable with the new password only
-    /// because restic re-encrypts nothing — rotating the repository password
-    /// therefore also means the source must re-init, which the API documents.
+    /// Rotate only the HTTP access token. The repository encryption password
+    /// is deliberately preserved: changing it without running `restic key
+    /// passwd` would make every existing snapshot unreadable.
     pub async fn set_credentials(
         &self,
         id: i64,
         auth_hash: &str,
         token_hash: &str,
-        repo_password_sealed: &str,
     ) -> Result<BackupTenant, DbError> {
         let now = Utc::now().to_rfc3339();
         let result = sqlx::query(
-            "UPDATE backup_tenants SET auth_hash = ?, token_hash = ?, repo_password_sealed = ?, \
+            "UPDATE backup_tenants SET auth_hash = ?, token_hash = ?, \
              updated_at = ? WHERE id = ?",
         )
         .bind(auth_hash)
         .bind(token_hash)
-        .bind(repo_password_sealed)
         .bind(&now)
         .bind(id)
         .execute(self.pool.as_ref())
@@ -179,16 +176,27 @@ impl BackupTenantRepository {
         success: bool,
         message: &str,
     ) -> Result<(), DbError> {
-        sqlx::query(
-            "UPDATE backup_tenants SET last_verified_at = ?, last_verify_status = ?, \
-             last_verify_error = ? WHERE id = ?",
-        )
-        .bind(Utc::now().to_rfc3339())
-        .bind(if success { "success" } else { "failed" })
-        .bind(if success { None } else { Some(message) })
-        .bind(id)
-        .execute(self.pool.as_ref())
-        .await?;
+        if success {
+            sqlx::query(
+                "UPDATE backup_tenants SET last_verified_at = ?, last_verify_status = 'success', \
+                 last_verify_error = NULL WHERE id = ?",
+            )
+            .bind(Utc::now().to_rfc3339())
+            .bind(id)
+            .execute(self.pool.as_ref())
+            .await?;
+        } else {
+            // A failed attempt is visible, but it must not suppress the next
+            // retry or overwrite the timestamp of the last successful proof.
+            sqlx::query(
+                "UPDATE backup_tenants SET last_verify_status = 'failed', \
+                 last_verify_error = ? WHERE id = ?",
+            )
+            .bind(message)
+            .bind(id)
+            .execute(self.pool.as_ref())
+            .await?;
+        }
         Ok(())
     }
 

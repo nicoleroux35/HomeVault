@@ -39,7 +39,7 @@
     success: 'bg-[var(--hv-success-light)] text-[var(--hv-success-text)]',
     warning: 'bg-[var(--hv-warning-light)] text-[var(--hv-warning-text)]',
     error: 'bg-[var(--hv-error-light)] text-[var(--hv-error-text)]',
-    info: 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]',
+    info: 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]',
   };
 
   interface Props {
@@ -89,7 +89,7 @@
 {#if onClick}
   <button class={baseClass()} type="button" data-testid={testId} onclick={onClick}>
     {#if iconSnippet || icon}
-      <span class={cn('hv-stat-icon grid place-items-center w-8 h-8 rounded-[9px] flex-none', tileClass)}>
+      <span class={cn('hv-stat-icon grid place-items-center w-8 h-8 rounded-badge flex-none', tileClass)}>
         {#if iconSnippet}
           {@render iconSnippet()}
         {:else}
@@ -114,7 +114,7 @@
 {:else}
   <div class={baseClass()} data-testid={testId}>
     {#if iconSnippet || icon}
-      <span class={cn('hv-stat-icon grid place-items-center w-8 h-8 rounded-[9px] flex-none', tileClass)}>
+      <span class={cn('hv-stat-icon grid place-items-center w-8 h-8 rounded-badge flex-none', tileClass)}>
         {#if iconSnippet}
           {@render iconSnippet()}
         {:else}

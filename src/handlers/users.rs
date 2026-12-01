@@ -28,6 +28,7 @@
 //! Admin user-management endpoints (with self-service for one's own
 //! profile, password and home folder).
 
+use crate::auth::service::AuthError;
 use crate::groups::{run_group_op, GroupService};
 use crate::handlers::admin_guard::{require_account_manager, require_admin, require_auth};
 use crate::handlers::{users_models::*, AppState};
@@ -320,6 +321,13 @@ pub async fn handle_user_create(
         Err(e) => return ResponseHelper::json_error(format!("Failed to validate groups: {}", e)),
     };
 
+    // Did the account exist on the host *before* this create? `create_user`
+    // provisions a bare Linux account when host sync is on, so this has to be
+    // read first: afterwards it is always true and the home-folder rollback
+    // below would leave the freshly created account orphaned.
+    let linux_account_preexisting =
+        crate::host_accounts::HostAccountService::exists(&req.username).await;
+
     // Create user in DB
     match state
         .auth
@@ -353,6 +361,17 @@ pub async fn handle_user_create(
             let username_for_groups = req.username.clone();
             let groups_for_user = requested_groups.clone();
             if let Err(e) = run_group_op("assign groups", move || {
+                // Group membership is a *host* fact, so the account needs a
+                // Linux identity first. `create_user` only provisions one when
+                // host sync is on (`HV_HOST_SYNC=1`, the systemd unit) — on a
+                // bare process `usermod` then answered "user does not exist"
+                // and this loop logged it while the endpoint still reported the
+                // account as created, with no group. The Groups endpoints
+                // already provision on demand (`ensure_linux_user`); do the
+                // same here, once, before any membership call.
+                if !groups_for_user.is_empty() {
+                    GroupService::ensure_linux_user(&username_for_groups)?;
+                }
                 for group_name in &groups_for_user {
                     if GroupService::is_admin_group(group_name) {
                         continue;
@@ -385,7 +404,12 @@ pub async fn handle_user_create(
                 let _ = state.db.sync_admin_user_to_group(&req.username).await;
             }
 
-            // Handle home folder if requested
+            // Handle home folder if requested. The admin asked for it, so a
+            // failure is a refusal, not a log line: the old code warned and
+            // still answered "User created successfully" over an account with
+            // no home folder (and, on a host without host-account sync, no
+            // Linux account either). The row is rolled back so the name stays
+            // free for a corrected retry.
             if req.home_enabled {
                 match super::user_homes::apply_home_folder(
                     &state,
@@ -407,6 +431,19 @@ pub async fn handle_user_create(
                             req.username,
                             e
                         );
+                        let _ = state.auth.delete_user(&req.username).await;
+                        // Roll the host half back too: `create_user` provisioned
+                        // a bare Linux account (HV_HOST_SYNC) that would
+                        // otherwise be orphaned by the refused create.
+                        if !linux_account_preexisting {
+                            let _ = crate::host_accounts::HostAccountService::delete_account(
+                                &req.username,
+                            )
+                            .await;
+                        }
+                        return ResponseHelper::json_error(format!(
+                            "The user was not created: the home folder could not be set up: {e}"
+                        ));
                     }
                 }
             }
@@ -472,6 +509,11 @@ pub async fn handle_user_update(
         .await
     {
         Ok(_) => ResponseHelper::json_success("User updated successfully".to_string()),
+        // A field rule, not a failure of the update: name it as the sentence
+        // the form shows, without the `Failed to update user:` prefix.
+        Err(AuthError::InvalidEmail) => {
+            ResponseHelper::json_error("Enter a valid e-mail address".to_string())
+        }
         Err(e) => ResponseHelper::json_error(format!("Failed to update user: {}", e)),
     }
 }
@@ -492,12 +534,16 @@ pub async fn handle_user_update_full(
     }
 
     // Update user profile
-    if let Err(e) = state
+    match state
         .auth
         .update_user(&username, req.fullname.clone(), req.email.clone())
         .await
     {
-        return ResponseHelper::json_error(format!("Failed to update user: {}", e));
+        Ok(_) => {}
+        Err(AuthError::InvalidEmail) => {
+            return ResponseHelper::json_error("Enter a valid e-mail address".to_string())
+        }
+        Err(e) => return ResponseHelper::json_error(format!("Failed to update user: {}", e)),
     }
 
     if let Some(sz) = req.home_size_bytes {
@@ -845,14 +891,15 @@ pub async fn handle_user_update_password(
         return ResponseHelper::json_error(message.to_string());
     }
 
-    let current_password = if caller_is_admin || manager_reset {
+    // A *self* change always proves the current password — administrators
+    // included: a stolen session token alone must not be enough to take the
+    // account over, and the Account form asks for the current password in
+    // every case, so accepting a wrong one was both a hole and a lie. Only a
+    // reset of *someone else* (already gated by the access check above) is
+    // exempt, because the caller cannot know that secret.
+    let current_password = if caller != username {
         None
     } else {
-        // Self-service change by a non-admin: a stolen session token
-        // alone must not be enough to permanently take over the
-        // account, so the current password is mandatory here (unlike
-        // an admin resetting someone else's password, which stays
-        // exempt above).
         match req.current_password.as_deref() {
             Some(pwd) if !pwd.is_empty() => Some(pwd),
             _ => return ResponseHelper::json_error("Current password is required".to_string()),
@@ -892,6 +939,14 @@ pub async fn handle_user_update_password(
             }
             ResponseHelper::json_success("Password updated successfully".to_string())
         }
+        // Name the two refusals a person can act on instead of the internal
+        // `Display` text ("Invalid password", "Password was used recently").
+        Err(crate::auth::service::AuthError::InvalidPassword) => {
+            ResponseHelper::json_error("The current password is incorrect".to_string())
+        }
+        Err(crate::auth::service::AuthError::PasswordReused) => ResponseHelper::json_error(
+            "That password was used recently — choose one you have never used here".to_string(),
+        ),
         Err(e) => ResponseHelper::json_error(format!("Failed to update password: {}", e)),
     }
 }

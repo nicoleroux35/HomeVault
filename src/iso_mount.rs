@@ -309,11 +309,19 @@ pub fn losetup_detach_args(device: &str) -> Vec<String> {
 /// an ISO that happens to hold a writable filesystem lets a browse operation
 /// mutate the source archive. `nosuid`/`nodev` keep a crafted image from
 /// introducing a setuid binary or a device node into the appliance's namespace.
+///
+/// **No `loop` option here.** The image is already attached to a loop device by
+/// [`losetup_attach_args`], so the device passed to `mount` is that loop node.
+/// Adding `-o loop` makes the kernel wrap the already-attached device in a
+/// *second* loop device, which consumes two entries of the kernel's fixed loop
+/// pool (`max_loop` is 8 on a stock kernel) for every image: verified live,
+/// four concurrent ISOs cost eight loop nodes. The mount itself is the same
+/// filesystem either way, so the option bought nothing and halved capacity.
 pub fn mount_args(device: &str, mount_point: &Path) -> Vec<String> {
     vec![
         "mount".to_string(),
         "-o".to_string(),
-        "loop,ro,nosuid,nodev".to_string(),
+        "ro,nosuid,nodev".to_string(),
         device.to_string(),
         mount_point.to_string_lossy().to_string(),
     ]
@@ -579,13 +587,28 @@ mod tests {
     fn mount_is_read_only_nosuid_and_nodev() {
         let args = mount_args("/dev/loop3", Path::new("/var/lib/homevault/iso/x"));
         let opts = &args[2];
-        for required in ["ro", "nosuid", "nodev", "loop"] {
+        for required in ["ro", "nosuid", "nodev"] {
             assert!(opts.contains(required), "{opts} must carry {required}");
         }
+        // The device is already a loop node: a second `loop` option would wrap
+        // it again and burn a second entry of the kernel's fixed loop pool.
+        assert!(
+            !opts.split(',').any(|opt| opt == "loop"),
+            "{opts} must not re-wrap the attached loop device"
+        );
         assert!(
             !opts.contains("rw"),
             "a writable mount must never be produced"
         );
+    }
+
+    /// The device passed to `mount` must be the one `losetup` just printed, so
+    /// the caller can unmount and detach exactly what it attached.
+    #[test]
+    fn mount_targets_the_device_losetup_reported() {
+        let args = mount_args("/dev/loop7", Path::new("/var/lib/homevault/iso/x"));
+        assert_eq!(args[3], "/dev/loop7");
+        assert_eq!(args[4], "/var/lib/homevault/iso/x");
     }
 
     #[test]

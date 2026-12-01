@@ -339,10 +339,17 @@ async fn test_search_rejects_an_empty_query_with_an_error_not_an_empty_result() 
 
 #[tokio::test]
 async fn test_search_without_an_embedding_backend_reports_an_error() {
-    // Ollama is not running under `cargo test`: the handler must answer
-    // `success:false` with a reason, never `success:true` with zero results
-    // (the old behaviour that made a broken index look empty).
+    // The handler must answer `success:false` with a reason, never
+    // `success:true` with zero results (the old behaviour that made a broken
+    // index look empty).
+    //
+    // This test used to *assume* no Ollama was running under `cargo test`. Once
+    // the host actually had the assistant installed, the embedding succeeded
+    // and the test failed **because the product worked**. Point the daemon at
+    // an unreachable port instead, so the offline path is proved on any
+    // machine (port 1 is never Ollama).
     let (state, _tmp, _g) = setup_state().await;
+    std::env::set_var("HOMEVAULT_OLLAMA_URL", "http://127.0.0.1:1");
     create_test_user(&state, "admin1", "Password123!", 2).await;
     let mut router = rag_router(state);
     let token = login(&mut router, "admin1", "Password123!").await;
@@ -355,6 +362,7 @@ async fn test_search_without_an_embedding_backend_reports_an_error() {
         Some(json!({"query": "how do I create a raid"})),
     )
     .await;
+    std::env::remove_var("HOMEVAULT_OLLAMA_URL");
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["success"], false);
     assert!(!err_text(&body).is_empty(), "an error must explain itself");

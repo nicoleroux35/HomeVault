@@ -33,6 +33,7 @@
   import WindowHeader from '$lib/components/desktop/WindowHeader.svelte';
   import { t, translate, languageStore } from '$lib/stores/i18n';
   import { transferDetailLine } from '$lib/utils/transferFormat';
+  import { isGoneFailure } from '$lib/utils/listingFailure';
   import { explorerShareIntent } from '$lib/stores/explorerShareIntent';
   import { explorerIntent } from '$lib/stores/explorerIntent';
   import { get } from 'svelte/store';
@@ -126,8 +127,14 @@
   let newFolderName = $state('');
   let renameName = $state('');
   let renameTarget = $state<FileEntry | null>(null);
-  let chmodMode = $state('755');
+  let chmodMode = $state('');
   let chmodTarget = $state<FileEntry | null>(null);
+  /** Reading the real mode is an API call; the Apply button stays disabled
+   *  until it answers, so a dialog can never submit a guessed octal value. */
+  let chmodLoading = $state(false);
+  /** Inline refusal inside the chmod dialog (the name dialogs compute theirs
+   *  live from the field, so a disabled button always explains itself). */
+  let chmodError = $state('');
   let previewContent = $state<{ name: string; content: string; is_truncated: boolean; size_bytes: number; mime_type: string; path: string; previewable: boolean } | null>(null);
   let uploading = $state(false);
   let uploadProgress = $state(0);
@@ -305,7 +312,10 @@
     if (r.success && r.data) {
       instantCopyMode = r.data.mode === 'off' ? 'off' : 'auto';
       instantCopyMounts = Array.isArray(r.data.mounts) ? r.data.mounts : instantCopyMounts;
-      dlg.notify(translate('explorer.instant_copy_saved'));
+      // A saved policy is visible, but must not block the radio group with a
+      // modal alert: the user may want to compare both choices in one visit.
+      // Like tag creation and other non-destructive repeats, use a toast.
+      notifySuccess('explorer.instant_copy_saved');
     } else {
       // Roll the control back so what the screen shows is what is stored.
       instantCopyMode = previous;
@@ -603,7 +613,12 @@
     try {
       const r = await api.getExplorerRecents();
       if (r.success && Array.isArray(r.data)) {
-        recents = r.data.map((e: any) => ({ path: e.path, label: e.label || e.path.split('/').filter(Boolean).pop() || e.path }));
+        // `available` is the server's own verdict: a folder can be renamed,
+        // trashed or live on an ejected disk, and offering a dead link lands
+        // the user on "Path not found" (seen live 2026-11-22).
+        recents = r.data
+          .filter((e: any) => e.available !== false)
+          .map((e: any) => ({ path: e.path, label: e.label || e.path.split('/').filter(Boolean).pop() || e.path }));
       }
     } catch {
       recents = [];
@@ -686,6 +701,8 @@
   let showNetwork = $state(false);
   let neighbours = $state<Neighbour[]>([]);
   let networkLoading = $state(false);
+  /** Which discovery helpers exist on the host (`smbtree`, `avahi-browse`). */
+  let networkTools = $state<{ smbtree: boolean; avahi: boolean } | null>(null);
 
   async function openNetwork() {
     showNetwork = true;
@@ -694,11 +711,14 @@
       const r = await api.getNetworkDiscovery();
       if (r.success && r.data && Array.isArray(r.data.neighbours)) {
         neighbours = r.data.neighbours;
+        networkTools = r.data.tools ?? null;
       } else {
         neighbours = [];
+        networkTools = null;
       }
     } catch {
       neighbours = [];
+      networkTools = null;
     } finally {
       networkLoading = false;
     }
@@ -838,11 +858,22 @@
     dragPaths = [];
     if (strategy === null) return;
     let moved = 0;
+    let refused = 0;
+    let firstReason = '';
     for (const src of paths) {
       const name = src.split('/').filter(Boolean).pop() || src;
       if (src === joinPath(destDir, name)) continue; // dropped onto its own folder
       const r = await api.moveItem(src, joinPath(destDir, name), strategy);
       if (r.success) moved++;
+      else {
+        refused++;
+        if (!firstReason) firstReason = r.message || r.error || '';
+      }
+    }
+    if (refused > 0) {
+      // A drag-and-drop that silently moved nothing is the worst feedback:
+      // the row stays where it was and the person assumes the click missed.
+      notifyError({ success: false, message: firstReason }, 'explorer.move_failed');
     }
     if (moved > 0) {
       selected = new Set();
@@ -964,6 +995,15 @@
         const paths = new Set(result.data.entries.map((e: FileEntry) => e.path));
         const next = new Set([...selected].filter((p) => paths.has(p)));
         if (next.size !== selected.size) selected = next;
+      } else if (isGoneFailure(result.error || result.message || '', pathNotFoundMarker())) {
+        // The folder went away while it was open (deleted or renamed from
+        // another session, or its disk was ejected). Keeping the old listing
+        // showed "This folder is empty" forever, with no way to understand
+        // why; a background refresh may stay silent on a *transient* failure,
+        // never on a folder that no longer exists (2026-11-22).
+        listing = null;
+        resetPaging();
+        error = listingErrorMessage(result.error || result.message || '');
       }
     } catch {
       /* ignore transient errors on a background refresh */
@@ -1011,6 +1051,20 @@
     }
   }
 
+  /** The sentence a failed listing shows: a permission refusal has its own
+   *  wording, everything else is the (already localised, see `api.ts`) server
+   *  message, with a generic fallback. */
+  function listingErrorMessage(raw: string): string {
+    if (/permission denied|os error 13/i.test(raw)) return translate('explorer.error_permission');
+    return raw || translate('explorer.load_failed');
+  }
+
+  /** This locale's "Path not found: " prefix, rebuilt from the catalogue key so
+   *  `isGoneFailure` recognises the sentence `api.ts` already translated. */
+  function pathNotFoundMarker(): string {
+    return translate('explorer.path_not_found', { path: '\u0000' }).split('\u0000')[0];
+  }
+
   async function loadDirectory(path: string) {
     const seq = ++loadSeq;
     currentPath = path;
@@ -1038,11 +1092,21 @@
         // Reconnect the real-time watcher for the new directory
         connectWatcher(path);
       } else {
-        error = result.error || result.message || translate('explorer.load_failed');
+        const raw = result.error || result.message || '';
+        // Drop the previous listing: keeping it left the footer showing the
+        // last folder's "20 foders · 2.0 GB" under an error for the new one.
+        listing = null;
+        resetPaging();
+        error = listingErrorMessage(raw);
       }
     } catch (e: any) {
       if (seq !== loadSeq) return;
-      error = translate('explorer.error_prefix', { error: String(e?.message || e) });
+      listing = null;
+      resetPaging();
+      const raw = String(e?.message || e);
+      error = /permission denied|os error 13/i.test(raw)
+        ? translate('explorer.error_permission')
+        : translate('explorer.error_prefix', { error: raw });
     }
     if (seq === loadSeq) {
       loading = false;
@@ -1166,9 +1230,10 @@
 
   async function handleMkdir() {
     if (blockedInSnapshot() || blockedByReadOnly()) return;
-    if (!newFolderName.trim()) {
-      return;
-    }
+    // The button is disabled while the name is invalid; this is the belt for
+    // the Enter key, and it stays silent only because the rule is already on
+    // screen next to the field.
+    if (validateEntryName(newFolderName)) return;
     const fullPath = joinPath(currentPath, newFolderName.trim());
     const result = await api.mkdir(fullPath);
     if (result.success) {
@@ -1189,7 +1254,8 @@
 
   async function handleRename() {
     if (blockedInSnapshot() || blockedByReadOnly()) return;
-    if (!renameTarget || !renameName.trim()) return;
+    if (!renameTarget) return;
+    if (validateEntryName(renameName)) return;
     const newPath = joinPath(parentPath(renameTarget.path), renameName.trim());
     const result = await api.renameItem(renameTarget.path, newPath);
     if (result.success) {
@@ -1343,19 +1409,43 @@
     extractTarget = null;
   }
 
-  function openPermissions(entry: FileEntry) {
-    if (blockedInSnapshot()) return;
-    chmodTarget = entry;
-    chmodMode = entry.permissions ? parseOctalFromRwx(entry.permissions).toString(8).padStart(3, '0') : '755';
-    showPermissions = true;
+  /**
+   * Why this entry name is refused, or the empty string when it is fine.
+   *
+   * A file manager's "New folder" and "Rename" take a *name*, not a path: a
+   * typed `/` used to become a path separator (2026-11-22 — "mauvais/nom"
+   * silently created a two-level tree, and the rename failed with a raw
+   * "IO error: No such file or directory"). `.`/`..` are refused for the same
+   * reason, and a control character would produce an unlistable entry.
+   */
+  function validateEntryName(name: string): string {
+    const trimmed = name.trim();
+    if (!trimmed) return translate('explorer.name_required');
+    if (trimmed === '.' || trimmed === '..') return translate('explorer.name_dot');
+    if (/[/\\]/.test(trimmed)) return translate('explorer.name_separator');
+    // eslint-disable-next-line no-control-regex
+    if (/[\u0000-\u001f]/.test(trimmed)) return translate('explorer.name_control');
+    if (new TextEncoder().encode(trimmed).length > 255) return translate('explorer.name_too_long');
+    return '';
   }
 
-  function parseOctalFromRwx(rwx: string): number {
-    let m = 0;
-    if (rwx[0] === 'r') m += 4;
-    if (rwx[1] === 'w') m += 2;
-    if (rwx[2] === 'x') m += 1;
-    return m;
+  async function openPermissions(entry: FileEntry) {
+    if (blockedInSnapshot()) return;
+    chmodTarget = entry;
+    chmodMode = '';
+    chmodError = '';
+    chmodLoading = true;
+    showPermissions = true;
+    // The real mode, never one rebuilt from the listing's `rw-` summary: that
+    // summary is the owner triad only, so a 0664 file used to be offered as
+    // `006` — and applying it removed the owner's own read/write.
+    const r = await api.getPermissions(entry.path);
+    chmodLoading = false;
+    if (r.success && r.data?.mode) {
+      chmodMode = String(r.data.mode);
+    } else {
+      chmodError = r.message || r.error || translate('explorer.permission_failed');
+    }
   }
 
   async function handleChmod() {
@@ -1366,8 +1456,11 @@
     }
     if (!chmodTarget) return;
     if (!/^[0-7]{3,4}$/.test(chmodMode)) {
+      // A refused action is never silent: the dialog stays open with the rule.
+      chmodError = translate('explorer.mode_invalid');
       return;
     }
+    chmodError = '';
     const result = await api.setPermissions(chmodTarget.path, chmodMode);
     if (result.success) {
       showPermissions = false;
@@ -2099,7 +2192,7 @@
     <!-- Page-level actions live in the file toolbar, never in the window
          header bar (which is icon + title + window controls only). -->
     {#if !snapshotMode}
-      <Button onclick={() => showNewFolder = true} disabled={!canModify}>
+      <Button onclick={() => { newFolderName = ''; showNewFolder = true; }} disabled={!canModify}>
         <IconFolderPlus size={16} />
         <span>{$t('explorer.new_folder')}</span>
       </Button>
@@ -2121,7 +2214,7 @@
       {#if searchResults !== null}
         <span class="text-c-xs text-[var(--hv-shell-text-2)]">{$t('explorer.search_results_count', { count: String(searchResults.length) })}</span>
       {/if}
-      <button data-testid="explorer-fuzzy-toggle" class={cn(toolbarBtn, fuzzySearch && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]')} class:active={fuzzySearch} aria-pressed={fuzzySearch} onclick={() => { fuzzySearch = !fuzzySearch; if (searchQuery.trim()) runSearch(searchQuery.trim()); }} title={$t('explorer.fuzzy_search')} aria-label={$t('explorer.fuzzy_search')}><span class="text-sm font-bold" aria-hidden="true">≈</span></button>
+      <button data-testid="explorer-fuzzy-toggle" class={cn(toolbarBtn, fuzzySearch && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]')} class:active={fuzzySearch} aria-pressed={fuzzySearch} onclick={() => { fuzzySearch = !fuzzySearch; if (searchQuery.trim()) runSearch(searchQuery.trim()); }} title={$t('explorer.fuzzy_search')} aria-label={$t('explorer.fuzzy_search')}><span class="text-sm font-bold" aria-hidden="true">≈</span></button>
       <button
         data-testid="explorer-transfers-btn"
         class={cn(toolbarBtn, 'relative')}
@@ -2139,8 +2232,8 @@
         {/if}
       </button>
       <div data-testid="explorer-view-toggle" class="flex gap-0.5">
-        <button class={cn(toolbarBtn, view === 'list' && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]')} class:active={view === 'list'} data-testid="explorer-view-list" onclick={() => view = 'list'} title={$t('explorer.view_list')}><IconList size={16} /></button>
-        <button class={cn(toolbarBtn, view === 'grid' && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]')} class:active={view === 'grid'} data-testid="explorer-view-grid" onclick={() => view = 'grid'} title={$t('explorer.view_grid')}><IconLayoutGrid size={16} /></button>
+        <button class={cn(toolbarBtn, view === 'list' && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]')} class:active={view === 'list'} data-testid="explorer-view-list" onclick={() => view = 'list'} title={$t('explorer.view_list')}><IconList size={16} /></button>
+        <button class={cn(toolbarBtn, view === 'grid' && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]')} class:active={view === 'grid'} data-testid="explorer-view-grid" onclick={() => view = 'grid'} title={$t('explorer.view_grid')}><IconLayoutGrid size={16} /></button>
       </div>
       {#if selected.size > 0}
         <span class="text-c-xs text-[var(--hv-shell-text-2)]">{$t('explorer.selected_count', { count: String(selected.size) })}</span>
@@ -2156,7 +2249,7 @@
   </div>
 
   {#if snapshotMode}
-    <div class="flex items-center gap-2 px-4 py-2 bg-[var(--hv-primary-light)] border-b border-[var(--hv-primary)]/30 text-sm text-[var(--hv-primary)]">
+    <div class="flex items-center gap-2 px-4 py-2 bg-[var(--hv-primary-light)] border-b border-[var(--hv-primary)]/30 text-sm text-[var(--hv-primary-700)]">
       <IconHistory size={16} />
       <span>{$t('explorer.snapshot_readonly')}</span>
       <Button variant="ghost" onclick={exitSnapshot} class="ml-auto"><IconArrowBackUp size={14} /> {$t('explorer.snapshot_exit')}</Button>
@@ -2300,7 +2393,7 @@
           {#each visibleEntries as entry, vi (entry.path)}
             <div data-testid="explorer-file-row" data-path={entry.path} draggable="true" ondragstart={(e) => onRowDragStart(e, entry)} ondragend={endInternalDrag} ondragover={entry.is_directory ? onFolderDragOver : undefined} ondrop={entry.is_directory ? (e) => onFolderDrop(e, entry.path) : undefined} class:selected={selected.has(entry.path)} class="grid grid-cols-[minmax(0,1fr)_auto_auto_auto_auto] items-center gap-3 px-3 py-2 border-b border-[var(--hv-shell-border-soft)] cursor-pointer hover:bg-[var(--hv-subtle-hover)]" onclick={(e) => handleRowClick(entry, sortedEntries.indexOf(entry), e)} onkeydown={(e) => activateOnEnterOrSpace(e, () => navigateToEntry(entry))} role="button" tabindex="0" aria-label={entry.name}>
               <span class="flex items-center gap-3 min-w-0">
-                <span class="grid place-items-center w-7 h-7 rounded-[9px] bg-[var(--hv-shell-card)] flex-none">
+                <span class="grid place-items-center w-7 h-7 rounded-badge bg-[var(--hv-shell-card)] flex-none">
                   <Icon name={getFileIcon(entry)} size={16} className={entry.is_directory ? 'folder-icon' : ''} class="text-[var(--hv-shell-text-2)]" />
                 </span>
                 <span class="text-c-base text-[var(--hv-shell-text-strong)] truncate">{entry.name}</span>
@@ -2336,7 +2429,7 @@
             </div>
           {/each}
           {#if sortedEntries.length === 0}
-            <div data-testid="explorer-state-message" class={stateMessage}><IconFolderOpen size={40} /><p class="m-0">{$t('explorer.empty_folder')}</p></div>
+            <div data-testid="explorer-state-message" class={stateMessage}><IconFolderOpen size={40} /><p class="m-0">{searchResults !== null ? $t('explorer.search_no_results', { query: searchQuery }) : $t('explorer.empty_folder')}</p></div>
           {/if}
           {#if visibleLimit < sortedEntries.length}
             <div bind:this={sentinelEl} class="flex justify-center py-3">
@@ -2359,7 +2452,7 @@
             </button>
           {/each}
           {#if sortedEntries.length === 0}
-            <div data-testid="explorer-state-message" class={stateMessage}><IconFolderOpen size={40} /><p class="m-0">{$t('explorer.empty_folder')}</p></div>
+            <div data-testid="explorer-state-message" class={stateMessage}><IconFolderOpen size={40} /><p class="m-0">{searchResults !== null ? $t('explorer.search_no_results', { query: searchQuery }) : $t('explorer.empty_folder')}</p></div>
           {/if}
           {#if visibleLimit < sortedEntries.length}
             <div bind:this={sentinelEl} class="flex justify-center py-3 [grid-column:1/-1]">
@@ -2384,19 +2477,17 @@
       {/if}
     {/if}
   {/snippet}
-  <ConfirmDialog
-    {dlg}
-    onconfirm={() => dlg.settle(true)}
-    oncancel={() => dlg.settle(false)}
-  />
 </PageLayout><!-- New folder modal -->
 <Modal open={showNewFolder} title={$t('explorer.new_folder')} size="sm" onclose={() => { showNewFolder = false; newFolderName = ''; }}>
   <p class="m-0 mb-2 text-xs text-[var(--hv-shell-text-2)]">{$t('explorer.in_folder', { path: currentPath })}</p>
   <input type="text" class="w-full h-11 px-3 border border-[var(--hv-shell-border-strong)] rounded-lg bg-[var(--hv-shell-border-soft)] text-sm outline-none focus:border-[var(--hv-primary)]" data-testid="explorer-new-folder-input" bind:value={newFolderName} placeholder={$t('explorer.folder_name_placeholder')} onkeydown={(e) => { if (e.key === 'Enter') handleMkdir(); }} />
+  {#if newFolderName.trim() && validateEntryName(newFolderName)}
+    <p class="mt-2 mb-0 text-xs text-[var(--hv-error)]" role="alert" data-testid="explorer-name-error">{validateEntryName(newFolderName)}</p>
+  {/if}
   {#snippet footer()}
     <div class="flex gap-2.5 justify-end">
       <Button variant="ghost" onclick={() => { showNewFolder = false; newFolderName = ''; }}>{$t('common.cancel')}</Button>
-      <Button variant="primary" onclick={handleMkdir}>{$t('common.create')}</Button>
+      <Button variant="primary" onclick={handleMkdir} disabled={!!validateEntryName(newFolderName)}>{$t('common.create')}</Button>
     </div>
   {/snippet}
 </Modal>
@@ -2422,12 +2513,15 @@
 <Modal open={showRename && !!renameTarget} title={$t('explorer.rename')} size="sm" onclose={() => showRename = false}>
   {#if renameTarget}
     <p class="m-0 mb-2 text-xs text-[var(--hv-shell-text-2)]">{renameTarget.path}</p>
-    <input type="text" class="w-full h-11 px-3 border border-[var(--hv-shell-border-strong)] rounded-lg bg-[var(--hv-shell-border-soft)] text-sm outline-none focus:border-[var(--hv-primary)]" bind:value={renameName} onkeydown={(e) => { if (e.key === 'Enter') handleRename(); }} />
+    <input type="text" class="w-full h-11 px-3 border border-[var(--hv-shell-border-strong)] rounded-lg bg-[var(--hv-shell-border-soft)] text-sm outline-none focus:border-[var(--hv-primary)]" data-testid="explorer-rename-input" bind:value={renameName} onkeydown={(e) => { if (e.key === 'Enter') handleRename(); }} />
+    {#if renameName.trim() && validateEntryName(renameName)}
+      <p class="mt-2 mb-0 text-xs text-[var(--hv-error)]" role="alert" data-testid="explorer-name-error">{validateEntryName(renameName)}</p>
+    {/if}
   {/if}
   {#snippet footer()}
     <div class="flex gap-2.5 justify-end">
       <Button variant="ghost" onclick={() => showRename = false}>{$t('common.cancel')}</Button>
-      <Button variant="primary" onclick={handleRename}>{$t('explorer.rename')}</Button>
+      <Button variant="primary" onclick={handleRename} disabled={!!validateEntryName(renameName)}>{$t('explorer.rename')}</Button>
     </div>
   {/snippet}
 </Modal>
@@ -2441,8 +2535,9 @@
       {$t('explorer.effective_permission', { level: listing?.permission ?? 'read' })}
     </p>
     {#if canChangePermissions}
-      <input type="text" class="w-full h-11 px-3 border border-[var(--hv-shell-border-strong)] rounded-lg bg-[var(--hv-shell-border-soft)] text-sm outline-none focus:border-[var(--hv-primary)]" bind:value={chmodMode} placeholder="755" onkeydown={(e) => { if (e.key === 'Enter') handleChmod(); }} />
+      <input type="text" class="w-full h-11 px-3 border border-[var(--hv-shell-border-strong)] rounded-lg bg-[var(--hv-shell-border-soft)] text-sm outline-none focus:border-[var(--hv-primary)]" data-testid="explorer-chmod-input" bind:value={chmodMode} placeholder="755" disabled={chmodLoading} onkeydown={(e) => { if (e.key === 'Enter') handleChmod(); }} />
       <p class="m-0 mt-2 text-xs text-[var(--hv-shell-text-2)]">{$t('explorer.octal_mode_hint')}</p>
+      {#if chmodError}<p class="m-0 mt-2 text-xs text-[var(--hv-error)]" role="alert" data-testid="explorer-chmod-error">{chmodError}</p>{/if}
       <p class="m-0 mt-2 text-xs text-[var(--hv-warning)]">{$t('explorer.chmod_acl_warning')}</p>
     {:else}
       <p class="m-0 mt-2 text-xs text-[var(--hv-shell-text-2)]">{$t('explorer.permission_requires_full')}</p>
@@ -2452,7 +2547,7 @@
     <div class="flex gap-2.5 justify-end">
       <Button variant="ghost" onclick={() => showPermissions = false}>{$t('common.cancel')}</Button>
       {#if canChangePermissions}
-        <Button variant="primary" onclick={handleChmod}>{$t('common.apply')}</Button>
+        <Button variant="primary" onclick={handleChmod} disabled={chmodLoading || !!chmodError || !/^[0-7]{3,4}$/.test(chmodMode)}>{$t('common.apply')}</Button>
       {/if}
     </div>
   {/snippet}
@@ -2563,6 +2658,9 @@
     <div class="flex items-center gap-2 py-6 text-sm text-[var(--hv-shell-text-2)]" role="status"><IconLoader size={16} class="animate-spin" /> {$t('explorer.loading')}</div>
   {:else if neighbours.length === 0}
     <p class="m-0 py-6 text-sm text-[var(--hv-shell-text-2)]">{$t('explorer.network_empty')}</p>
+    {#if networkTools && !networkTools.smbtree && !networkTools.avahi}
+      <p class="m-0 pb-4 text-xs text-[var(--hv-warning)]" role="status" data-testid="explorer-network-no-tools">{$t('explorer.network_no_tools')}</p>
+    {/if}
   {:else}
     <div class="flex flex-col gap-1.5">
       {#each neighbours as n (`${n.source}:${n.host}:${n.share ?? ''}`)}
@@ -2706,3 +2804,15 @@
 </Modal>
 
 <FolderPicker open={folderPickerAction !== null} value={currentPath} onselect={handleFolderPickerSelect} onclose={() => { folderPickerAction = null; extractTarget = null; }} />
+
+<!-- The confirm/alert dialog is mounted LAST, after every action modal:
+     all of them share `z-index: 50`, so the DOM order decides which one is
+     on top. Inside the PageLayout it was rendered *before* the action
+     modals, and a refusal raised while "New folder" or "Rename" was open
+     (mkdir/rename denied by the OS) was painted under them — its "Close"
+     button was unreachable and the user could not dismiss the reason. -->
+<ConfirmDialog
+  {dlg}
+  onconfirm={() => dlg.settle(true)}
+  oncancel={() => dlg.settle(false)}
+/>

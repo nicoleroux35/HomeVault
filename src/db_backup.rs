@@ -136,6 +136,14 @@ pub struct DbBackupStatus {
     pub total_size_bytes: u64,
     /// Directory the snapshots live in.
     pub directory: String,
+    /// SQLite `PRAGMA synchronous` mode (`NORMAL` or `FULL`, FIAB-23).
+    ///
+    /// `NORMAL` (the default) survives corruption but can lose the very last
+    /// transaction on a power cut; `FULL` is opt-in through
+    /// `HOMEVAULT_SQLITE_FULL_SYNC=1`. The Settings card states which mode is
+    /// active instead of leaving the compromise implicit.
+    #[serde(default)]
+    pub synchronous: String,
 }
 
 /// Interior-mutable holder so the scheduler and the HTTP handler can share one
@@ -376,6 +384,7 @@ impl DbBackupService {
             backups,
             total_size_bytes,
             directory: Self::backup_dir().to_string_lossy().to_string(),
+            synchronous: Database::sqlite_synchronous_pragma().to_string(),
         }
     }
 
@@ -405,6 +414,16 @@ impl DbBackupService {
         }
         if let Err(e) = self.backup_now().await {
             tracing::warn!(error = %e, "Startup database snapshot failed");
+            crate::notification_engine::notify_with_pool(
+                self.db.pool(),
+                "backup.database",
+                "Database snapshot failed",
+                &format!("HomeVault could not snapshot its database: {e}"),
+                "error",
+                "backup",
+                "db_backup",
+            )
+            .await;
         }
     }
 
@@ -423,6 +442,16 @@ impl DbBackupService {
             if self.is_due().await {
                 if let Err(e) = self.backup_now().await {
                     tracing::warn!(error = %e, "Scheduled database snapshot failed");
+                    crate::notification_engine::notify_with_pool(
+                        self.db.pool(),
+                        "backup.database",
+                        "Database snapshot failed",
+                        &format!("HomeVault could not snapshot its database: {e}"),
+                        "error",
+                        "backup",
+                        "db_backup",
+                    )
+                    .await;
                 }
             }
 

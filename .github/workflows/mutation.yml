@@ -1,0 +1,113 @@
+name: mutation-testing
+
+# Mutation testing verifies test quality by introducing bugs and checking if
+# tests catch them. Expensive, so runs weekly + on-demand.
+
+on:
+  schedule:
+    - cron: "30 4 * * 2"  # Tuesday 04:30 UTC
+  workflow_dispatch:
+    inputs:
+      target_file:
+        description: 'Specific file to mutate (e.g., src/handlers/auth.rs)'
+        required: false
+        type: string
+
+concurrency:
+  group: mutation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutation:
+    name: Mutation testing with cargo-mutants
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --locked
+
+      - name: Run mutation testing (full)
+        if: github.event.inputs.target_file == ''
+        run: |
+          cargo mutants --no-shuffle --output mutants-report.json --output mutants-report.txt
+        continue-on-error: true
+
+      - name: Run mutation testing (targeted)
+        if: github.event.inputs.target_file != ''
+        run: |
+          cargo mutants --file "${{ github.event.inputs.target_file }}" --output mutants-report.json --output mutants-report.txt
+        continue-on-error: true
+
+      - name: Parse mutation score
+        id: score
+        run: |
+          if [ -f mutants-report.txt ]; then
+            CAUGHT=$(grep -oP 'caught: \K\d+' mutants-report.txt || echo "0")
+            TOTAL=$(grep -oP 'total: \K\d+' mutants-report.txt || echo "1")
+            SCORE=$(awk "BEGIN {printf \"%.1f\", ($CAUGHT/$TOTAL)*100}")
+            echo "score=$SCORE" >> $GITHUB_OUTPUT
+            echo "caught=$CAUGHT" >> $GITHUB_OUTPUT
+            echo "total=$TOTAL" >> $GITHUB_OUTPUT
+            echo "Mutation score: $SCORE% ($CAUGHT/$TOTAL mutants caught)"
+          fi
+
+      # A targeted run is the gate: mutating the file an author changed must
+      # catch at least 80 % of the introduced bugs, otherwise the tests around
+      # that change are decorative. The full weekly run stays informational
+      # because a global score is dominated by long-standing untested modules
+      # rather than by the change under review.
+      - name: Enforce the 80 % mutation floor (targeted run)
+        if: github.event.inputs.target_file != '' && steps.score.outputs.total != '' && steps.score.outputs.total != '0'
+        run: |
+          SCORE="${{ steps.score.outputs.score }}"
+          if awk "BEGIN {exit !($SCORE < 80)}"; then
+            echo "::error::Mutation score ${SCORE}% is below the 80 % floor for ${{ github.event.inputs.target_file }}"
+            exit 1
+          fi
+          echo "Mutation score ${SCORE}% meets the 80 % floor."
+
+      - name: Report the global mutation score
+        if: github.event.inputs.target_file == '' && steps.score.outputs.total != '' && steps.score.outputs.total != '0'
+        run: |
+          SCORE="${{ steps.score.outputs.score }}"
+          if awk "BEGIN {exit !($SCORE < 80)}"; then
+            echo "::warning::Global mutation score ${SCORE}% is below the 80 % target; the ratchet lives in docs/TESTING_STRATEGY.md"
+          fi
+
+      - name: Upload mutation report
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutation-report
+          path: |
+            mutants-report.json
+            mutants-report.txt
+            mutants.out/
+          retention-days: 30
+
+      - name: Comment on PR (if applicable)
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const score = '${{ steps.score.outputs.score }}';
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `## 🧬 Mutation Testing Results\n\nMutation score: **${score}%**\n\nSee artifacts for detailed report.`
+            });

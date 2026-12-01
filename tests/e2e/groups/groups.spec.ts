@@ -44,6 +44,7 @@ import {
   type APIRequestContext,
 } from '@playwright/test';
 import { gotoDesktopReady } from '../desktopReady';
+import { HOST_ACCOUNT_SKIP, hostAccountCreationAvailable } from '../hostCapabilities';
 
 // ---------------------------------------------------------------------------
 // Constants & low-level helpers
@@ -245,6 +246,7 @@ let sharedMember: Tokens;
 let sharedGroup: string;
 
 test.beforeAll(async ({ playwright }) => {
+  test.skip(!hostAccountCreationAvailable(), HOST_ACCOUNT_SKIP);
   sharedCtx = await newCtx(playwright);
   const admin = await apiLogin(sharedCtx, ADMIN_USER, ADMIN_PASS);
   expect(admin.token, 'seeded admin login must succeed').not.toEqual('');
@@ -347,9 +349,14 @@ test.describe('2 — Create form fields', () => {
     // (`help={$t('groups.name_hint')}`), not by a `groups-hint` div — that
     // hook now only marks the member-search/quota lines further down, so the
     // old locator matched nothing and the assertion was green-at-empty.
+    // The expected copy is the shipped `groups.name_hint` (en.toml): it gained
+    // the 32-character cap and the underscore when the validator started
+    // accepting `[a-z0-9_-]`, and this assertion still quoted the older line.
     await expect(win(page).locator('.hv-form-row:has(#c-name) p')).toContainText(
-      'Lowercase letters, numbers, hyphens only.',
+      'Max 32 characters. Lowercase letters, numbers, hyphens and underscores.',
     );
+    // …and the hint must describe the actual rule, not just any sentence.
+    await expect(el).toHaveAttribute('maxlength', '32');
   });
 
   test('2.2 — every visible field has an associated <label>', async ({ page }) => {

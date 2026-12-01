@@ -41,7 +41,10 @@
           .map((f: any) => ({ path: f.path, label: f.label || f.path.split('/').filter(Boolean).pop() || f.path }));
       }
       if (recs.success && Array.isArray(recs.data)) {
+        // `available: false` is the server saying the folder is gone (renamed,
+        // trashed, or on an ejected disk): the card must not offer it.
         recents = recs.data
+          .filter((e: any) => e.available !== false)
           .slice(0, 6)
           .map((e: any) => ({ path: e.path, label: e.label || e.path.split('/').filter(Boolean).pop() || e.path }));
       }

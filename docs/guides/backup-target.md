@@ -28,7 +28,13 @@ service an admin turns on deliberately.
 | Listen | `0.0.0.0` | `127.0.0.1` keeps the role local until the admin opens it to the LAN |
 
 `rest-server` is a separate program: when it is missing the screen says so and
-the role degrades to unavailable instead of failing at the first request.
+the role degrades to unavailable instead of failing at the first request. The
+generated unit uses the resolved binary path, runs as the HomeVault service
+account in non-root deployments, and enable/start is not reported successful
+until systemd is active and the listener accepts connections. Disable failures
+are reported instead of being ignored. Generated files are replaced atomically,
+and the unit allows enough legitimate auth rotations/quota changes without
+tripping systemd's start limiter.
 
 ## Tenants
 
@@ -40,10 +46,25 @@ address, the token and the repository password. They are never shown again:
   returned by any read.
 
 The row keeps: name, quota, used bytes, over-quota flag, last seen, and the
-last integrity check. **Rotate** issues a new token and password (the old
-token stops working immediately; the panel warns what to update);
-**Delete** removes the tenant row and access, leaving the repository
-directory on disk so nothing is destroyed by accident.
+last integrity check. The name becomes the repository directory and the
+`rest-server` username, so `validate_tenant_name` accepts only lowercase
+letters, digits, `-` and `_` (no leading `-`, 64 characters at most); the create
+dialog applies the same rules itself and explains a refusal in the interface
+language instead of letting the API's English sentence reach the screen.
+**Rotate** issues a new HTTP token (the old token stops
+working immediately) while preserving the repository encryption password, so
+existing snapshots remain readable; **Delete** removes the tenant row and
+access, leaving the repository directory on disk so nothing is destroyed by
+accident. The delete dialog offers an explicit **also delete received backups**
+choice; access is revoked before the recursive purge, the path must remain the
+tenant's exact direct child, and a purge failure is reported. A name with retained
+data cannot be reused until that data is purged: the screen lists every kept
+repository no tenant owns under **Backups kept from removed computers**, with
+its size and a **Delete these backups** button that asks first — naming the
+folder and the space it frees, because the purge is permanent (`POST
+/backup-target/retained/{name}/purge`) — so the space can be reclaimed and the
+name reused without a shell on the host. A live tenant's name is refused by
+that route — removing the computer owns that decision.
 
 ### Quota
 
@@ -51,14 +72,20 @@ The watchdog walks each repository every five minutes. When a tenant grows
 past its quota, the tenant is **removed from the `htpasswd` file**, so
 `rest-server` refuses every further request — upload and read alike — until an
 admin raises the quota or frees space. Dropping back under the quota restores
-the entry. A quota of `0` means unlimited.
+the entry. A quota of `0` means unlimited. An unreadable repository fails closed
+(access stays revoked), and every watchdog pass reconciles the auth file so a
+transient write failure is retried. The daemon restarts only when the auth file
+or unit actually changed.
 
 ### Integrity check
 
 A tenant can opt into a daily `restic check`, and **Check now** runs one on
-demand. The check has a ten-minute ceiling. Only a successful pass advances
-the bookkeeping, so a repository that could not be reached keeps its last
-known result instead of being reported green.
+demand. The whole check has one ten-minute ceiling, `restic dump` streams to
+`/dev/null` instead of buffering a multi-gigabyte file, empty files are valid,
+and a failed listing is a failed verification. Only a successful pass advances
+the verification timestamp; a failed pass is shown and retried on the next
+scheduler tick. Verification runs independently so it cannot delay quota
+enforcement.
 
 ## Why append-only
 
@@ -77,14 +104,22 @@ On the machine whose backups this destination receives:
 
 ```sh
 export RESTIC_REPOSITORY=rest:http://homevault.local:8001/laptop-julie/
-export RESTIC_PASSWORD='<the password shown once>'
+export RESTIC_REST_USERNAME=laptop-julie
+export RESTIC_REST_PASSWORD='<the token shown once>'
+export RESTIC_PASSWORD='<the repository password shown once>'
 restic init
 restic backup /home/julie
 ```
 
-The token is the HTTP credential: `rest-server` expects it as the password in
-the `rest:` URL (`rest:http://<token>@host:port/<tenant>/`) or through the
-`RESTIC_REST_PASSWORD`/`RESTIC_PASSWORD` variables your client uses.
+The listener is plaintext HTTP. LAN mode therefore exposes the Basic-auth
+token to network observers; the screen warns explicitly and loopback remains
+available for a local-only role.
+
+`rest-server` uses HTTP Basic authentication. The username is the tenant name
+and the HTTP password is its token, supplied through `RESTIC_REST_USERNAME` and
+`RESTIC_REST_PASSWORD`. `RESTIC_PASSWORD` is different: it is the repository
+encryption password. Keeping the token out of the repository URL prevents it
+from leaking through shell history, process listings and URL logs.
 
 ## API
 
@@ -106,12 +141,16 @@ the `rest:` URL (`rest:http://<token>@host:port/<tenant>/`) or through the
   `--append-only` and `--private-repos`), and secrets never appearing in the
   tenant JSON.
 - **Integration** (`tests/backup_target_integration.rs`): the endpoints plus a
-  real second-instance flow — create a tenant, push with `restic` into the
-  generated repository, grow past the quota and see access refused, restore,
-  verify the test restore by hash.
-- **E2E** (`tests/e2e/settings/backup-target.spec.ts`): the screen renders,
-  creating a tenant reveals the one-time secrets, cancelling a delete fires no
-  request.
+  real `rest-server` HTTP flow — tenant authentication and isolation,
+  `restic init`/backup/snapshots, append-only deletion refusal, token rotation
+  without rekeying, quota revoke/restore, verification and revoke-before-purge.
+  It runs only when `rest-server` and `restic` are installed and says so
+  explicitly otherwise.
+- **E2E** (`tests/e2e/backup/destinations.spec.ts`): the screen renders,
+  creating a tenant reveals the one-time secrets and usable REST authentication
+  variables, an invalid name is refused in the dialog (in the interface
+  language, with no request), a held-back reason stays inside the modal,
+  rotating a token asks first, cancelling a delete fires no request.
 - **Scheduler** (`src/backup_target_scheduler.rs`): the pure quota decision and
   the daily-verification cadence.
 

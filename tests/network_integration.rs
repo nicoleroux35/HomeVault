@@ -486,6 +486,152 @@ async fn test_interface_config_update_rejects_nonexistent_interface_cleanly() {
         .contains("Unknown network interface"));
 }
 
+/// A config change that would replace the address carrying the caller's own
+/// session is refused **before** a single host command runs (found live,
+/// 2026-11-26: the change ran `netplan apply`, dropped the link, rolled the
+/// wire back and then had nowhere to send the answer).
+///
+/// The peer is injected through `ConnectInfo`, which is exactly what the real
+/// server gets from the TCP socket — never from `X-Forwarded-For`.
+#[tokio::test]
+async fn test_interface_config_update_refuses_to_cut_the_callers_own_session() {
+    let (state, _tmp, _guard) = setup_state().await;
+    create_test_user(&state, "admin1", "Password123!", 2).await;
+    let mut router = network_router(state);
+    let token = login(&mut router, "admin1", "Password123!").await;
+
+    // Pick an interface the host really has, and the address it holds; skip on
+    // a host with no routable interface (a bare CI container).
+    let Some((name, addr)) = local_interface_probe() else {
+        return;
+    };
+    let uri = format!("/api/network/interfaces/{name}/config");
+
+    // Refused: a different static address would move the reply path.
+    let (status, body) = send_from(
+        &mut router,
+        Method::PUT,
+        &uri,
+        Some(&token),
+        Some(json!({
+            "method": "static",
+            "ip": "203.0.113.250",
+            "netmask": "255.255.255.0",
+        })),
+        addr,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["message"].as_str().unwrap().contains("Refused"),
+        "{body}"
+    );
+
+    // Not refused: re-applying the very address the session uses is a normal
+    // action, so the request goes through to the (nonexistent in this suite)
+    // apply layer instead of being blocked by the session rule.
+    let (status, body) = send_from(
+        &mut router,
+        Method::PUT,
+        &uri,
+        Some(&token),
+        Some(json!({
+            "method": "static",
+            "ip": addr.to_string(),
+            "netmask": "255.255.255.0",
+        })),
+        addr,
+    )
+    .await;
+    if status == StatusCode::BAD_REQUEST {
+        assert!(
+            !body["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("would replace"),
+            "keeping the session address must not be refused: {body}"
+        );
+    }
+}
+
+/// The interface and address a local client would use, or `None` when the host
+/// has none (a container with only a loopback).
+fn local_interface_probe() -> Option<(String, std::net::IpAddr)> {
+    use std::net::UdpSocket;
+    let udp = UdpSocket::bind("0.0.0.0:0").ok()?;
+    udp.connect("192.0.2.1:9").ok()?;
+    let addr = udp.local_addr().ok()?.ip();
+    // Only IPv4 carriers, and never loopback (the rule needs a real card).
+    if !addr.is_ipv4() || addr.is_loopback() {
+        return None;
+    }
+    let output = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        // `2: wlp0s20f3    inet 192.168.1.20/24 brd ...`
+        let mut parts = line.split_whitespace();
+        parts.next()?;
+        let name = parts.next()?.trim_end_matches(':');
+        if let Some(pos) = line.find(" inet ") {
+            let rest = &line[pos + 6..];
+            if let Some(cidr) = rest.split_whitespace().next() {
+                if let Some((ip, _)) = cidr.split_once('/') {
+                    if ip == addr.to_string() {
+                        return Some((name.to_string(), addr));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// [`send`] with the peer address set, so `middleware::PeerAddr` sees it the
+/// way it sees a real socket.
+async fn send_from(
+    router: &mut Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+    peer: std::net::IpAddr,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        req = req.header("x-session-token", t);
+    }
+    let mut req = if let Some(b) = body {
+        req.header("content-type", "application/json")
+            .body(axum::body::Body::from(b.to_string()))
+            .unwrap()
+    } else {
+        req.body(axum::body::Body::empty()).unwrap()
+    };
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::new(
+            peer, 54321,
+        )));
+    let resp = ServiceExt::<Request<axum::body::Body>>::ready(router)
+        .await
+        .unwrap()
+        .call(req)
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: Value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, json)
+}
+
 #[tokio::test]
 async fn test_interface_config_update_rejects_path_traversal_interface_name_cleanly() {
     let (state, _tmp, _guard) = setup_state().await;
@@ -650,6 +796,43 @@ async fn test_wifi_scan_returns_ok_even_with_no_wifi_hardware() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body["data"]["networks"].is_array());
+}
+
+/// "Empty list" and "the scan could not run" used to be the same answer, so the
+/// screen said "no network found" when the control socket had refused the
+/// service account (found live, 2026-11-26). The capability flag is what the
+/// screen needs to tell a person which of the two happened.
+#[tokio::test]
+async fn test_wifi_scan_reports_whether_it_could_run_at_all() {
+    let (state, _tmp, _guard) = setup_state().await;
+    create_test_user(&state, "admin1", "Password123!", 2).await;
+    let mut router = network_router(state);
+    let token = login(&mut router, "admin1", "Password123!").await;
+
+    let (status, body) = send(
+        &mut router,
+        Method::POST,
+        "/api/network/wifi/scan",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let data = &body["data"];
+    assert!(data["available"].is_boolean(), "{body}");
+    // Whatever the host does, the two must agree: an unavailable scan carries a
+    // reason, an available one does not.
+    if data["available"] == serde_json::json!(false) {
+        assert!(
+            data["reason"].as_str().is_some_and(|r| !r.is_empty()),
+            "an unavailable scan must explain itself: {body}"
+        );
+    } else {
+        assert!(
+            data.get("reason").is_none() || data["reason"].is_null(),
+            "{body}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -965,6 +1148,20 @@ async fn test_static_route_endpoints_require_session_and_admin_and_validate() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["data"]["available"].is_boolean(), "{body}");
     assert!(body["data"]["routes"].is_array(), "{body}");
+    // The card's interface picker is fed by the backend, so it can never offer
+    // a Docker bridge or a veth — the kernel refuses a next hop it cannot reach
+    // and the screen must not manufacture that refusal (2026-11-26).
+    assert!(body["data"]["interfaces"].is_array(), "{body}");
+    for name in body["data"]["interfaces"].as_array().unwrap() {
+        let name = name.as_str().unwrap();
+        assert_ne!(name, "lo", "loopback is not routable: {body}");
+        assert!(!name.starts_with("veth"), "{name} cannot reach a next hop");
+        assert!(
+            !name.starts_with("docker"),
+            "{name} cannot reach a next hop"
+        );
+        assert!(!name.starts_with("br-"), "{name} cannot reach a next hop");
+    }
 
     let (status, body) = send(
         &mut router,

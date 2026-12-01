@@ -438,6 +438,45 @@ mod tests {
         }
     }
 
+    /// The Journal's empty state has two sentences, and the second one exists
+    /// because of a live defect (2026-11-29): when the bounded search window
+    /// filled up and nothing in it matched, the screen said "No log entries
+    /// match the current filters." — a claim the read cannot make, since only
+    /// the newest `limit × 20` lines were examined. A key missing from one
+    /// locale would show a raw `journal.empty_truncated` string exactly on the
+    /// operator who most needs to understand the limit.
+    #[test]
+    fn journal_empty_state_keys_are_at_parity_in_every_locale() {
+        let sources = embedded_translation_sources();
+        assert_eq!(sources.len(), 4, "four locales ship");
+        let mut maps = std::collections::HashMap::new();
+        for (code, toml_src) in &sources {
+            let parsed: toml::Value = toml::from_str(toml_src).expect("parse");
+            maps.insert(*code, flatten_toml(&parsed, ""));
+        }
+
+        for (code, map) in &maps {
+            for key in ["journal.empty", "journal.empty_truncated"] {
+                let value = map
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{key} missing from {code}.toml"));
+                assert!(
+                    !value.trim().is_empty(),
+                    "{key} is empty in {code}.toml — a blank empty state is worse than a raw key"
+                );
+            }
+            // The two states must not collapse into the same sentence, or the
+            // bounded window loses its only warning.
+            let plain = map.get("journal.empty").expect("checked above");
+            let bounded = map.get("journal.empty_truncated").expect("checked above");
+            assert_ne!(
+                plain.trim(),
+                bounded.trim(),
+                "{code}.toml: the truncated empty state must say more than the plain one"
+            );
+        }
+    }
+
     /// QW-13 added the Explorer's transfer tray, whose whole chrome — the
     /// three zone labels, the badges, the empty state, the per-row cancel, the
     /// state lines and the history section — is rendered from the translation
@@ -492,6 +531,99 @@ mod tests {
                 .get("explorer.transfer_zone_count")
                 .unwrap_or_else(|| panic!("explorer.transfer_zone_count missing from {code}.toml"));
             assert!(count.contains("%count%"), "{code}: {count}");
+        }
+    }
+
+    /// The WebDAV panel of the Shares screen carried its port label as the
+    /// hard-coded English word "Port" (2026-11-29), while every sibling field
+    /// went through `$t(...)`. A French, German or Spanish operator saw one
+    /// English word in an otherwise translated form. The key now exists in
+    /// all four locales; pin it so it cannot silently go missing again.
+    #[test]
+    fn shares_webdav_port_is_translated_in_every_locale() {
+        let sources = embedded_translation_sources();
+        assert_eq!(sources.len(), 4, "four locales ship");
+        let mut maps = std::collections::HashMap::new();
+        for (code, toml_src) in &sources {
+            let parsed: toml::Value = toml::from_str(toml_src).expect("parse");
+            maps.insert(*code, flatten_toml(&parsed, ""));
+        }
+
+        for (code, map) in &maps {
+            let value = map
+                .get("shares.webdav_port")
+                .unwrap_or_else(|| panic!("shares.webdav_port missing from {code}.toml"));
+            assert!(
+                !value.trim().is_empty(),
+                "shares.webdav_port is empty in {code}.toml — a blank label is worse than a raw key"
+            );
+            assert!(
+                value.to_lowercase().contains("webdav"),
+                "shares.webdav_port in {code}.toml must name WebDAV to match the other \
+                 service port labels (ftp_port/sftp_port): {value}"
+            );
+        }
+    }
+
+    /// The reachability card printed the advisor's raw enum: "Overall: warn"
+    /// and "3 ok · 1 warn · 0 fail" stayed English in every locale, because the
+    /// API only sends `ok`/`warn`/`fail` and the card interpolated them
+    /// directly. The four state labels and the counts sentence are the
+    /// card's chrome, so they must exist in all four locales, and the counts
+    /// sentence must keep the three `%…%` placeholders the component fills —
+    /// a `{ok}` written instead would reach the UI verbatim.
+    #[test]
+    fn reachability_states_are_translated_in_every_locale() {
+        let sources = embedded_translation_sources();
+        assert_eq!(sources.len(), 4, "four locales ship");
+        let mut maps = std::collections::HashMap::new();
+        for (code, toml_src) in &sources {
+            let parsed: toml::Value = toml::from_str(toml_src).expect("parse");
+            maps.insert(*code, flatten_toml(&parsed, ""));
+        }
+
+        let keys = [
+            "settings.reachability_state_ok",
+            "settings.reachability_state_warn",
+            "settings.reachability_state_fail",
+            "settings.reachability_counts",
+        ];
+        for (code, map) in &maps {
+            for key in keys {
+                let value = map
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{key} missing from {code}.toml"));
+                assert!(
+                    !value.trim().is_empty(),
+                    "{key} is empty in {code}.toml — the card would render nothing"
+                );
+            }
+            let counts = map
+                .get("settings.reachability_counts")
+                .expect("checked above");
+            for placeholder in ["%ok%", "%warn%", "%fail%"] {
+                assert!(
+                    counts.contains(placeholder),
+                    "settings.reachability_counts in {code}.toml must keep \
+                     {placeholder}: {counts}"
+                );
+            }
+            // English must not leak into the three translated states, which is
+            // exactly what the raw enum did.
+            if *code != "en" {
+                for key in &keys[..3] {
+                    let value = map.get(*key).expect("checked above");
+                    assert_ne!(
+                        value.trim(),
+                        match *key {
+                            "settings.reachability_state_ok" => "all good",
+                            "settings.reachability_state_warn" => "needs attention",
+                            _ => "blocked",
+                        },
+                        "{key} in {code}.toml still carries the English label"
+                    );
+                }
+            }
         }
     }
 
@@ -613,6 +745,86 @@ mod tests {
                 partial.contains("%count%"),
                 "search.files_partial in {code}.toml must interpolate %count%: {partial}"
             );
+        }
+    }
+
+    /// Every string the frontend renders with `$t(key, { … })` must use the
+    /// `%name%` placeholder the runtime replaces (`translate()` in
+    /// `frontend/src/lib/stores/i18n.ts` never touches `{name}`). A locale that
+    /// kept `{max}`/`{name}` shipped the braces to the user — a password-policy
+    /// hint, the bond/VLAN/route delete confirmations, the tag button's
+    /// accessible name and the Metrics retention options all did.
+    #[test]
+    fn interpolated_keys_use_percent_placeholders_in_every_locale() {
+        let sources = embedded_translation_sources();
+        assert_eq!(sources.len(), 4, "four locales ship");
+        let cases: [(&str, &[&str]); 12] = [
+            ("settings.password_policy_hint", &["%max%"]),
+            ("explorer.add_tag_for_file", &["%filename%"]),
+            ("network.bond_delete", &["%name%"]),
+            ("network.bond_delete_confirm", &["%name%"]),
+            ("network.vlan_id_hint", &["%max%"]),
+            ("network.vlan_bad_id", &["%max%"]),
+            ("network.vlan_delete", &["%name%"]),
+            ("network.vlan_delete_confirm", &["%name%"]),
+            ("network.route_delete", &["%destination%"]),
+            ("network.route_delete_confirm", &["%destination%"]),
+            ("metrics.retention_days", &["%days%"]),
+            // Not interpolated, but a raw key in the iSCSI toolbar until it
+            // existed in all four catalogs.
+            ("iscsi.apply_now", &[]),
+        ];
+        for (code, toml_src) in &sources {
+            let parsed: toml::Value = toml::from_str(toml_src).expect("parse");
+            let map = flatten_toml(&parsed, "");
+            for (key, placeholders) in cases {
+                let value = map
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{key} missing from {code}.toml"));
+                assert!(
+                    !value.trim().is_empty(),
+                    "{key} is empty in {code}.toml — a blank label is worse than a raw key"
+                );
+                for placeholder in placeholders {
+                    assert!(
+                        value.contains(placeholder),
+                        "{key} in {code}.toml must interpolate {placeholder}: {value}"
+                    );
+                }
+                assert!(
+                    !value.contains('{'),
+                    "{key} in {code}.toml uses a TOML brace the frontend cannot replace (expects %name%): {value}"
+                );
+            }
+        }
+    }
+
+    /// `Tasks.svelte` hands `tasks.col_*` to `DataTable`, which prints each
+    /// label verbatim — the screen translates them before passing them. Keep
+    /// the five keys present and non-empty in every catalog: a locale that
+    /// dropped one would render an empty `<th>`.
+    #[test]
+    fn task_table_headers_exist_in_every_locale() {
+        let sources = embedded_translation_sources();
+        assert_eq!(sources.len(), 4, "four locales ship");
+        for (code, toml_src) in &sources {
+            let parsed: toml::Value = toml::from_str(toml_src).expect("parse");
+            let map = flatten_toml(&parsed, "");
+            for key in [
+                "tasks.col_name",
+                "tasks.col_type",
+                "tasks.col_cron",
+                "tasks.col_last_run",
+                "tasks.col_next_run",
+            ] {
+                let value = map
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{key} missing from {code}.toml"));
+                assert!(
+                    !value.trim().is_empty(),
+                    "{key} is empty in {code}.toml — the table would show nothing"
+                );
+            }
         }
     }
 

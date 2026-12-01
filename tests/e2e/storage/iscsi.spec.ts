@@ -8,7 +8,7 @@
  *   iSCSI screen end-to-end tests (Playwright): opening the app, the host
  *   status (usable and unusable), creating a disk, creating an export with a
  *   LUN and a CHAP initiator, the guards that keep an in-use disk from being
- *   forgotten, and apply-now.
+ *   forgotten, apply-now, and the pre-checked boxes that must mount still.
  *
  *   Every backend call is intercepted with `page.route`, so the suite never
  *   runs `targetcli` on the machine that hosts the test run and the
@@ -793,5 +793,72 @@ test.describe('7 — Thin volumes (zvol)', () => {
       name: 'disk1-copy',
       snapshot: 'before-upgrade',
     });
+  });
+});
+
+// ===========================================================================
+// 8 — Pre-checked boxes mount still
+//
+// The confirmation gesture (`hv-check-mark` / `hv-check-ring`, design system
+// §3.1) is a ONE-SHOT: it fires for the click that turns a box ON, never for a
+// box that merely *renders* checked. This dialog is the product's proof case —
+// `emptyStore()` opens it with `emulate_fua` and `unmap` already true, so a
+// state-keyed animation (`[data-state='checked']`) would play a halo on two
+// boxes the instant the dialog appears, telling the operator something just
+// changed when nothing did.
+// ===========================================================================
+
+test.describe('8 — Pre-checked boxes mount still', () => {
+  const boxes = (page: Page) =>
+    page.locator('[data-testid="iscsi-backstore-modal"] [role="checkbox"]');
+
+  test('8.1 — the dialog opens with default-on boxes that play no gesture', async ({ page }) => {
+    await mockApi(page);
+    await openIscsi(page);
+
+    await win(page).locator('[data-testid="iscsi-add-backstore"]').click();
+    await expect(page.locator('[data-testid="iscsi-backstore-modal"]')).toBeVisible();
+
+    // Defaults are ON: emulate_fua and unmap, plus the off readonly box.
+    const states = await boxes(page).evaluateAll((els) =>
+      els.map((el) => el.getAttribute('aria-checked')),
+    );
+    expect(states.filter((s) => s === 'true')).toHaveLength(2);
+    expect(states.filter((s) => s === 'false')).toHaveLength(1);
+
+    // …and neither of them is mid-gesture: no flag, no running animation.
+    const gesture = await boxes(page).evaluateAll((els) =>
+      els.map((el) => ({
+        pop: el.hasAttribute('data-check-pop'),
+        animations: el.getAnimations({ subtree: true }).length,
+      })),
+    );
+    for (const box of gesture) {
+      expect(box.pop, 'a box that mounts checked raises no one-shot flag').toBe(false);
+      expect(box.animations, 'a box that mounts checked runs no animation').toBe(0);
+    }
+  });
+
+  test('8.2 — checking one of them still plays the gesture', async ({ page }) => {
+    await mockApi(page);
+    await openIscsi(page);
+    await win(page).locator('[data-testid="iscsi-add-backstore"]').click();
+
+    // readonly is the box that starts off — the only one a user can turn ON.
+    const readonly = boxes(page).nth(2);
+    await expect(readonly).toHaveAttribute('aria-checked', 'false');
+    await readonly.click();
+
+    await expect.poll(() =>
+      readonly.evaluate((el) => el.hasAttribute('data-check-pop')),
+    ).toBe(true);
+    const names = await readonly.evaluate((el) => {
+      const mark = el.querySelector('[data-slot="checkbox-indicator"] svg') as SVGElement | null;
+      return [
+        getComputedStyle(el).animationName,
+        mark ? getComputedStyle(mark).animationName : null,
+      ];
+    });
+    expect(names).toEqual(['hv-check-ring', 'hv-check-mark']);
   });
 });

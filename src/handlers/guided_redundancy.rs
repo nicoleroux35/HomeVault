@@ -8,10 +8,9 @@
  *   Guided redundancy endpoints: recommend a RAID layout for the disks the
  *   host actually has, and report what applying a recommendation would do.
  *
- *   Reads need a session; the apply path is admin-only even though it does not
- *   create anything yet — it is the route a destructive implementation will
- *   hang off, so it must already be behind the admin boundary rather than
- *   gaining one later.
+ *   Reads need a session; the apply path is admin-only and destructive — it
+ *   creates the array through the shared RAID creation path, so it must stay
+ *   behind the admin boundary.
  *
  * Dependencies:
  *   - axum (>= 0.8), crate::guided_redundancy
@@ -25,18 +24,19 @@
 //! Guided redundancy endpoints, see docs/guides/guided-redundancy.md.
 //!
 //! * `GET  /api/storage/guided-redundancy`            — recommendations
-//! * `POST /api/storage/guided-redundancy/apply/{id}` — not implemented (501)
+//! * `POST /api/storage/guided-redundancy/apply/{id}` — create the selected layout
 
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::HeaderMap,
     response::Response,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use super::AppState;
+use crate::disk::DiskService;
 use crate::guided_redundancy::{
     DiskInfo, GuidedRedundancyService, LayoutRecommendation, RedundancyLevel,
 };
@@ -45,10 +45,9 @@ use crate::utils::ResponseHelper;
 
 /// GET /api/storage/guided-redundancy — one recommendation per viable layout.
 ///
-/// The disk inventory is empty for now: the wizard is a pure recommendation
-/// engine and `docs/guides/guided-redundancy.md` says so. Wiring it to
-/// `disk.rs` is a separate change with its own risk review, because the same
-/// route would then start creating arrays.
+/// The inventory is read live from `DiskService::get_available_devices()` and
+/// in-use disks are filtered out by the engine, so a suggestion can never
+/// include a disk that already belongs to an array.
 pub async fn handle_recommend(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -58,7 +57,22 @@ pub async fn handle_recommend(
         return resp;
     }
 
-    let disk_infos: Vec<DiskInfo> = Vec::new();
+    let disk_infos: Vec<DiskInfo> = match DiskService::get_available_devices().await {
+        Ok(devices) => devices
+            .into_iter()
+            .map(|device| DiskInfo {
+                device: device.name,
+                size_bytes: device.size,
+                model: Some(device.model),
+                in_use: device.in_use,
+            })
+            .collect(),
+        Err(error) => {
+            return ResponseHelper::json_error(format!(
+                "The disk inventory could not be read: {error}"
+            ))
+        }
+    };
 
     let min_redundancy = params
         .min_redundancy
@@ -79,12 +93,12 @@ pub async fn handle_recommend(
     })
 }
 
-/// POST /api/storage/guided-redundancy/apply/{id} — deliberately `501`.
+/// POST /api/storage/guided-redundancy/apply/{id} — create the selected layout.
 ///
-/// The route exists so the screen can ask "can this be applied?" and get an
-/// honest answer instead of a 404 it would have to guess about. It is
-/// admin-only from the start: when the creation path lands, the privilege
-/// boundary is already the right one.
+/// The recommendation is regenerated from the current inventory (never trusted
+/// from the client), mapped to the same `CreateRaidRequest` the Storage wizard
+/// uses, and handed to `handle_raid_create` so every validation, device gate
+/// and progress job is shared. Destructive: requires `confirmed: true`.
 pub async fn handle_apply(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -97,16 +111,81 @@ pub async fn handle_apply(
 
     // The body is parsed only after the guard, so an unauthenticated caller
     // learns nothing about the payload shape and is answered `401`.
-    if let Err(e) = serde_json::from_slice::<ApplyRequest>(&body) {
-        return ResponseHelper::json_error(format!("Malformed request body: {}", e));
+    let request: ApplyRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(error) => {
+            return ResponseHelper::json_error(format!("Malformed request body: {error}"))
+        }
+    };
+    if !request.confirmed {
+        return ResponseHelper::json_error(
+            "Creating a virtual disk is destructive: confirm the layout first".to_string(),
+        );
     }
 
-    ResponseHelper::json_error_with_status(
-        StatusCode::NOT_IMPLEMENTED,
-        "Creating an array from a recommendation is not implemented. \
-         Use the recommendation details to create the layout through the Storage screen."
-            .to_string(),
-    )
+    if _id == "single" {
+        return ResponseHelper::json_error(
+            "A single-disk layout is not a redundant array; create it from Storage → Create"
+                .to_string(),
+        );
+    }
+
+    let disk_infos = match DiskService::get_available_devices().await {
+        Ok(devices) => devices
+            .into_iter()
+            .map(|device| DiskInfo {
+                device: device.name,
+                size_bytes: device.size,
+                model: Some(device.model),
+                in_use: device.in_use,
+            })
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            return ResponseHelper::json_error(format!(
+                "The disk inventory could not be read: {error}"
+            ))
+        }
+    };
+    let recommendations =
+        GuidedRedundancyService::recommend_layouts(&disk_infos, RedundancyLevel::None);
+    let Some(recommendation) = recommendations.iter().find(|rec| rec.id == _id) else {
+        return ResponseHelper::json_error(format!(
+            "Unknown or no-longer-applicable layout: {_id}. Refresh the recommendations."
+        ));
+    };
+
+    let mut members = Vec::new();
+    let mut spares = Vec::new();
+    for group in &recommendation.layout.groups {
+        let target = if group.role == "spare" {
+            &mut spares
+        } else {
+            &mut members
+        };
+        target.extend(group.disks.iter().cloned());
+    }
+    members.sort();
+    members.dedup();
+    spares.sort();
+    spares.dedup();
+
+    let level = format!("raid{}", recommendation.level);
+    let filesystem = match recommendation.technology {
+        crate::guided_redundancy::StorageTech::Mdadm => "ext4",
+        crate::guided_redundancy::StorageTech::Zfs => "zfs",
+        crate::guided_redundancy::StorageTech::Btrfs => "btrfs",
+    };
+
+    let request = crate::handlers::storage::CreateRaidRequest {
+        name: format!("pool-{}", recommendation.id),
+        level,
+        devices: members,
+        filesystem: filesystem.to_string(),
+        spares: (!spares.is_empty()).then_some(spares),
+        allow_missing: false,
+    };
+
+    crate::handlers::storage::handle_raid_create(State(state), headers, axum::Json(request)).await
 }
 
 // Request/Response types

@@ -314,6 +314,31 @@ The four interaction states are tokens, never ad-hoc fills:
   outline (`outline: none` on `:focus-visible`) must keep the box-shadow
   ring — never a bare border-colour change with no ring.
 
+**The checkbox gesture (2026-11-27).** Checking a box confirms itself instead
+of snapping: the tick springs in (`hv-check-mark`, `--hv-spring-easing`, 200 ms
+= `--hv-transition-base`) while the box breathes one brand-tinted halo out
+(`hv-check-ring`, `--hv-checkbox-check-ring` → transparent), and the fill/border
+ease together on `--hv-transition-fast`. It is declarative, in `base.css`, but
+keyed on a **one-shot flag** — `[data-slot='checkbox'][data-check-pop]`, raised
+by `ui/checkbox/checkbox.svelte` for the click that turns a box ON and
+withdrawn 240 ms later — never on `[data-state='checked']`. Keying it on the
+state would replay the halo on first paint for every box that renders
+already-checked (the iSCSI dialog opens with `emulate_fua`/`unmap` on, a saved
+preference re-renders checked), which reads as "something just changed" when
+nothing did. With the flag, a pre-checked box mounts still, and the gesture
+plays on each later check. **Every** checkbox in the product (the login's
+remember-me, the `theme/Checkbox`, the settings cards) inherits it from the one
+primitive, with no per-call-site class. Transform / opacity / box-shadow only,
+so it composites on the GPU, and it needs no `prefers-reduced-motion` branch of
+its own: `base.css` already zeroes every duration under that query, so the state
+change still lands — instantly. Guards: `login.spec.ts` **5.5** (both animation
+names, the 200 ms token, the resting tick at scale 1, the halo gone) and **5.6**
+(durations collapse to <0.01 s under `reducedMotion: 'reduce'`), plus
+`storage/iscsi.spec.ts` **8.1** — the pre-checked proof case, where the new-disk
+dialog opens with `emulate_fua` and `unmap` already on: a box that mounts
+checked must raise no `data-check-pop` flag and run no animation, while **8.2**
+confirms the gesture still plays when one of those boxes is checked by hand.
+
 ### 3.2 Radius stops (appliance)
 
 **Three families, one value each (2026-10-19).** The corner ladder follows
@@ -362,6 +387,26 @@ exist only so the ~40 container, ~76 control and ~20 badge call sites, plus
 the Tailwind `rounded-*` bridge in `app.css`, keep resolving. Never give a
 container, a control or a badge its own number: that is exactly how the
 three-stop drift happened on both sides.
+
+**Icon tiles take the badge stop (fixed 2026-11-29).** Twenty-nine 32×32 icon
+tiles across twelve screens (StatCard, Docker, Network, CloudSync, Storage,
+VPN, VirtualMachines, Health, Groups, Explorer, Restic, SecurityAdvisor) all
+carried `rounded-[9px]`, a value that was on no stop and — worse — never
+followed density because it was a literal. They are `rounded-badge` now, so
+they resolve to 8 px (comfortable), 6 px (compact) and 4 px (dense) like every
+other micro surface, and the token lint no longer counts them as escapes.
+A tile is a badge, not a control: pick a stop, never a literal.
+
+**A container that resolves through `rounded-xl` is a bug (fixed 2026-11-28).**
+`--hv-radius-xl` is 18px, a compatibility alias with no role. The vendored
+`ui/dialog/dialog-content.svelte` shipped `rounded-xl`, so **every** `Modal` and
+`Drawer` in the product rendered an 18px corner while this table, `CLAUDE.md`
+and the rendered popovers all said 20px — the modal was the one surface that
+never joined the single-corner pass. It is `rounded-2xl` now (measured: 20px),
+and `ui-kit.spec.ts` **1.1** pins both the class and the computed radius, so a
+vendored re-generation cannot quietly restore the alias. Any other
+`rounded-xl` left in the tree is a *nested* card or row, not a container
+surface — that sweep is separate work.
 
 **Buttons — the four exceptions `14.12` allows** (a button that is none of
 these takes 12px):
@@ -751,6 +796,10 @@ There is exactly one button system, with three sanctioned entry points:
    `ghostBtn` (h-11) and `textInput`. Compose with `cn()` for size or state
    overrides instead of re-declaring a per-screen copy (the audit-era
    per-route `iconBtn`/`act`/`vmBtn`/`actionBtn` duplicates are gone).
+   `primaryBtn` carries `text-white`; `cn()` is configured to treat the app's
+   `text-c-*` / `text-t-*` scales as **sizes**, so a call site adding one keeps
+   the white label (before 2026-11-21 it silently lost it and every primary
+   button rendered ink at 3.12:1 — see `docs/FRONTEND.md` → shadcn setup).
 
 Whichever entry point you use: an icon-only `<button>` still needs an
 accessible name (`aria-label` from an i18n key) and, below 44px, the shared
@@ -944,7 +993,43 @@ contrast floors hold everywhere: accent 6.15:1 on white and 4.99:1 on
   Bits UI) components + native inputs kept for autofill. The primary CTA uses
   the theme `Button` with `bg-[image:var(--hv-login-btn-grad)]!` — and so does
   every other primary button on the screen (recovery, retry, modal footer), so
-  one screen has one button treatment.
+  one screen has one button treatment. Secondary sign-in options (passkey and
+  SSO) share `secondaryActionClass` with `w-full`, so each spans the same width
+  as the primary CTA instead of shrinking to its label (guard `login.spec.ts`
+  **27.6**). "Se souvenir de moi" is a **checkbox**, not a switch (`ui/checkbox`
+  primitive inside a `min-h-11` `<label>` — native checkbox semantics and a
+  44px hit target; section 5 of `login.spec.ts`), and checking it plays the
+  design system's confirmation gesture ([§3.1](#31-interaction-states)) —
+  guards 5.5 / 5.6.
+- The gateway clock (login `text-t-clock` / `-sm`, wizard
+  `text-t-clock-wizard`) uses the **same type voice as the desktop topbar
+  clock**: `font-[family-name:var(--hv-font-mono)]` with `data-numeric="true"`
+  (fonts.css's tabular-figure
+  hook — a plain `tabular-nums` utility loses to the unlayered `div` rule),
+  weight 600, `leading-none` and
+  `--hv-letter-spacing-tight` (−0.02em), in `--hv-login-clock` ink. The clock
+  keeps `leading-none` rather than the desktop bar's 1.1 box so the gateway
+  date stays inside the `pt-[140px]` clearance over the card (a 1.1 box pushed
+  it under the card edge at 720px height) — re-measure `tokens.css`'s
+  "off-rhythm offsets" note if either changes. The date
+  under it is a sentence-case `text-t-callout` (12px) on `--hv-space-1`, not
+  an uppercase eyebrow with off-scale tracking. Both screens share the
+  treatment; guard `login.spec.ts` **1.6** and the typography ladder suite.
+- The card header is one shared set of classes in `Login.svelte`
+  (`brandHeaderClass` / `brandLogoClass` / `brandTitleClass` /
+  `brandSubtitleClass`), used by all four modes (credentials, 2FA, recovery,
+  forced password change). The logo tile stays; the brand is a real `<h1>` at
+  `text-t-title-1` (22px, 1.1 leading, −0.015em tracking) over a sentence-case
+  `<p>` subtitle at `text-t-body` (13px) carrying the step label — never an
+  11px uppercase eyebrow. Spacing comes from the scale: `--hv-card-padding`
+  (32px, 24px compact at ≤480px) around the header, `--hv-space-4` (16px)
+  logo → title and `--hv-space-1` (4px) title → subtitle. The card is **one
+  box**: no hairline separates the brand block from the form (removed
+  2026-11-27 on request) — padding alone groups them, and the header carries
+  no bottom border. Guard:
+  `login.spec.ts` **1.5** measures the computed sizes, gaps and the absent
+  header border; the typography
+  suite's role table and 1.25× scaling checks pin the two type steps.
 - Raw `<input>`/`<button>` elements keep the trailing `!` important modifier
   on their visual utilities as belt-and-braces. `base.css`'s global
   `input`/`button` defaults (`width:100%`, white background, `--hv-primary`
@@ -1206,10 +1291,12 @@ These are correctness rules, enforced by review and by the E2E
   hues).
   A new page-scoped palette must be contrast-checked before landing.
   The accent counts both as text and as fill: its shipped default `#2E72C9`
-  clears 4.5:1 behind white text *and* as text on `--hv-surface` and the
-  `--hv-primary-*` tints — the retired default `#4a90d9` did neither
-  (≤3.34:1) and is still rewritten server-side by
-  `handlers::settings::normalize_accent` (2026-09-23). Same rule for the
+  clears 4.5:1 behind white text *and* as text on `--hv-surface`, while the
+  retired default `#4a90d9` did neither with 3.34:1 or less and is still
+  rewritten server-side by `handlers::settings::normalize_accent`
+  (2026-09-23). It does **not** clear 4.5:1 as text on the
+  `--hv-primary-*` washes (3.9–4.2:1, see the tint bullet below), so
+  small text there uses `--hv-primary-700`. Same rule for the
   brand gradient `--hv-app-accent-grad`: its light stop starts at `#3275C4`
   (4.69:1 with white), never lighter. Component palettes obey the same
   floor: the shared avatar palette (`$lib/utils/avatars.ts` — single source

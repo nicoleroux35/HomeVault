@@ -65,7 +65,7 @@ that grant.
 | `/explorer/copy` | POST | `?source=&destination=` | copy; for a **directory** source, starts a tracked background job instead of blocking (see Advanced pool/job pattern below). A single file answers `method` (`clone` \| `kernel_copy` \| `stream`), `instant` and `bytes` — see *Instant copy (reflink)* |
 | `/explorer/move` | POST | `?source=&destination=` | move; for a directory, tries an instant atomic rename first, only uses a tracked job as a cross-filesystem fallback. A same-filesystem file move answers `method: null` (an atomic rename copies nothing, so no method is claimed) |
 | `/explorer/instant-copy` | GET / PUT | `{ mode }` (PUT) | instant-copy policy (see *Instant copy (reflink)*); GET any signed-in, PUT admin |
-| `/explorer/permissions` | GET/POST | `?path=&mode=` | read/set POSIX mode; POST requires `full` (it rewrites the ACL mask) |
+| `/explorer/permissions` | GET/POST | `?path=&mode=` | read/set POSIX mode; POST requires `full` (it rewrites the ACL mask). GET answers `permissions` (the owner triad the list shows, `rw-`) **and** `mode` (the real three-octal-digit mode, `644`) — the chmod dialog must offer the latter (2026-11-22) |
 | `/explorer/preview` | GET | `?path=` | text/image preview; `previewable: false` (no `content`) for anything that isn't text-like or an image; honours `disable_download` |
 | `/explorer/extract` | POST | `?path=&destination=` | extract archive; checks the required tool (`tar`/`unzip`/`7z`/`gunzip`) is installed first and returns a clear error instead of a raw exec failure |
 | `/explorer/compress` | POST (JSON body) | `{ paths: string[], destination, format? }` | create an archive from one or more items sharing the same parent dir; `format` is `"zip"` (only if a `zip` binary is detected) or the default `"tar.gz"` |
@@ -87,10 +87,10 @@ that grant.
 | `/explorer/save` | POST | `{ path, content }` | inline text/code editor — atomic temp-file + rename, 5 MB cap |
 | `/explorer/snapshots` | GET | `?path=` | ZFS snapshots covering that path, each with a read-only `browse_path` under `.zfs/snapshot/` (the per-share snapshot list, which also covers Btrfs, is `/api/shares/{name}/{type}/snapshots`) |
 | `/explorer/eject` | POST (admin) | `?path=<mount>` | safe-eject a removable drive — guarded by `is_removable_block_device` (can never `umount` an internal disk) |
-| `/explorer/recents` | GET / POST / DELETE | `?path=<key>` (POST) | the session user's recently-visited folders: list (newest first), touch (record/refresh one), clear (all). Stored server-side, per user, in `recent_repo` (`explorer_recents`, migration 039) — not `localStorage` |
+| `/explorer/recents` | GET / POST / DELETE | `?path=<key>` (POST) | the session user's recently-visited folders: list (newest first), touch (record/refresh one), clear (all). Stored server-side, per user, in `recent_repo` (`explorer_recents`, migration 039) — not `localStorage`. Each row carries `available` (2026-11-22): a folder that was renamed, trashed or ejected keeps its row but is flagged, and the sidebar/dashboard card hide the flagged ones instead of offering a dead click |
 | `/explorer/tags` | GET / POST / DELETE | `?path=` / `{ path, tag }` / `{ path, tag }` | private file/folder tags per user; list can be scoped to one path |
 | `/explorer/history` | GET | `?path=` | **Rewind** — the snapshot timeline covering that file/folder, oldest→newest, each with a read-only path: `.zfs/snapshot/…` on a ZFS dataset, `.snapshots/<share>/<name>/…` on Btrfs. Empty when neither backend covers the path |
-| `/explorer/network-discovery` | GET (admin) | — | **SMB/network discovery** — nearby shares found via `smbtree` (SMB workgroups/hosts/shares) and Avahi/mDNS (`_smb._tcp` etc.), returned as a flat `NetworkResource[]` (`kind`, `name`, `host`, `address`, `share?`). Best-effort: missing tools yield an empty list, never an error |
+| `/explorer/network-discovery` | GET | — | **SMB/network discovery** — nearby shares found via `smbtree` (SMB workgroups/hosts/shares) and Avahi/mDNS (`_smb._tcp` etc.), returned as a flat `NetworkResource[]` (`kind`, `name`, `host`, `address`, `share?`), plus `tools: { smbtree, avahi }` so the panel can tell "nothing nearby" from "no discovery helper installed" (2026-11-22). Best-effort: missing tools yield an empty list, never an error |
 | `/explorer/format` | POST (admin) | `{ device, fstype, label? }` | format a block device as `ext4` or `exfat` (`mkfs.*` under `sudo`). `fstype` is validated against the two-value allow-list and the device against the available-disk list **before** any `mkfs` runs |
 
 `/copy`, `/move`, `/upload` also take `?strategy=overwrite\|keep_both\|skip`
@@ -216,13 +216,18 @@ Invariants (treat as easy to break):
 - Links default to **`anyone` + 30-day expiry** (secure by default); the
   caller can pick `signed_in` or `expires_days: 0` (never). Revoking a link
   cuts access immediately.
-- Only **files** are shareable by link (a directory → 400); path access is
+- **Files and folders** are shareable by link: a folder is served as a
+  `tar.gz` snapshot built once at creation (under
+  `{DATA_DIRECTORY}/share-archives/`), so ranges, digests and the download cap
+  keep working — re-create the link to refresh the snapshot. Path access is
   gated by the same `PathGuard` check as every Explorer handler, so a
-  non-admin can only share files inside their allowed roots.
-- `signed_in` links require a valid session via the **`x-session-token`
-  header only** — the session token is never accepted in the public URL's
-  query string (would leak into access logs), so a bare browser tab to a
-  `signed_in` link returns 401 (the public page says so and links to sign-in).
+  non-admin can only share paths inside their allowed roots.
+- `signed_in` links require a valid session, taken from the
+  **`x-session-token` header** (API clients) **or** the `hv_session` login
+  cookie (a browser tab, which cannot send a header). The session token is
+  never accepted in the public URL's query string (would leak into access
+  logs), so a bare browser tab with no login cookie to a `signed_in` link
+  returns 401 (the public page says so and links to sign-in).
 - Unknown/expired/revoked/spent tokens all answer the same "not found" error so
   the URL can't be used to probe which links ever existed; deletion only happens
   by an owner or an admin (403 otherwise).
@@ -504,6 +509,10 @@ polish:
 - **The mounts list is bounded** (`max-h-64 overflow-y-auto`) so a host with
   many filesystems scrolls the evidence instead of pushing the policy radios
   out of reach — the same class of bug, one mount table further along.
+- **Saving is non-blocking (2026-11-24).** A successful PUT shows a toast,
+  not a `ConfirmDialog` alert. The policy is non-destructive and the user may
+  compare both choices in one visit; a modal confirmation covered the radio
+  group and forced a dismissal between every change.
 
 ## Global file search across roots (QW-12, 2026-10-31)
 
@@ -720,9 +729,14 @@ This pass closed the four blocking File Explorer findings.
   a ticket bound to **(user, path)** (TTL 15 s, single-use — the old ticket was
   bound to nothing and could watch any `?path=` the caller typed). The SSE
   endpoint redeems the ticket only for exactly that path and returns the owning
-  user; events are filtered with a **component-based** `Path::starts_with`
-  (a plain string prefix would leak changes inside `/media/raid2` into a watch
-  on `/media/raid`). A `WatchGuard` (RAII `unwatch_path`) lives inside the SSE
+  user. The underlying inotify watch is **non-recursive**, so the SSE filter
+  accepts only the watched directory itself or its **direct children**
+  (`Path::parent()` comparison). A prefix match was too broad: every absolute
+  path starts with `/`, so browsing the root received mutations from every
+  other watched directory and continuously re-listed `/`. Only create, modify
+  and remove events are broadcast; `notify` reports directory opens as
+  `Access`, and relaying those made each listing trigger another SSE refresh
+  and another listing. A `WatchGuard` (RAII `unwatch_path`) lives inside the SSE
   stream, so disconnects release the inotify watch instead of accumulating
   until `max_user_watches` was exhausted.
 - **Resumable upload sessions are owned** (`/upload/session`, `/upload/chunk`,
@@ -867,6 +881,14 @@ work, and the last one whose host commands had no deadline.
 
 - Every path is checked by `PathGuard`; attempts outside allowed roots are
   rejected server-side. Don't rely on the client to enforce this.
+- **The effective `DATA_DIRECTORY` is one of those roots** (2026-11-30). The
+  default list (`ExplorerSettings::default_roots`) adds the base directory
+  returned by `paths::base_dir()` — the `DATA_DIRECTORY` override when set,
+  the compiled-in `/var/lib/homevault` otherwise — once. Before that only the
+  default was listed, so on a deployment that overrides `DATA_DIRECTORY` (test
+  instance, separate data disk, container) `POST /api/syncthing/folders`
+  refused a path under a directory HomeVault itself owned, with *"must be
+  inside a storage location HomeVault manages"*.
 - **Handlers use the canonical path returned by `PathGuard::validate` for the
   actual filesystem work, never the raw input.** Validating a path and then
   operating on the un-canonicalised string is a TOCTOU gap (a symlink swapped
@@ -1008,6 +1030,59 @@ work, and the last one whose host commands had no deadline.
   listing. When multiple sidebar roots share the same `kind` (e.g. `/media` and
   `/mnt` both classify as `media`), `rootLabel` appends the root path so the
   sidebar and breadcrumb stay distinct.
+- **The file dialogs take a *name*, never a path (2026-11-22).** "New folder"
+  and "Rename" refuse an entry name that contains `/` or `\`, is `.`/`..`, holds
+  a control character or exceeds 255 bytes; the rule is shown live next to the
+  field and the primary action is disabled while it holds. Typing
+  `mauvais/nom` used to create a two-level tree from one dialog (the name was
+  joined into a path), and the rename failed with a raw
+  `IO error: No such file or directory`. Found live, fixed in the UI; the API's
+  `rename` still takes a full destination path, which the PathGuard validates.
+- **The chmod dialog offers the file's real mode (2026-11-22).** The listing's
+  `permissions` field is a display summary (owner triad only), so deriving an
+  octal mode from it proposed `006` for a `0664` file — applying the dialog's
+  own default would have removed the owner's read/write. The dialog reads
+  `GET /explorer/permissions` (which now answers `mode`) and keeps Apply
+  disabled until it knows the value; an invalid typed mode shows the rule
+  inline instead of silently doing nothing.
+- **A background refresh never hides a folder that is gone (2026-11-22).** The
+  live watcher re-lists the open folder quietly and swallows *transient*
+  failures — but when the folder itself was deleted or renamed (another
+  session, another user, an ejected disk) the listing is no longer true, so the
+  Explorer drops the stale entries and shows the error banner with the reason
+  and a Retry. Before, it kept the old (empty) listing and the folder read
+  "This folder is empty" forever. The classifier is
+  `frontend/src/lib/utils/listingFailure.ts` (`isGoneFailure`), which recognises both the
+  localised "Path not found" wording and the English `os error 2/20` detail the
+  OS sentence keeps.
+- **A recent folder that vanished is flagged, not offered (2026-11-22).**
+  `available` is computed server-side (one bounded blocking pass, fail-open on
+  timeout); the sidebar and the dashboard widget drop `available: false`
+  entries. Before, every deleted/renamed folder stayed clickable forever and
+  landed on "Path not found".
+- **Explorer errors are localised (2026-11-22).** `Failed to list directory:
+  Path not found: …`, `Failed to rename item: IO error: …` and the
+  `browser::BrowserError` variants go through `serverMessages.ts`, so the list
+  banner and every toast read in the interface language. Permission failures
+  wrapped by mkdir/rename/delete handlers also map to the Explorer permission
+  message before the OS-specific English detail reaches the dialog. The
+  OS-level rule (`server.permission_denied`) is ordered **before** the
+  per-action rules (`explorer.mkdir_failed_detail`,
+  `explorer.rename_failed_detail`): the generic `rename` pattern matches
+  first otherwise and the refusal stays in English. The dialog stays open on
+  a refusal — the reason is shown next to the action, not in a toast that
+  disappears.
+- **A refusal is painted above the dialog that raised it (2026-11-24).** Every
+  dialog in the app shares `z-index: 50`, so the DOM order decides the paint
+  order. The Explorer's `ConfirmDialog` was mounted inside the `PageLayout`,
+  i.e. *before* the action modals ("New folder", "Rename", "Format drive"…):
+  a refusal raised while one of them was open — the host refuses a folder
+  creation at `/`, for instance — was painted **under** the modal, and its
+  "Close" button could not be clicked at all. The user was stuck between two
+  dialogs with the reason hidden. The `ConfirmDialog` is therefore mounted
+  last, after every action modal. The alert closes on its own; the action
+  dialog stays open so the user can correct the attempt. E2E `3.4` pins the
+  order and the reachability of the "Close" button.
 - **Rewind restores by copy, not by writing into the snapshot.** The snapshot
   path is read-only (`.zfs/snapshot/…`, or `.snapshots/<share>/<name>/…` on
   Btrfs); "restore" copies the old version out to a chosen destination, so a

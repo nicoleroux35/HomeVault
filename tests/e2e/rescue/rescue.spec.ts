@@ -258,6 +258,37 @@ test.describe('1 — Page load', () => {
     const empty = win(page).locator('[data-testid="rescue-empty"]');
     await expect(list.or(empty)).toBeVisible();
   });
+
+  test('1.7 — a failed discovery names its reason instead of claiming "none"', async ({
+    page,
+  }) => {
+    // A failed `lsblk` probe used to render "No block devices detected" and a
+    // failed tool probe "Not Found" — two claims the probe never made.
+    await page.route('**/api/rescue/tools', (route) =>
+      route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: false, message: 'tool probe exploded' }),
+      }),
+    );
+    await page.route('**/api/rescue/devices', (route) =>
+      route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: false, message: 'lsblk refused' }),
+      }),
+    );
+
+    await gotoRescue(page, adminTokens);
+    // The first failure names itself; the screen does not present the failed
+    // answer as a state of the host.
+    await expect(win(page).locator('[data-testid="rescue-discovery-error"]')).toContainText(
+      /tool probe exploded|lsblk refused/,
+    );
+    await expect(win(page).locator('[data-testid="rescue-tool-badge"]')).toHaveText(
+      /unknown|inconnu|unbekannt|desconocido/i,
+    );
+  });
 });
 
 // ===========================================================================
@@ -736,6 +767,70 @@ test.describe('5 — Submission flows', () => {
       // structure isn't this suite's concern) — either way, no crash.
       await expect(win(page).locator('[data-testid="rescue-diagnostic-grid"]')).toHaveCount(0);
     });
+  });
+
+  test('5.6 — the TestDisk deep scan shows the report it produced', async ({ page }) => {
+    // The endpoint answers `{ message, log }`; until 2026-11 the screen parsed
+    // that response and displayed nothing, so a completed scan looked exactly
+    // like a click that did nothing.
+    await gotoRescue(page, adminTokens);
+    await page.route('**/api/rescue/testdisk/rebuild', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          data: {
+            message: 'TestDisk scan completed',
+            log: 'Partition  Start   End     Size in sectors\n 1 P Linux  2048 262143 260096',
+          },
+        }),
+      });
+    });
+
+    await switchTab(page, 'TestDisk');
+    const options = await win(page).locator('#rescue-td-device option').all();
+    if (options.length < 2) {
+      test.skip(true, 'needs at least one real block device to select');
+    }
+    await win(page).locator('#rescue-td-device').selectOption(
+      (await options[1].getAttribute('value')) ?? '',
+    );
+    await win(page).locator('button', { hasText: 'Deep Scan' }).click();
+
+    const result = win(page).locator('[data-testid="rescue-deep-scan-result"]');
+    await expect(result).toBeVisible({ timeout: 10_000 });
+    await expect(result).toContainText('TestDisk scan completed');
+    // The transcript itself — that is what the admin came for.
+    await expect(result.locator('pre')).toContainText('1 P Linux');
+  });
+
+  test('5.7 — a started mdadm repair says so instead of staying silent', async ({ page }) => {
+    await gotoRescue(page, adminTokens);
+    await page.route('**/api/rescue/mdadm/repair', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          data: { message: 'A repair is running on /dev/md0' },
+        }),
+      });
+    });
+
+    await switchTab(page, 'mdadm');
+    await win(page).locator('#rescue-md-name').fill('/dev/md0');
+    await win(page).locator('button', { hasText: 'Repair' }).first().click();
+
+    // The server's own sentence reaches the notification centre; before the
+    // fix the success branch had no else and nothing appeared anywhere.
+    await page.locator('.hv-notif-btn').click();
+    await expect(
+      page.locator('.notifications-panel .notification-message', {
+        hasText: 'A repair is running on /dev/md0',
+      }),
+    ).toBeVisible({ timeout: 10_000 });
+    await page.locator('.hv-notif-btn').click().catch(() => {});
   });
 });
 

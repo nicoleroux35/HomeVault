@@ -122,8 +122,15 @@
     widgetLayoutStore.setOrder(order);
   }
 
+  /**
+   * "Reset to default" restores the **shipped** desktop: no pinned widget, the
+   * catalog order, and every monitor off (the default since 2026-10-19 — a
+   * fresh install opens on a clean desktop, like the Widgets app's own reset).
+   * It used to switch every widget **on** instead, which filled the desktop
+   * with eleven panels the operator never asked for.
+   */
   function resetLayout() {
-    for (const d of WIDGET_DEFS) d.setVisible(true);
+    for (const d of WIDGET_DEFS) d.setVisible(false);
     widgetLayoutStore.set({ featured: [], order: WIDGET_DEFS.map((d) => d.id) });
     capNotice = '';
   }
@@ -200,9 +207,12 @@
 
   <!-- All widgets -->
   <section aria-labelledby="ew-all-h">
-    <h2 id="ew-all-h" class="m-0 mb-3 text-c-md font-semibold text-[var(--hv-shell-text-strong)]">
+    <h2 id="ew-all-h" class="m-0 mb-1 text-c-md font-semibold text-[var(--hv-shell-text-strong)]">
       {$t('edit_widgets.all_title')}
     </h2>
+    <p data-testid="edit-widgets-all-hint" class="m-0 mb-3 text-c-base text-[var(--hv-shell-text-2)]">
+      {$t('edit_widgets.all_hint')}
+    </p>
     <div
       data-testid="edit-widgets-all"
       class={cn('flex flex-col gap-2 p-3 rounded-xl border-2 border-dashed', dragOverZone === 'all' ? 'border-[var(--hv-primary)]' : 'border-transparent')}

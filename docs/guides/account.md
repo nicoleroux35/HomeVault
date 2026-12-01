@@ -30,16 +30,35 @@ sessions and recent sign-in history, opened from the desktop topbar user menu.
 
 ## Frontend
 
-- `frontend/src/routes/Account.svelte` — two `SectionCard`s: "Active sessions"
-  (per-row revoke button, "This device" badge, "Log out all others" with a
-  confirm dialog, refresh) and "Recent logins".
-- `frontend/src/lib/services/api.ts`: `disableMy2FA`, `getMy2FABackupCodes`,
-  `getMySessions`, `revokeSessions(ids)`, `revokeAllSessions`,
-  `getUserLoginHistory`.
-- Opened from `frontend/src/routes/Desktop.svelte` (lazy `Account` import,
-  `openAccount`, topbar user dropdown "My Account" item).
+`frontend/src/routes/Account.svelte` is not a route: it is a desktop app window
+(app id `account`) opened from the topbar user menu, lazy-imported by
+`frontend/src/routes/Desktop.svelte` (`openAccount`). One `PageLayout` hosts a
+two-column grid of `SectionCard`s (one column under 880px):
+
+| Card | Content and actions |
+|---|---|
+| Identity header | Avatar (`UserAvatar`, regenerate button → `POST /auth/me/avatar`), full name / `@username · email`, "Member since", the 2FA state badge |
+| Profile | Read-only username, editable full name + email, "Save profile" → `PUT /users/{me}`. The e-mail is optional but validated server-side (`AuthService::update_user`) — the button is not a form submit, so `type="email"` never runs; a refused address is a `400` and nothing is written |
+| Password | Current + new + confirm, inline validation (length, mismatch, wrong current password, reuse), "Update password" → `PUT /users/{me}/password` |
+| Two-factor authentication | Enrolment (secret + `otpauth://` link + 6-digit code + password), backup codes, disable form (`POST /auth/2fa/setup`) |
+| Active sessions | `GET /security/sessions`, per-row revoke, "This device" badge, "Log out all others" (confirm) |
+| Trusted devices | `TrustedDevicesCard` — `GET /identity/trusted-devices`, per-row and bulk revoke |
+| Passkeys | `PasskeysCard` — `GET /passkeys`, add / rename / revoke (see [Identity](./identity.md)) |
+| Rescue address | `RescueEmailCard` — two-step verify (`POST /identity/rescue-email`, `/verify`, `DELETE`) |
+| Recent sign-ins | `GET /security/login-history/{me}` — IP, success/failure, timestamp, user agent |
+
+- `frontend/src/lib/services/api.ts`: `updateMyAvatar`, `getMySessions`,
+  `revokeSessions(ids)`, `revokeAllSessions`, `getUserLoginHistory`,
+  `disableMy2FA`, `getMy2FABackupCodes`, `getTrustedDevices`,
+  `revokeTrustedDevice`, `revokeAllTrustedDevices`, `getRescueEmail`,
+  `setRescueEmail`, `verifyRescueEmail`, `clearRescueEmail`, `getPasskeys`,
+  `deletePasskey`.
 - The `isSelf` branch in `Users.svelte::handlePassword` shares the same
   session-invalidation behavior.
+- Every refusal the API answers goes through `localizeServerMessage()`
+  (`frontend/src/lib/utils/serverMessages.ts`), so a French UI names the reason
+  in French: `Invalid verification code` → `account.2fa_code_wrong`,
+  `Invalid password` → `account.current_password_wrong`.
 
 ## Invariants
 
@@ -50,8 +69,25 @@ sessions and recent sign-in history, opened from the desktop topbar user menu.
 - **The session cards work on opaque ids, never on live tokens** — the list
   payload and the DOM must not contain `x-session-token` values. See
   [Security](./security.md) → *Session identifiers*.
+- **The profile e-mail is validated server-side (2026-11-21).** Both profile
+  forms save through a button, so the browser's `type="email"` check never runs
+  and `pas-un-email` used to be stored and printed in the identity line.
+  `AuthService::update_user` applies `identity::validate_rescue_email` (minus
+  the "required" half, surrounding spaces trimmed) and answers `400 Enter a
+  valid e-mail address` (`serverMessages.ts` → `users.email_invalid` in the four
+  locales); nothing is written on a refusal. Guards:
+  `tests/account_integration.rs`
+  `test_self_update_profile_rejects_an_invalid_email`, E2E `account.spec.ts`
+  4.6.
 - A full-page loading flicker after every save/2FA action was removed.
 - Disabling 2FA requires a non-empty password (validation error otherwise).
+- **A refused step-up credential never signs the owner out (2026-11-21).** A
+  wrong confirmation password or TOTP code on this screen is answered `400` by
+  `POST /auth/2fa/setup` and rendered inline. It used to be `401`, which the
+  SPA's global rule reads as an expired session: the token was cleared, the
+  window vanished and the person landed on `/login`. Guarded by
+  `tests/account_integration.rs` (`test_2fa_verify_wrong_code`,
+  `test_2fa_disable_wrong_password`) and E2E `account.spec.ts` 7.4 / 8.4.
 - **Editable since 2026-09-12** — `CLAUDE.md`'s frozen-area registry is gone, so
   `Account.svelte`, its api.ts methods, the `Account` import in
   `Desktop.svelte` and the `account.*` i18n keys are open to edits. The

@@ -358,18 +358,31 @@ pub async fn handle_vpn_get(
 pub async fn handle_wg_server_status(
     State(state): State<AppStateArc>,
     headers: HeaderMap,
-) -> HandlerResult {
-    let _username = guard_admin(&state, &headers).await?;
+) -> Response {
+    if let Err(resp) = guard_admin_response(&state, &headers).await {
+        return resp;
+    }
 
-    let server = vpn_mod::ensure_wireguard_server()
-        .await
-        .map_err(|e| err(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let server = match vpn_mod::ensure_wireguard_server().await {
+        Ok(server) => server,
+        Err(e) => {
+            // Provisioning writes `/etc/wireguard/wg0.conf`, runs `wg-quick`
+            // and touches iptables through `sudo`. A service account with no
+            // grant (a development instance, a broken sudoers rule) is a
+            // **capability** failure, not an internal error: the same rule
+            // groups, shares and the WiFi scanner already follow
+            // (`is_privilege_failure` → `503`). It used to answer `500`, which
+            // read as "the server is broken" and failed the VPN screen's own
+            // "no 5xx on a normal load" gate.
+            return if crate::utils::process::is_privilege_failure(&e) {
+                ResponseHelper::json_unavailable(crate::utils::process::describe_failure(&e))
+            } else {
+                ResponseHelper::json_internal_error(e)
+            };
+        }
+    };
 
-    Ok(Json(ApiSuccess {
-        success: true,
-        message: None,
-        data: Some(serde_json::json!({ "server": server })),
-    }))
+    ResponseHelper::json_success(serde_json::json!({ "server": server }))
 }
 
 /// GET /api/vpn/wireguard/peers - List provisioned peers with live status.
@@ -866,7 +879,13 @@ pub async fn handle_openvpn_create(
                 "Admin '{}' failed to save OpenVPN connection '{}': {}",
                 username, name, e
             ));
-            return Err(err(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e));
+            return Err(err(
+                axum::http::StatusCode::BAD_REQUEST,
+                format!(
+                    "The VPN configuration could not be written: {}",
+                    crate::utils::process::describe_failure(&e)
+                ),
+            ));
         }
         Err(e) => {
             return Err(err(

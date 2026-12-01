@@ -3,7 +3,7 @@
 # Runs weekly (and on demand) because instrumenting the whole crate is far
 # slower than the per-push unit gate. Two reports are produced:
 #   - frontend/lcov.info  (Vitest + v8, ratchet thresholds)
-#   - target/coverage/lcov.info (cargo-llvm-cov, lib tests)
+#   - target/coverage/lcov.info (cargo-llvm-cov, lib + integration tests)
 #
 # Raise `HV_COVERAGE_MIN_LINES` as the number improves; never lower it.
 name: coverage
@@ -50,13 +50,20 @@ jobs:
         run: cd frontend && npm ci
       - name: Frontend coverage
         run: cd frontend && npm run test:coverage
-      - name: Backend coverage (lib)
-        # A fresh checkout has no target/coverage: cargo-llvm-cov refuses to
-        # create the parent directory itself (run 43859895649 failed with
-        # "failed to create file target/coverage/lcov.info").
+      - name: Frontend app-wide coverage (ratchet)
+        run: cd frontend && npm run test:coverage:app
+      - name: Backend coverage (lib + integration)
+        # `--all-targets` measures the handlers through the integration suites
+        # as well as the pure units: the previous `--lib` gate ignored the
+        # largest part of the backend's real exercise. A fresh checkout has no
+        # target/coverage, and cargo-llvm-cov refuses to create the parent
+        # directory itself (run 43859895649 failed with "failed to create file
+        # target/coverage/lcov.info").
         run: |
           mkdir -p target/coverage
-          cargo llvm-cov --lib --lcov --output-path target/coverage/lcov.info --fail-under-lines "$HV_COVERAGE_MIN_LINES"
+          cargo llvm-cov --all-targets --no-fail-fast --lcov \
+            --output-path target/coverage/lcov.info \
+            --fail-under-lines "$HV_COVERAGE_MIN_LINES"
       - name: Backend coverage summary
         run: cargo llvm-cov report --summary-only
       - name: Upload coverage reports

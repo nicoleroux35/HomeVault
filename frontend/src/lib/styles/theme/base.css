@@ -562,6 +562,60 @@ input.hv-error:focus-visible {
    COVE DESKTOP ANIMATIONS
    ============================================ */
 
+/* Checkbox — the confirming gesture of a check (2026-11-27).
+   The 16px box stays put; the tick arrives inside it (under-scaled on the
+   first frame, sprung to rest) and the box breathes ONE brand-tinted ring at
+   the same instant. Transform/opacity/box-shadow only, so it composites on
+   the GPU. Reduced motion needs nothing extra: base.css zeroes every duration
+   under `prefers-reduced-motion: reduce`.
+
+   It is a ONE-SHOT, not a state style. `ui/checkbox/checkbox.svelte` raises
+   `data-check-pop` only for the click that turns a box ON (and withdraws it
+   after the gesture), so a box that renders already-checked — a saved
+   preference, a pre-filled form — never plays it on mount, and the gesture
+   replays on every later check. Applying it from `[data-state='checked']`
+   instead would fire on first paint for every pre-checked box in the app. */
+@keyframes hv-check-mark {
+  0% {
+    transform: scale(0.35);
+    opacity: 0;
+  }
+  55% {
+    transform: scale(1.12);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes hv-check-ring {
+  0% {
+    box-shadow: 0 0 0 0 var(--hv-checkbox-check-ring);
+  }
+  100% {
+    box-shadow: 0 0 0 var(--hv-checkbox-check-ring-size) transparent;
+  }
+}
+
+[data-slot='checkbox'] {
+  /* The fill/border change used to be instant while only the shadow eased;
+     one short shared transition makes the state read as one gesture. */
+  transition:
+    background-color var(--hv-transition-fast) var(--hv-ease-default),
+    border-color var(--hv-transition-fast) var(--hv-ease-default),
+    box-shadow var(--hv-transition-fast) var(--hv-ease-default);
+}
+
+[data-slot='checkbox'][data-check-pop] {
+  animation: hv-check-ring var(--hv-transition-base) var(--hv-ease-out) both;
+}
+
+[data-slot='checkbox'][data-check-pop] [data-slot='checkbox-indicator'] > svg {
+  animation: hv-check-mark var(--hv-transition-base) var(--hv-spring-easing) both;
+}
+
 /* Bounce-in (apparition) */
 @keyframes hv-bounce-in {
   0%   { opacity: 0; transform: scale(0.3) translateY(20px); }

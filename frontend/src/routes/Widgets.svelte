@@ -109,7 +109,7 @@
         {:else}
           <span
             data-testid="widgets-tile-add"
-            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[var(--hv-radius-default)] bg-[var(--hv-neutral-100)] text-[var(--hv-neutral-600)] text-sm font-semibold flex-none group-hover:bg-[var(--hv-primary)] group-hover:text-white"
+            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[var(--hv-radius-default)] bg-[var(--hv-neutral-100)] text-[var(--hv-shell-text-2)] text-sm font-semibold flex-none group-hover:bg-[var(--hv-primary)] group-hover:text-white"
           >
             <IconCirclePlus size={16} strokeWidth={1.8} />
             {$t('widgets.add')}

@@ -130,6 +130,13 @@ export interface DraftValues {
       endpoint: string;
       body_template: string;
       recipient: string;
+      /**
+       * Provider headers as the server holds them. There is no editor for
+       * them, so the draft only carries the loaded list through to the next
+       * save — sending `[]` unconditionally erased a configured channel's
+       * extra headers.
+       */
+      extra_headers: Array<[string, string]>;
       /** The token as typed. Never hydrated from the server, which only says
        *  `token_set`; blank therefore means "keep the stored one". */
       token: string;
@@ -192,6 +199,7 @@ export const draft = $state<DraftValues>({
       endpoint: '',
       body_template: '{"to":"%to%","text":"%text%"}',
       recipient: '',
+      extra_headers: [],
       token: '',
       token_set: false,
     },
@@ -316,7 +324,12 @@ let _error = $state(false);
 const onSavedCallbacks = $state<Record<string, (() => void)[]>>({});
 
 export function onGroupSaved(group: SettingsGroup, cb: () => void) {
-  (onSavedCallbacks[group] ||= []).push(cb);
+  // Assign first, then push through the stored (proxied) array. The
+  // `(record[group] ||= []).push(cb)` shorthand pushes into the right-hand
+  // side, not into the value the `$state` proxy stores, so the callback was
+  // silently dropped.
+  if (!onSavedCallbacks[group]) onSavedCallbacks[group] = [];
+  onSavedCallbacks[group].push(cb);
 }
 
 /** The group's full draft JSON — the dirty-comparison snapshot. */
@@ -397,6 +410,28 @@ export function syncWeatherFromStores(location: WeatherLocation | null, fields: 
   baselines['weather'] = snap('weather');
 }
 
+/**
+ * A group the server refused, carrying the sentence the API answered with.
+ *
+ * `saveAll()` used to count the failure and throw the group name away, so the
+ * button said "Not saved" and nothing on the screen said why. The message is
+ * what `SettingsSaveButton` surfaces in the notification centre (already
+ * localised by `api.ts` → `localizeServerMessage`).
+ */
+export class SettingsSaveError extends Error {
+  constructor(
+    public readonly group: SettingsGroup,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'SettingsSaveError';
+  }
+}
+
+function refuse(group: SettingsGroup, res: { message?: string; error?: string }): never {
+  throw new SettingsSaveError(group, res.message || res.error || '');
+}
+
 async function saveGroup(group: SettingsGroup): Promise<void> {
   switch (group) {
     case 'general': {
@@ -406,7 +441,7 @@ async function saveGroup(group: SettingsGroup): Promise<void> {
         mdns_enabled: draft.general.mdns_enabled,
         terminal_enabled: draft.general.terminal_enabled,
       });
-      if (!res.success) throw new Error(group);
+      if (!res.success) refuse(group, res);
       notices.hostname = res.data?.restart_required ? res.data.hostname_notice : null;
       // ROADMAP 13.4: the timezone is now applied to the host. A refusal
       // (no sudo, unknown zone on the host) is reported instead of looking
@@ -438,7 +473,7 @@ async function saveGroup(group: SettingsGroup): Promise<void> {
       };
       if (draft.email.smtp_password) data.smtp_password = draft.email.smtp_password;
       const res = await api.updateEmailSettings(data);
-      if (!res.success) throw new Error(group);
+      if (!res.success) refuse(group, res);
       break;
     }
     case 'notifications': {
@@ -455,14 +490,16 @@ async function saveGroup(group: SettingsGroup): Promise<void> {
           endpoint: draft.notifications.sms.endpoint,
           body_template: draft.notifications.sms.body_template,
           recipient: draft.notifications.sms.recipient,
-          extra_headers: [],
+          extra_headers: draft.notifications.sms.extra_headers.map(
+            (h) => [...h] as [string, string],
+          ),
           // Blank keeps the stored token: the server treats an empty value as
           // "unchanged", which is the only way an admin can edit the number
           // without re-typing a credential the API never shows them.
           token_sealed: draft.notifications.sms.token,
         },
       });
-      if (!res.success) throw new Error(group);
+      if (!res.success) refuse(group, res);
       break;
     }
     case 'update': {
@@ -470,7 +507,7 @@ async function saveGroup(group: SettingsGroup): Promise<void> {
         check_frequency: draft.update.check_frequency,
         release_manifest: draft.update.release_manifest,
       });
-      if (!res.success) throw new Error(group);
+      if (!res.success) refuse(group, res);
       break;
     }
     case 'appearance': {
@@ -478,7 +515,7 @@ async function saveGroup(group: SettingsGroup): Promise<void> {
         wallpaper: draft.appearance.wallpaper,
         accent_color: draft.appearance.accent_color,
       });
-      if (!res.success) throw new Error(group);
+      if (!res.success) refuse(group, res);
       break;
     }
     case 'autostart': {
@@ -495,7 +532,7 @@ async function saveGroup(group: SettingsGroup): Promise<void> {
         if (accepted !== undefined) {
           draft.autostart = JSON.parse(accepted);
         }
-        throw new Error(group);
+        refuse(group, res);
       }
       notices.autostart = null;
       break;
@@ -503,7 +540,7 @@ async function saveGroup(group: SettingsGroup): Promise<void> {
     case 'ai': {
       if (!draft.ai.model) break;
       const res = await api.chatSetModel(draft.ai.model);
-      if (!res.success) throw new Error(group);
+      if (!res.success) refuse(group, res);
       break;
     }
     case 'widgets': {
@@ -533,7 +570,7 @@ async function saveGroup(group: SettingsGroup): Promise<void> {
         key_path: draft.tls.mode === 'manual' ? draft.tls.key_path || null : null,
         redirect: draft.tls.redirect,
       });
-      if (!res.success) throw new Error(group);
+      if (!res.success) refuse(group, res);
       const d = (res.data as any)?.settings;
       setTlsSaveResult({
         requires_restart: !!((res.data as any)?.requires_restart ?? d?.requires_restart),
@@ -543,17 +580,17 @@ async function saveGroup(group: SettingsGroup): Promise<void> {
     }
     case 'antivirus': {
       const res = await api.updateAntivirusSettings(draft.antivirus);
-      if (!res.success) throw new Error(group);
+      if (!res.success) refuse(group, res);
       break;
     }
     case 'ransomware': {
       const res = await api.updateRansomwareSettings(draft.ransomware);
-      if (!res.success) throw new Error(group);
+      if (!res.success) refuse(group, res);
       break;
     }
     case 'snmp': {
       const res = await api.updateSnmpSettings({ community: draft.snmp.community, version: draft.snmp.version });
-      if (!res.success) throw new Error(group);
+      if (!res.success) refuse(group, res);
       break;
     }
   }
@@ -578,17 +615,39 @@ export async function saveAll(): Promise<number> {
   notices.autostart = null;
   notices.mdns = null;
   setTlsSaveResult(null);
+  _saveFailure = null;
   let failed = 0;
   for (const group of dirty) {
     try {
       await saveGroup(group);
       baselines[group] = snap(group);
       (onSavedCallbacks[group] || []).forEach((cb) => cb());
-    } catch {
+    } catch (err) {
       failed++;
+      // Keep the first refusal: the button turns red for every failure, but
+      // the admin needs the sentence that explains it (E2E 7.6).
+      if (!_saveFailure) {
+        _saveFailure = {
+          group,
+          message: err instanceof SettingsSaveError ? err.message : '',
+        };
+      }
     }
   }
   _saving = false;
   _error = failed > 0;
   return failed;
+}
+
+let _saveFailure = $state<{ group: SettingsGroup; message: string } | null>(null);
+
+/**
+ * Why the last `saveAll()` left a group unsaved, or `null`.
+ *
+ * Set from the failing group's own server sentence, cleared at the start of
+ * every save. `SettingsSaveButton` reads it to raise the reason in the
+ * notification centre, so "Not saved" is never the whole answer.
+ */
+export function getSaveFailure(): { group: SettingsGroup; message: string } | null {
+  return _saveFailure;
 }

@@ -406,7 +406,12 @@
   async function askDelete(task: ScheduledTask) {
     if (await dlg.ask($t('tasks.delete_confirm_msg', { name: task.name }))) {
       try {
-        await api.deleteScheduledTask(task.id);
+        const res = await api.deleteScheduledTask(task.id);
+        if (!res.success) {
+          formError = res.message || res.error || $t('tasks.delete_failed');
+        } else {
+          formError = '';
+        }
       } finally {
         await load();
       }
@@ -433,6 +438,9 @@
     }
   }
 
+  // `DataTable` renders `column.label` verbatim (it is not given keys); the
+  // labels are translated at the call site, where `$t` stays reactive — passing
+  // the keys straight through shipped `tasks.col_name` in every locale.
   const columns = [
     { id: 'name', label: 'tasks.col_name' },
     { id: 'type', label: 'tasks.col_type' },
@@ -450,6 +458,11 @@
       class: 'min-w-[200px] whitespace-nowrap',
     },
   ];
+
+  /** Column labels arrive as i18n keys; translate them where `$t` is reactive. */
+  function localizedColumns() {
+    return columns.map((c) => ({ ...c, label: c.label ? $t(c.label) : '' }));
+  }
 </script>
 
 <PageLayout
@@ -486,7 +499,7 @@
     {:else}
       <SectionCard title={$t('tasks.list_title')} description={$t('tasks.list_desc')} data-testid="tasks-list">
         <DataTable
-          {columns}
+          columns={localizedColumns()}
           rows={tasks}
           rowKey={(r) => r.id}
           label={$t('tasks.heading')}
@@ -527,7 +540,9 @@
                 {/if}
               </div>
             {:else if column.id === 'next'}
-              {formatDate(row.next_run_at)}
+              <!-- A paused task runs nothing: never show a stale next run
+                   (defensive — the API now clears it on pause). -->
+              {row.enabled ? formatDate(row.next_run_at) : '—'}
             {:else if column.id === 'actions'}
               <div class="flex items-center justify-end gap-1">
                 <button
@@ -647,7 +662,7 @@
         ]}
       />
     {:else if form.task_type === 'restic_check'}
-      <Input label={$t('tasks.field_repo_id')} id="taskRepoId" bind:value={form.repo_id} placeholder="repository id" helper={$t('tasks.field_repo_id_help')} />
+      <Input label={$t('tasks.field_repo_id')} id="taskRepoId" bind:value={form.repo_id} placeholder={$t('tasks.repo_id_placeholder')} helper={$t('tasks.field_repo_id_help')} />
       <Input label={$t('tasks.field_read_data_subset')} id="taskSubset" bind:value={form.subset} placeholder="10%" helper={$t('tasks.field_read_data_subset_help')} />
     {:else if form.task_type === 'power'}
       <Select

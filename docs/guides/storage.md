@@ -35,7 +35,7 @@ standalone `/snapshots/*` HTTP endpoints were removed, see
 | `POST /storage/virtual-disks/{name}/btrfs-layout` | admin | explicit legacy → `@`/`@snapshots` migration: moves snapshots/data, rewrites the two fstab entries, remounts on `subvol=@`; serialized, failure moves entries back. Legacy rollback stays `503` until this has run |
 | `POST /storage/virtual-disks/{name}/btrfs-rollback` | admin | `{ snapshot, confirm: true }` — in-place rollback on a migrated pool: safety snapshot, `@` swapped for the snapshot, previous `@` kept, both remounted and the recovery path run on failure |
 | `GET /storage/virtual-disks/{name}/scrub` | auth | current scrub / consistency-check status (ZFS `scan:` line, Btrfs `Status:` line, mdadm `sync_action`) + `in_progress` |
-| `GET /storage/importable-pools` | auth | "foreign" pools present on attached disks but not imported (ZFS `zpool import`, Btrfs `btrfs filesystem show` minus mounted UUIDs) |
+| `GET /storage/importable-pools` | auth | "foreign" pools present on attached disks but not imported (ZFS `zpool import`, Btrfs `btrfs filesystem show` minus mounted UUIDs, mdadm `--examine` minus the arrays `--detail --scan` reports by UUID) |
 | `POST /storage/import-pool` | admin | import a foreign pool — ZFS `zpool import [-N] <name>` (optional rename), Btrfs mount + `/etc/fstab` persistence |
 | `GET /storage/disks/{name}/smart/capabilities` | auth | whether `smartctl` supports this disk |
 | `GET /storage/disks/{name}/smart/test` | auth | running SMART self-test status |
@@ -171,6 +171,34 @@ acceptance (`tests/recovery_hardware_integration.rs`, `HV_RECOVERY_HW=1`)
 zeroes a loop-backed Btrfs primary superblock and proves `recover_one` lands on
 a `ro` mount.
 
+## Host diagnostics are always English (2026-11-22)
+
+Every decision this module makes about a tool's answer is a match on an English
+phrase: `DiskService::not_mounted_error` tolerates `umount …: not mounted`,
+`friendly_tool_error` recognises "busy"/"too small"/"in use"/"permission", and
+the mdadm/ZFS output parsers read English state words.
+
+On an appliance whose locale is French, German or Spanish, `util-linux`
+translates those diagnostics. **Destroying an mdadm virtual disk then failed on
+every non-English host**: the first unmount succeeded, the kernel-side
+`umount /dev/md/<name>` answered `non monté`, that no longer matched
+`not_mounted_error`, the teardown aborted — and the array was left unmounted,
+still assembled, with its `/etc/fstab` and `mdadm.conf` entries intact. The
+action could never complete, and the UI kept a stale "mounted at …" line.
+
+`crate::utils::process` now pins `LC_ALL=C` on every bounded child
+(`run_timed*`, the async twins, `run_timed_detached` and every pipeline stage).
+One choke point, so a future call site inherits the guarantee; the tool's
+diagnostics are stable whatever the host locale is.
+
+Destroy also had a second defect on the same path: it read the member list
+**after** `mdadm --stop`, where `mdadm --detail` can no longer answer, so the
+`--zero-superblock` loop never ran. The virtual disk disappeared from Storage
+while its members still carried the array's superblock — and the RAID wizard
+then refused them with "it carries an mdadm RAID superblock", i.e. the disks
+"destroy" claimed to free were unusable. The list is now read before anything
+is stopped or unmounted, and the members are really wiped.
+
 ## Deadlines on every host tool (2026-10-24, ROADMAP X.2)
 
 `PoolService` (`src/pools.rs`), `SnapshotService` (`src/snapshots.rs`) and the
@@ -230,6 +258,25 @@ idle box.
   pools** section appears above the list (`[data-testid="storage-importable-pools"]`)
   with an Import button per pool (`POST /storage/import-pool`); ZFS pools can
   be renamed on import. Both are admin-only for the mutating action.
+- **Every enumeration is shown in the reader's language (2026-11-22).** The API
+  carries a disk's `role`, its `smart_status`, a pool's `health` and a check's
+  `status` as bare English words; the card printed them verbatim. `$lib/utils/
+  storageDisplay.ts` maps each closed vocabulary to an i18n key
+  (`storage.role_*`, `storage.smart_*`, `storage.vd_health_*`,
+  `storage.scrub_*`) and the raw word stays as the health pill's tooltip. The
+  same file owns the capacity pair, which only knew GB/TB and therefore
+  rendered a 300 MB array as "0 GB / 0 GB".
+- **A virtual disk's health is the kernel's, not a missing field.** For the
+  native 1.2 metadata HomeVault writes, `mdadm --detail --scan` prints **no**
+  `state=`, so every healthy array showed a warning triangle and "Unknown".
+  `PoolService::get_mdadm_health` reads `/sys/block/mdX/md/degraded` and
+  `array_state` instead (`clean`, `degraded`, `inactive`).
+- **An assembled array is never offered as a foreign pool.** `mdadm --create
+  --name <name>` makes `--examine --scan` print `/dev/md/<name>` while the
+  kernel node is `/dev/md127`; the old name-only comparison against
+  `/sys/block` missed that and listed live, mounted virtual disks under "Pools
+  found on attached disks" with an Import button. The identity now comes from
+  the UUID (`mdadm --detail --scan`), which mdadm prints in both scans.
 - `frontend/src/lib/services/api.ts`: `getStorageDisks`, `getStoragePartitions`,
   `getStoragePools`, `getStoragePool`, `getStoragePoolDevices`,
   `getStorageRemovable`, `getStorageSystemDisk`, `getScrubStatus`,
@@ -359,10 +406,15 @@ legacy `DELETE` remains for API clients and has no re-auth.
   all match), unmounts each one and **aborts on the first failure** — before
   `mdadm --stop`, before the `mdadm.conf`/`fstab` cleanup, before any
   `--zero-superblock`. A second, kernel-side `umount <device>` check only
-  tolerates the "not mounted" outcome. The previous code was
-  `let _ = umount`, so a busy mount went on to lose its members' superblocks
-  while the filesystem was still mounted and being written to (unrecoverable
-  at the next remount).
+  tolerates the "not mounted" outcome (which is why the child runs under
+  `LC_ALL=C`, see "Host diagnostics are always English"). The previous code
+  was `let _ = umount`, so a busy mount went on to lose its members'
+  superblocks while the filesystem was still mounted and being written to
+  (unrecoverable at the next remount).
+- **The member list is read before the array is stopped (2026-11-22).** It has
+  to be: `mdadm --detail` only answers while the array exists. Read after
+  `--stop`, it came back empty, so `--zero-superblock` never ran and the
+  destroyed array's members stayed unusable for a new virtual disk.
 - **The destroy confirmation is typed.** Storage's Virtual-disks tab asks for
   the disk name (`ConfirmDialog` `requireText`, `dlg.ask(msg, { requireText })`)
   and keeps the danger button disabled until it matches exactly — every file

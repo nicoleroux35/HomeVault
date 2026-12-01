@@ -661,25 +661,42 @@ hv_rollback_binary() {
     return 0
 }
 
-# FIAB-03: keep the SQLite database from before an upgrade. The service must be
-# stopped first (the caller does), and `-wal`/`-shm` are copied with the main
-# file so the set is consistent. Stored under `data/backups/pre-update.db` so a
-# manual `--rollback` and the automatic one find the same copy.
+# FIAB-03/FIAB-25: keep the SQLite database from before an upgrade. The service
+# must be stopped first (the caller does), and `-wal`/`-shm` are copied with the
+# main file so the set is consistent. Stored under `data/backups/pre-update.db`
+# so a manual `--rollback` and the automatic one find the same copy.
+#
+# A power cut during the copy must never leave a torn `pre-update.db` that the
+# rollback would restore over a good database. Each file is copied to a
+# `.tmp` sibling and the main file is renamed **last**, so the snapshot either
+# does not exist or is complete; a crash mid-way leaves only `.tmp` files.
 hv_snapshot_database() {
     local data_dir="$1"
     local src="$data_dir/data/homevault.db"
     local dst="$data_dir/data/backups/pre-update.db"
     [[ -f "$src" ]] || return 0
     mkdir -p "$(dirname -- "$dst")" || return 1
-    cp -f -- "$src" "$dst" || return 1
-    local suffix
+
+    local suffix had_wal=0 had_shm=0
+    rm -f -- "$dst.tmp" "$dst-wal.tmp" "$dst-shm.tmp"
+    cp -f -- "$src" "$dst.tmp" || return 1
     for suffix in -wal -shm; do
         if [[ -f "$src$suffix" ]]; then
-            cp -f -- "$src$suffix" "$dst$suffix" || return 1
-        else
-            rm -f -- "$dst$suffix"
+            cp -f -- "$src$suffix" "$dst$suffix.tmp" || return 1
+            case "$suffix" in
+                -wal) had_wal=1 ;;
+                -shm) had_shm=1 ;;
+            esac
         fi
     done
+    sync
+
+    # Drop the previous set, then publish the sidecars before the main file:
+    # a crash before the main rename leaves no snapshot (never a mixed set).
+    rm -f -- "$dst" "$dst-wal" "$dst-shm"
+    if (( had_wal )); then mv -f -- "$dst-wal.tmp" "$dst-wal" || return 1; fi
+    if (( had_shm )); then mv -f -- "$dst-shm.tmp" "$dst-shm" || return 1; fi
+    mv -f -- "$dst.tmp" "$dst" || return 1
     sync
     return 0
 }
@@ -1065,10 +1082,16 @@ on_system_filesystem() {
 # root-helper redesign is a separate, security-reviewed change).
 sudo_is_classic() {
     command -v sudo >/dev/null 2>&1 || return 1
-    local resolved
+    local resolved banner
     resolved=$(readlink -f "$(command -v sudo)" 2>/dev/null || true)
     [[ "$resolved" != *sudo-rs* ]] || return 1
-    ! sudo -V 2>&1 | grep -qi 'sudo-rs'
+    # Captured, never piped into `grep -qi`: a `-q` consumer closes the pipe on
+    # its first match, `sudo` can then die of SIGPIPE, and `set -o pipefail`
+    # reports the pipeline as failed — which the `!` below would read as
+    # "classic sudo" while sudo-rs is the active one (the exact breakage this
+    # guard exists for). Same class as `pkg_available`.
+    banner=$(sudo -V 2>&1) || true
+    [[ "${banner,,}" != *sudo-rs* ]]
 }
 
 ensure_classic_sudo() {
@@ -1083,9 +1106,11 @@ ensure_classic_sudo() {
     apt-get install -y --no-install-recommends -qq sudo >/dev/null 2>&1 || true
     if command -v update-alternatives >/dev/null 2>&1; then
         local candidate
+        local candidate_banner
         while IFS= read -r candidate; do
             [[ -x "$candidate" ]] || continue
-            if ! "$candidate" -V 2>&1 | grep -qi 'sudo-rs'; then
+            candidate_banner=$("$candidate" -V 2>&1) || true
+            if [[ "${candidate_banner,,}" != *sudo-rs* ]]; then
                 update-alternatives --set sudo "$candidate" >/dev/null 2>&1 && break
             fi
         done < <(update-alternatives --list sudo 2>/dev/null || true)
@@ -1096,6 +1121,57 @@ ensure_classic_sudo() {
     fi
     err "sudo-rs is still active — run 'update-alternatives --config sudo', pick the classic sudo, then re-run."
     return 1
+}
+
+# --- Package probes (used by everything below, and by installer/tests) -----
+#
+# Declared here, above the `HV_LIB_ONLY` early return, so the shell suites can
+# source this file and exercise them directly instead of re-implementing them.
+
+# Is this Debian package actually installed and usable?
+# Reads dpkg's status field instead of `dpkg -s`: a package left in the
+# `config-files` state (removed, configuration kept) still answers positively
+# to `dpkg -s`, but it is NOT installed — the installer would then skip the
+# real install and ship the feature dead. Only `install ok installed` counts.
+#
+# The status is captured into a variable rather than piped into `grep -q`: this
+# file runs under `set -euo pipefail`, and a `-q` consumer closes the pipe on
+# its first match, which can kill the producer with SIGPIPE and turn a match
+# into a pipeline failure.
+pkg_installed() {
+    local status
+    status=$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) || return 1
+    [[ "$status" == "installed" ]]
+}
+
+# Does the current apt configuration actually offer this package for install
+# (as opposed to it just being present already)? Reads the *Candidate* line of
+# `apt-cache policy`. `LC_ALL=C` forces the label to the canonical English
+# spelling — without it, a localized system (French prints `Candidat :`, for
+# example) would make every such probe fail and the installer would mis-detect
+# availability on those machines.
+#
+# Regression (2026-11-22): this used to be
+# `apt-cache policy "$1" | grep -q "Candidate: [^(]"`, which is silently
+# **false for every package** under `set -o pipefail` — `grep -q` exits on its
+# first match, `apt-cache` dies of SIGPIPE, and the pipeline's status becomes
+# 141. Every alternate-name decision below therefore always took its fallback
+# branch, on exactly the releases where that fallback no longer exists:
+# 7z was requested as `p7zip-full` (gone from Debian 12+/Ubuntu 23.04+),
+# exFAT formatting as `exfat-utils` (gone from Ubuntu 24.04, `exfatprogs` is
+# the package), Docker Compose skipped the distro's `docker-compose-v2` and
+# added Docker's third-party repo every time, and `ensure_incus_repo` added the
+# bookworm-backports / Zabbly repository even when Incus was in the base repos.
+# Read the whole policy instead: no early exit, nothing to SIGPIPE.
+pkg_available() {
+    local policy
+    policy=$(LC_ALL=C apt-cache policy "$1" 2>/dev/null) || return 1
+    [[ "$policy" == *"Candidate: "* ]] || return 1
+    # `Candidate: (none)` = the package is known to apt but not installable
+    # from any configured source (removed from the release, or a component
+    # that is not enabled).
+    [[ "$policy" != *"Candidate: (none)"* ]] || return 1
+    return 0
 }
 
 # Sourced by `installer/tests/*.test.sh`: stop here.
@@ -1573,32 +1649,17 @@ done
 mkdir -p "/home/homevault"
 # Mount point base directories so the first RAID/pool/encrypted/rclone item
 # doesn't fail trying to create a subdirectory under root-owned /mnt/.
-mkdir -p /mnt/raid /mnt/pools /mnt/encrypted /mnt/rclone
+# `homevault-remote` is the Explorer's CIFS/NFS root (`src/remote_mounts.rs`);
+# the service creates one subdirectory per network location under it, which
+# only works when the root already exists and the unprivileged deployment has
+# its scoped `mkdir -p /mnt/*` grant.
+mkdir -p /mnt/raid /mnt/pools /mnt/encrypted /mnt/rclone /mnt/homevault-remote
 ok "Directories created under $INSTALL_DIR and $DATA_DIR"
 if on_system_filesystem "$DATA_DIR"; then
     warn "DATA_DIRECTORY ($DATA_DIR) is on the system disk: a system-disk failure loses accounts, shares and settings."
     echo -e "  Keep an off-machine backup (restic or a configuration archive) or reinstall with"
     echo -e "  ${C_BOLD}HV_DATA_DIR=/path/on/a/redundant/pool${C_RESET} (ZFS mirror / Btrfs RAID1 / mdadm)."
 fi
-
-# Dependency checker — is this Debian package actually installed and usable?
-# Reads dpkg's status field instead of `dpkg -s`: a package left in the
-# `config-files` state (removed, configuration kept) still answers positively
-# to `dpkg -s`, but it is NOT installed — the installer would then skip the
-# real install and ship the feature dead. Only `install ok installed` counts.
-pkg_installed() {
-    dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null | grep -qx installed
-}
-
-# Does the current apt configuration actually offer this package for
-# install (as opposed to it just being present already)? Reads the
-# *Candidate* line of `apt-cache policy`. `LC_ALL=C` forces the label to the
-# canonical English spelling — without it, a localized system (French prints
-# `Candidat :`, for example) would make every such probe fail and the
-# installer would mis-detect availability on those machines.
-pkg_available() {
-    LC_ALL=C apt-cache policy "$1" 2>/dev/null | grep -q "Candidate: [^(]"
-}
 
 # Install the packages in "$@" but ONLY the missing ones — never ask apt to
 # re-install something already present (idempotent re-runs and upgrades stay
@@ -1775,6 +1836,11 @@ install_optional miniupnpc "UPnP port mapping (upnpc)"
 # keeps a declined answer non-fatal, and the DHCP card hides its editors and
 # names the missing package when it is absent.
 install_optional dnsmasq "DHCP/TFTP/PXE server (dnsmasq)"
+# `nmap` carries the `broadcast-dhcp-discover` script the "is another DHCP
+# server already answering on this interface?" check runs before enabling the
+# address server (`DhcpServerService::detect_conflict`). Without it the check
+# cannot run at all, so a second server on the LAN would be enabled silently.
+install_optional nmap "DHCP conflict detection (nmap)"
 
 # Security tools (antivirus scanning, firewall). Non-fatal like the rest of
 # install_optional: HomeVault must still run fine if these are declined, and
@@ -1997,7 +2063,13 @@ init_incus_daemon() {
         sleep 1
     done
     [[ "$incus_active" -eq 1 ]] || return 0
-    if incus storage list --format csv 2>/dev/null | grep -q .; then
+    # Captured rather than piped into `grep -q`: an initialized daemon prints
+    # one line per pool, `grep -q` exits on the first, and `pipefail` would
+    # report the pipeline as failed — re-running `incus admin init --auto` on a
+    # daemon that is already initialized. Same class as `pkg_available`.
+    local incus_pools
+    incus_pools=$(incus storage list --format csv 2>/dev/null) || incus_pools=''
+    if [[ -n "$incus_pools" ]]; then
         ok "Incus daemon already initialized"
         return 0
     fi
@@ -2259,6 +2331,26 @@ install_ollama() {
     else
         warn "Ollama not installed — the AI assistant (Chat) will be disabled. To add it later: curl -fsSL https://ollama.com/install.sh | sh"
         return
+    fi
+
+    # Repair the daemon's home directory before starting it.
+    #
+    # Ollama's unit runs as `User=ollama` with `HOME=/usr/share/ollama`, and its
+    # own installer only creates that tree in the branch that *creates* the
+    # user. A host where the `ollama` account already exists (pre-seeded by an
+    # image, a package, or an earlier partial install) therefore keeps a home
+    # that may not exist at all: `systemctl restart ollama` then fails with
+    # `mkdir /usr/share/ollama: permission denied`, the unit crash-loops and the
+    # whole AI Assistant is dead behind a green install log. Verified on a real
+    # host on 2026-11-29 — `ollama list` worked (the CLI talks to the daemon
+    # over HTTP), while the daemon had never once started.
+    local ollama_home
+    ollama_home="$(getent passwd ollama 2>/dev/null | cut -d: -f6)"
+    ollama_home="${ollama_home:-/usr/share/ollama}"
+    if [[ ! -d "$ollama_home" ]] || [[ "$(stat -c '%U' "$ollama_home" 2>/dev/null)" != "ollama" ]]; then
+        mkdir -p "$ollama_home"
+        chown -R ollama:ollama "$ollama_home"
+        ok "Ollama home repaired ($ollama_home)"
     fi
 
     systemctl enable --now ollama &> /dev/null || true

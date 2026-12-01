@@ -37,9 +37,14 @@ gives the ok / warn / fail totals.
 ```json
 {
   "checks": [
-    { "id": "tls.enabled", "state": "fail",
+    { "id": "tls.enabled", "code": "tls.enabled.off", "state": "fail",
+      "params": {},
       "detail": "HTTPS is off, so the login form travels in clear text over the network",
-      "fix": "enable HTTPS/TLS in Settings → Security" }
+      "fix": "enable HTTPS/TLS in Settings → Security" },
+    { "id": "ports.https", "code": "ports.https_other", "state": "warn",
+      "params": { "port": "8443" },
+      "detail": "HTTPS listens on 8443, so links must include the port",
+      "fix": "forward port 443 to this port on the router, or run it on 443" }
   ],
   "state": "fail",
   "counts": { "ok": 0, "warn": 1, "fail": 1 }
@@ -48,6 +53,35 @@ gives the ok / warn / fail totals.
 
 `id` is stable API: the card keys its hints off it, so renaming one is a breaking
 change for the UI.
+
+### `code` + `params` — the localisation seam (2026-11-22)
+
+`detail` and `fix` are English: the API has no request-scoped locale, and the
+French, German and Spanish cards used to print them verbatim. Each branch now
+**names itself** (`code`, one per sentence — `tls.enabled` alone would not do,
+it has an "on" and an "off" sentence) and hands over the values the sentence
+interpolates (`%port%`, `%days%`, `%host%`, `%error%`…), all as strings.
+
+`frontend/src/lib/utils/serverMessages.ts::localizeReachabilityCheck` renders
+`reachability.detail_<code>` / `reachability.fix_<code>` from `src/i18n/*.toml`
+with those params; a client that does not know the code keeps `detail`, so the
+contract stays additive. `%error%` carries the authority's own message, which is
+English by nature and shown as-is.
+
+Adding a branch is two edits, and a test fails if you forget the second:
+`src/reachability.rs::CODES` (and `CODES_WITH_FIX`) must list the new code —
+`every_code_has_a_sentence_in_every_locale` walks them through all four
+catalogues, and `every_emitted_code_is_declared_and_unique` proves the list and
+`assess()` still agree in both directions.
+
+### The check title names the subject, never the verdict (2026-11-22)
+
+The per-check heading (`settings.reachability_check_<id>`) used to state the
+*good* outcome — "HTTPS is on", "Certificate is trusted and current" — so a
+failing check read "HTTPS is on" directly above "HTTPS is off, so the login form
+travels in clear text". Each heading now names what it is about ("HTTPS on this
+host", "The certificate in use", "Certificate renewal", …); the state is carried
+by the sentence, the colour and the counts, and nothing contradicts itself.
 
 ## Endpoint
 

@@ -333,6 +333,10 @@ impl ComposeManager {
         Ok(())
     }
 
+    /// Remove a project: its containers first, then its files.
+    ///
+    /// Deleting only the directory left the stack's containers running with no
+    /// project left to manage them (and no way back from the UI).
     pub fn delete_project(name: &str) -> Result<(), ComposeError> {
         Self::validate_name(name)?;
         let project_dir = Self::get_compose_dir().join(name);
@@ -341,7 +345,11 @@ impl ComposeManager {
             return Err(ComposeError::ProjectNotFound(name.to_string()));
         }
 
+        // Best effort: a daemon that cannot tear the stack down must not keep
+        // the files either, but the caller is told the teardown failed.
+        let teardown = Self::compose_in_project(name, &["down"]);
         std::fs::remove_dir_all(&project_dir)?;
+        teardown?;
 
         Ok(())
     }
@@ -372,7 +380,26 @@ impl ComposeManager {
         Ok(())
     }
 
+    /// `docker compose stop`: the services stop, the containers stay (Exited)
+    /// so a start is immediate and nothing the container held is lost.
+    ///
+    /// It used to run `docker compose down`, i.e. the "Arrêter" button actually
+    /// **removed** the containers, their anonymous volumes and the project
+    /// network — and "Redémarrer" recreated the whole stack every time. Code
+    /// that wants that teardown calls [`Self::down_project`] explicitly.
     pub fn stop_project(name: &str) -> Result<(), ComposeError> {
+        Self::compose_in_project(name, &["stop"])
+    }
+
+    /// `docker compose down`: stops and removes the project's containers and
+    /// its network. Used by the catalog (uninstall, failed install) and by
+    /// [`Self::delete_project`] — never by the plain "Arrêter" action.
+    pub fn down_project(name: &str) -> Result<(), ComposeError> {
+        Self::compose_in_project(name, &["down"])
+    }
+
+    /// Run one `docker compose <args>` inside a project directory.
+    fn compose_in_project(name: &str, args: &[&str]) -> Result<(), ComposeError> {
         Self::validate_name(name)?;
         let project_dir = Self::get_compose_dir().join(name);
 
@@ -383,7 +410,7 @@ impl ComposeManager {
         let output = run_command(
             {
                 let mut c = Command::new("docker");
-                c.args(["compose", "down"]).current_dir(&project_dir);
+                c.args(["compose"]).args(args).current_dir(&project_dir);
                 c
             },
             LONG_TIMEOUT,
@@ -398,9 +425,11 @@ impl ComposeManager {
         Ok(())
     }
 
+    /// `docker compose restart`: restarts the services in place. A config
+    /// change still goes through `update` (pull + `up -d`); this button is the
+    /// "turn it off and on again" a user expects, not a full recreation.
     pub fn restart_project(name: &str) -> Result<(), ComposeError> {
-        Self::stop_project(name)?;
-        Self::start_project(name)
+        Self::compose_in_project(name, &["restart"])
     }
 
     /// Pull the newest images for a project and redeploy it — the Compose

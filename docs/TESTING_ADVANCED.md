@@ -46,6 +46,13 @@ Mutation score: 85.3% (256/300 mutants caught)
 
 **Purpose**: Ensure API contracts remain stable and backward-compatible.
 
+Beyond the seven behavioural contracts in `tests/contract_testing.rs`,
+`tests/payload_contract_integration.rs` pins the `data` shape of **35
+endpoints** against the real router — 23 stable reads plus 12 host-independent
+writes (settings and self-service) — with required fields, the `success`
+envelope, no credential-shaped keys, and the admin/session/public boundary for
+each one. Host-account/share writes stay with the root CI runner.
+
 ### Running
 ```bash
 cargo test --test contract_testing
@@ -370,15 +377,16 @@ All 7 test types are integrated into CI:
 
 ```
 Backend Tests:
-  Unit tests (lib):        235 modules ✅
-  Integration tests:       109 files   ✅
+  Unit tests (lib):        236 modules ✅
+  Integration tests:       115 files   ✅
   Property tests:          28 tests    ✅
   Contract tests:           7 tests    ✅
+  Payload contracts:       35 endpoints ✅
   Chaos tests:             10 tests    ✅
-  Mutation coverage:       Target 80% 🎯 (manual)
+  Mutation coverage:       ≥80 % enforced on targeted runs ✅
 
 Frontend Tests:
-  Vitest (stores/helpers/snapshots): 83 tests / 11 files ✅
+  Vitest (stores/helpers/snapshots/API client/controls): 420 tests / 30 files ✅
   E2E (Playwright):        77 specs    ✅
   i18n tests:              16 tests    ✅
 
@@ -386,7 +394,8 @@ Performance Tests:
   Load (k6):               3 scenarios ✅
   Soak (Rust):             4 scenarios ✅
 
-Coverage:                  ≥45 % backend lib (coverage.yml), 60 % floor frontend
+Coverage:                  ≥45 % backend (lib + integration), module coverage report-only,
+                           4.75 % app-wide (ratchet)
 ```
 
 ---

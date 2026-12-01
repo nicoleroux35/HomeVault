@@ -40,6 +40,8 @@
  *                                  CHAP and accepts it with the sealed secret;
  *   - `hardware_survives_reapply`  re-applying (the restart path) rebuilds the
  *                                  export without losing the data or the login.
+ *   - `hardware_readonly_fileio_rejects_writes` a read-only fileio LUN refuses
+ *                                  a real initiator write.
  *
  * Dependencies:
  *   - none beyond the test crate: axum router + tower oneshot, std::process
@@ -82,7 +84,7 @@ type Req = Request<axum::body::Body>;
 static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 const CHAP_USER: &str = "homevault";
-const CHAP_SECRET: &str = "HvHardwareChap!2026";
+const CHAP_SECRET: &str = "HvHwChap!2026";
 const PORTAL_ADDRESS: &str = "127.0.0.1";
 const PORTAL_PORT: i64 = 3260;
 
@@ -321,6 +323,9 @@ fn cleanup(iqn: &str) {
     let _ = Command::new("targetcli")
         .args(["/iscsi", &format!("delete {iqn}")])
         .output();
+    let _ = Command::new("targetcli")
+        .args(["/backstores/fileio", "delete", "accdisk"])
+        .output();
 }
 
 /// The by-path symlink the kernel creates for a logged-in LUN.
@@ -389,7 +394,12 @@ fn logout(iqn: &str) {
 // ---------------------------------------------------------------------------
 
 /// The whole export, driven through the HTTP API exactly as the screen does.
-async fn export_lun(h: &Harness, iqn: &str, with_chap: bool) -> (Router, String, PathBuf) {
+async fn export_lun(
+    h: &Harness,
+    iqn: &str,
+    with_chap: bool,
+    readonly: bool,
+) -> (Router, String, PathBuf) {
     let (mut router, admin) = admin_token(h).await;
 
     let (status, body) = send(
@@ -415,7 +425,7 @@ async fn export_lun(h: &Harness, iqn: &str, with_chap: bool) -> (Router, String,
             "kind": "fileio",
             "path": image.to_string_lossy(),
             "size_bytes": 64_i64 * 1024 * 1024,
-            "readonly": false,
+            "readonly": readonly,
         })),
     )
     .await;
@@ -424,14 +434,15 @@ async fn export_lun(h: &Harness, iqn: &str, with_chap: bool) -> (Router, String,
         .as_i64()
         .expect("the created backstore id");
 
+    let initiator_iqn = host_initiator_iqn();
     let mut acl = json!({
-        "initiator_iqn": iqn,
+        "initiator_iqn": initiator_iqn,
         "userid": null,
         "secret": null,
     });
     if with_chap {
         acl = json!({
-            "initiator_iqn": iqn,
+            "initiator_iqn": initiator_iqn,
             "userid": CHAP_USER,
             "secret": CHAP_SECRET,
         });
@@ -521,6 +532,17 @@ fn write_and_verify(device: &Path, blocks: u32, label: &str) -> PathBuf {
     pattern
 }
 
+fn host_initiator_iqn() -> String {
+    let text = std::fs::read_to_string("/etc/iscsi/initiatorname.iscsi")
+        .expect("open-iscsi initiator name file");
+    text.lines()
+        .find_map(|line| line.strip_prefix("InitiatorName="))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .expect("InitiatorName in /etc/iscsi/initiatorname.iscsi")
+        .to_string()
+}
+
 fn unique_iqn(suffix: &str) -> String {
     format!(
         "iqn.2026-11.local.homevault:acc-{}-{suffix}",
@@ -540,7 +562,7 @@ async fn hardware_login_read_write() {
     }
     let h = setup().await;
     let iqn = unique_iqn("rw");
-    let (mut router, admin, image) = export_lun(&h, &iqn, false).await;
+    let (mut router, admin, image) = export_lun(&h, &iqn, false, false).await;
 
     let report = apply(&mut router, &admin).await;
     assert!(
@@ -550,6 +572,12 @@ async fn hardware_login_read_write() {
             .unwrap_or(false),
         "the apply must have run commands: {report}"
     );
+    // targetcli-fb otherwise adds and enables 0.0.0.0:3260 inside `/iscsi
+    // create`, which both exposes a half-built target and makes the admin's
+    // explicit loopback portal fail as already in use.
+    let tree = must("targetcli", &[&format!("/iscsi/{iqn}"), "ls"]);
+    assert!(tree.contains("127.0.0.1:3260"), "{tree}");
+    assert!(!tree.contains("0.0.0.0:3260"), "{tree}");
 
     configure_node(&iqn, None);
     let (ok, text) = login(&iqn);
@@ -575,6 +603,44 @@ async fn hardware_login_read_write() {
     }
 }
 
+/// A read-only fileio export must reject writes at the initiator, not merely
+/// show a read-only badge in HomeVault.
+#[tokio::test]
+async fn hardware_readonly_fileio_rejects_writes() {
+    if skip("hardware_readonly_fileio_rejects_writes") {
+        return;
+    }
+    let h = setup().await;
+    let iqn = unique_iqn("readonly");
+    let (mut router, admin, _image) = export_lun(&h, &iqn, false, true).await;
+    apply(&mut router, &admin).await;
+
+    configure_node(&iqn, None);
+    let (ok, text) = login(&iqn);
+    if !ok {
+        cleanup(&iqn);
+        panic!("the initiator could not log in:\n{text}");
+    }
+    let device = wait_for_device(&iqn, 0, Duration::from_secs(15));
+    let (ok, text) = run(
+        "dd",
+        &[
+            "if=/dev/zero",
+            &format!("of={}", device.display()),
+            "bs=1M",
+            "count=1",
+            "conv=fsync",
+            "status=none",
+        ],
+    );
+    assert!(!ok, "a read-only LUN accepted a write:\n{text}");
+
+    logout(&iqn);
+    if !keep_on_failure() {
+        cleanup(&iqn);
+    }
+}
+
 /// CHAP is not decoration: without the secret the login must fail, with it the
 /// same target must accept the initiator.
 #[tokio::test]
@@ -584,7 +650,7 @@ async fn hardware_chap_is_enforced() {
     }
     let h = setup().await;
     let iqn = unique_iqn("chap");
-    let (mut router, admin, _image) = export_lun(&h, &iqn, true).await;
+    let (mut router, admin, _image) = export_lun(&h, &iqn, true, false).await;
     apply(&mut router, &admin).await;
 
     // 1. No credentials: the target must refuse the session.
@@ -627,7 +693,7 @@ async fn hardware_survives_reapply() {
     }
     let h = setup().await;
     let iqn = unique_iqn("reapply");
-    let (mut router, admin, _image) = export_lun(&h, &iqn, false).await;
+    let (mut router, admin, _image) = export_lun(&h, &iqn, false, false).await;
     apply(&mut router, &admin).await;
 
     configure_node(&iqn, None);

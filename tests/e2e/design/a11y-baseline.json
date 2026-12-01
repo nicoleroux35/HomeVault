@@ -12,9 +12,7 @@
     "label-content-name-mismatch::div[data-path=\"*\"]",
     "nested-interactive::div[data-path=\"*\"]"
   ],
-  "docker": [
-    "color-contrast::.border-\\[var\\(--hv-primary\\)\\]\\/50"
-  ],
+  "docker": [],
   "network": [
     "label::.overflow-hidden.rounded-2xl[data-testid=\"network-card\"]:nth-child(1) > .pt-4.px-4.gap-3 > .relative.inline-block.cursor-pointer > .sr-only[type=\"checkbox\"]",
     "label::.overflow-hidden.rounded-2xl[data-testid=\"network-card\"]:nth-child(2) > .pt-4.px-4.gap-3 > .relative.inline-block.cursor-pointer > .sr-only[type=\"checkbox\"]",
@@ -27,18 +25,10 @@
   "traffic-control": [],
   "iscsi": [],
   "directory": [],
-  "users": [
-    "color-contrast::.bg-\\[var\\(--hv-primary-selected-bg\\)\\]",
-    "color-contrast::.bg-\\[var\\(--hv-primary\\)\\]",
-    "color-contrast::.h-5"
-  ],
+  "users": [],
   "groups": [],
-  "quotas": [
-    "color-contrast::.bg-\\[var\\(--hv-primary-selected-bg\\)\\]"
-  ],
-  "shares": [
-    "color-contrast::.bg-\\[var\\(--hv-primary-light\\)\\]"
-  ],
+  "quotas": [],
+  "shares": [],
   "rclone": [],
   "syncthing": [],
   "health": [],
@@ -64,8 +54,6 @@
   "journal": [],
   "virtual-machines": [],
   "tasks": [],
-  "metrics": [
-    "color-contrast::.bg-\\[var\\(--hv-primary-selected-bg\\)\\]"
-  ],
+  "metrics": [],
   "settings": []
 }

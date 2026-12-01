@@ -173,7 +173,7 @@
 >
   <div class="flex flex-wrap items-center gap-3 mb-4">
     <span
-      class="grid place-items-center w-8 h-8 rounded-[9px] flex-none"
+      class="grid place-items-center w-8 h-8 rounded-badge flex-none"
       style="background: var(--hv-success-light, rgba(30,126,52,0.12)); color: var(--hv-success)"
     >
       <IconShieldCheck size={18} />
@@ -225,7 +225,7 @@
         </div>
         <div
           class="h-2.5 w-full rounded-full overflow-hidden"
-          style="background: var(--hv-border, #E5E7EB)"
+          style="background: var(--hv-border)"
           role="progressbar"
           aria-labelledby="advisor-heading"
           aria-valuemin="0"

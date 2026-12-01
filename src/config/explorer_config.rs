@@ -40,22 +40,44 @@ pub struct ExplorerSettings {
 impl Default for ExplorerSettings {
     fn default() -> Self {
         Self {
-            allowed_roots: vec![
-                "/home".to_string(),
-                crate::config::paths::DEFAULT_BASE_DIR.to_string(),
-                crate::config::paths::RAID_MOUNT_BASE.to_string(),
-                crate::config::paths::POOLS_MOUNT_BASE.to_string(),
-                crate::config::paths::ENCRYPTED_MOUNT_BASE.to_string(),
-                crate::config::paths::RCLONE_MOUNT_BASE.to_string(),
-                "/media".to_string(),
-                "/mnt".to_string(),
-                "/srv".to_string(),
-            ],
+            allowed_roots: Self::default_roots(&crate::config::paths::base_dir()),
         }
     }
 }
 
 impl ExplorerSettings {
+    /// The managed roots for a given data directory.
+    ///
+    /// Pure so the rule can be tested without mutating the process-wide
+    /// `DATA_DIRECTORY`. `base` is the **effective** data directory, not the
+    /// compiled-in default: a deployment that sets `DATA_DIRECTORY` (a test
+    /// instance, a separate data disk, a container) keeps its pools and its
+    /// Syncthing folders under that root. Before this list included `base`,
+    /// `POST /api/syncthing/folders` refused every path on such a host —
+    /// *"must be inside a storage location HomeVault manages"* — for a
+    /// directory HomeVault itself owned. Verified on a real instance whose
+    /// `DATA_DIRECTORY` was `/tmp/hv-ai-data`: the same request succeeded
+    /// under `/srv`, which is in the list.
+    pub fn default_roots(base: &Path) -> Vec<String> {
+        let mut roots = vec![
+            "/home".to_string(),
+            crate::config::paths::DEFAULT_BASE_DIR.to_string(),
+            crate::config::paths::RAID_MOUNT_BASE.to_string(),
+            crate::config::paths::POOLS_MOUNT_BASE.to_string(),
+            crate::config::paths::ENCRYPTED_MOUNT_BASE.to_string(),
+            crate::config::paths::RCLONE_MOUNT_BASE.to_string(),
+            "/media".to_string(),
+            "/mnt".to_string(),
+            "/srv".to_string(),
+        ];
+        if let Some(root) = base.to_str() {
+            if !roots.iter().any(|r| r == root) {
+                roots.push(root.to_string());
+            }
+        }
+        roots
+    }
+
     /// Load explorer roots from env var or auto-detect mount points.
     pub fn load() -> Self {
         let mut settings = Self::default();
@@ -476,5 +498,52 @@ mod tests {
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let got = guard.validate("new.txt").expect("new file at the root");
         assert_eq!(got, root.join("new.txt"));
+    }
+
+    // -----------------------------------------------------------------
+    // The effective DATA_DIRECTORY is a managed root
+    // -----------------------------------------------------------------
+
+    /// A deployment that overrides `DATA_DIRECTORY` keeps its data — and its
+    /// Syncthing folders — under that root. Only the compiled-in default used
+    /// to be listed, so `POST /api/syncthing/folders` refused every path on
+    /// such a host ("must be inside a storage location HomeVault manages")
+    /// even though HomeVault owned the directory. Verified on a real instance.
+    ///
+    /// Pure: `default_roots` takes the base as an argument, so this asserts the
+    /// rule without mutating the process-wide `DATA_DIRECTORY` (which four
+    /// other test modules already write to).
+    #[test]
+    fn the_effective_data_directory_is_an_allowed_root() {
+        let tmp = TempDir::new().unwrap();
+        let roots = ExplorerSettings::default_roots(tmp.path());
+
+        let effective = tmp.path().to_string_lossy().to_string();
+        assert!(
+            roots.iter().any(|r| r == &effective),
+            "the effective data directory {effective} must be a managed root, got {roots:?}"
+        );
+        // A path under it therefore passes the guard, which is what the
+        // Syncthing folder endpoint does.
+        let guard = PathGuard::new(roots);
+        let folder = tmp.path().join("syncthing").join("Photos");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(
+            guard.validate(&folder.to_string_lossy()).is_some(),
+            "a Syncthing folder under the data directory must be accepted"
+        );
+    }
+
+    /// The compiled-in default is listed exactly once, so a deployment that
+    /// keeps the default never sees a duplicated entry.
+    #[test]
+    fn roots_do_not_duplicate_an_already_listed_base() {
+        let default_base = std::path::Path::new(crate::config::paths::DEFAULT_BASE_DIR);
+        let roots = ExplorerSettings::default_roots(default_base);
+        let hits = roots
+            .iter()
+            .filter(|r| r.as_str() == crate::config::paths::DEFAULT_BASE_DIR)
+            .count();
+        assert_eq!(hits, 1, "got {roots:?}");
     }
 }

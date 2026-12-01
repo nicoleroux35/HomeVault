@@ -56,7 +56,7 @@
 use crate::handlers::AppState;
 use crate::utils::ResponseHelper;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 
 /// The header carrying the caller's opaque session token.
@@ -105,12 +105,17 @@ impl Denial {
     }
 
     pub fn into_response(self) -> Response {
-        match self {
-            Denial::NotAdmin => ResponseHelper::json_forbidden(self.message().to_string()),
-            Denial::MissingToken | Denial::InvalidToken => {
-                ResponseHelper::json_unauthorized(self.message().to_string())
-            }
-        }
+        let status = self.status();
+        let message = self.message().to_string();
+        // Both keys on purpose: the shared envelope uses `message`, while the
+        // legacy auth clients (and the E2E probes) read `error`. Omitting one
+        // makes the same 401 look like an empty refusal to half the clients.
+        let body = serde_json::json!({
+            "success": false,
+            "error": message,
+            "message": message,
+        });
+        (status, axum::Json(body)).into_response()
     }
 }
 

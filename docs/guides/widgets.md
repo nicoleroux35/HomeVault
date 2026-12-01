@@ -128,10 +128,21 @@ The `edit-widgets` app (`frontend/src/routes/EditWidgets.svelte`, opened from
 the Applications launcher) is the layout editor the catalog app never had. It
 has two zones:
 
-- **Featured** — up to `MAX_FEATURED` (3) widgets pinned to the top of the
-desktop's widget column. The cap is enforced in
+- **Featured** — up to `MAX_FEATURED` (3) widgets **pinned above the rest on
+  the desktop**. The cap is enforced in
   `stores/widgetLayout.ts::toggleFeatured`, which returns `false` at the cap
   (the page shows `edit_widgets.cap_reached`).
+- **The desktop consumes the layout (2026-11-21).** Until then nothing did:
+  the editor's star and its order were written to localStorage and read by no
+  one, so the app edited state that could not be seen (the "widget column" the
+  old copy mentioned disappeared with the small-widget catalog on 2026-07-18).
+  Each monitor's inline style now carries
+  `z-index: calc(var(--hv-z-monitor) + stackOffset(layout, id))`:
+  `stackOffset` (unit-tested) puts featured widgets in the top band (20, 19,
+  18) and the rest below it (10…1 by saved order, 0 for an id the order does
+  not know yet), so a pinned card stays in front of the panel it is dragged
+  over. The offsets are bounded so the dragging panel
+  (`--hv-z-monitor-drag` = 100) still rises above every idle one.
 - **All widgets** — the full catalog in the account's saved order, each with a
   visibility toggle (visibility itself is still owned by `monitorStore`).
 
@@ -139,6 +150,11 @@ Layout (`featured` + `order`) is per-account in localStorage
 (`hv-widget-layout:<username>`), namespaced exactly like `monitorStore` and
 `shortcuts`. `sanitize()` appends any catalog entry a stored order predates,
 so a widget added in a later release still appears.
+
+**"Reset to default" restores the shipped desktop**: no pinned widget, the
+catalog order, and every monitor **off** — the same default as the Widgets
+app's reset. It used to switch all eleven widgets **on**, filling the desktop
+with panels nobody asked for.
 
 **Drag & drop is not the only path.** Native HTML5 drag (`draggable` +
 `dataTransfer`) reorders and features, but every tile also carries move

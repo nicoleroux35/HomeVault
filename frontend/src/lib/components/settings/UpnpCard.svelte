@@ -486,7 +486,7 @@
   }
 
   .upnp-alert-error {
-    border-color: var(--hv-danger, #b42318);
+    border-color: var(--hv-danger);
   }
 
   .upnp-reason {

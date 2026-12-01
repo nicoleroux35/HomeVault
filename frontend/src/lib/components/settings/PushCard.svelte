@@ -361,7 +361,7 @@
   }
 
   .push-alert-error {
-    border-color: var(--hv-danger, #b42318);
+    border-color: var(--hv-danger);
   }
 
   .push-reason {
@@ -416,7 +416,7 @@
 
   .push-ok {
     font-size: 0.8125rem;
-    color: var(--hv-success, #067647);
+    color: var(--hv-success);
     border: 1px solid currentColor;
     border-radius: 999px;
     padding: 2px 10px;

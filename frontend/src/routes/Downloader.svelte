@@ -114,8 +114,8 @@
       aria2Available = res.data.available;
       aria2Running = res.data.running;
       downloadRoot = res.data.dir ?? '';
-    } else if (res.error) {
-      actionError = res.error;
+    } else if (res.message || res.error) {
+      actionError = res.message || res.error || translate('downloader.action_failed');
     }
   }
 
@@ -125,7 +125,7 @@
     const res = await api.startDownloader();
     startingService = false;
     if (!res.success) {
-      actionError = res.error || translate('downloader.action_failed');
+      actionError = res.message || res.error || translate('downloader.action_failed');
       return;
     }
     aria2Running = true;
@@ -167,7 +167,7 @@
       showAddForm = false;
       await loadData();
     } else {
-      actionError = res.error || translate('downloader.action_failed');
+      actionError = res.message || res.error || translate('downloader.action_failed');
     }
     addingUrl = false;
   }
@@ -178,7 +178,7 @@
     if (res.success) {
       await loadData();
     } else {
-      actionError = res.error || translate('downloader.action_failed');
+      actionError = res.message || res.error || translate('downloader.action_failed');
     }
   }
 
@@ -188,7 +188,7 @@
     if (res.success) {
       await loadData();
     } else {
-      actionError = res.error || translate('downloader.action_failed');
+      actionError = res.message || res.error || translate('downloader.action_failed');
     }
   }
 
@@ -198,7 +198,7 @@
     if (res.success) {
       await loadData();
     } else {
-      actionError = res.error || translate('downloader.action_failed');
+      actionError = res.message || res.error || translate('downloader.action_failed');
     }
   }
 
@@ -313,7 +313,7 @@
       feeds = res.data;
       feedsError = null;
     } else {
-      feedsError = res.error || translate('downloader.rss_load_failed');
+      feedsError = res.message || res.error || translate('downloader.rss_load_failed');
     }
     feedsLoading = false;
   }
@@ -332,7 +332,7 @@
     } else {
       // Put the switch back where the server says it is.
       autoExtract = !autoExtract;
-      feedsError = res.error || translate('downloader.action_failed');
+      feedsError = res.message || res.error || translate('downloader.action_failed');
     }
   }
 
@@ -352,7 +352,7 @@
       rssNotice = translate('downloader.rss_added');
       await loadFeeds();
     } else {
-      feedsError = res.error || translate('downloader.rss_add_failed');
+      feedsError = res.message || res.error || translate('downloader.rss_add_failed');
     }
     addingFeed = false;
   }
@@ -369,7 +369,7 @@
       rssNotice = translate('downloader.rss_removed', { name: feed.name });
       await loadFeeds();
     } else {
-      feedsError = res.error || translate('downloader.action_failed');
+      feedsError = res.message || res.error || translate('downloader.action_failed');
     }
     feedBusyId = null;
   }
@@ -380,7 +380,7 @@
     if (res.success && res.data) {
       feeds = feeds.map((f) => (f.id === feed.id ? res.data! : f));
     } else {
-      feedsError = res.error || translate('downloader.action_failed');
+      feedsError = res.message || res.error || translate('downloader.action_failed');
     }
     feedBusyId = null;
   }
@@ -404,7 +404,7 @@
       await loadFeeds();
       if (queue) await loadData();
     } else {
-      feedsError = res.error || translate('downloader.rss_check_failed');
+      feedsError = res.message || res.error || translate('downloader.rss_check_failed');
       activeFeedId = feed.id;
       feedItems = [];
     }
@@ -423,7 +423,7 @@
       await loadFeeds();
       await loadData();
     } else {
-      feedsError = res.error || translate('downloader.action_failed');
+      feedsError = res.message || res.error || translate('downloader.action_failed');
     }
     bulkBusy = false;
   }
@@ -443,7 +443,7 @@
         if (!showRss) showRss = true;
       }
     } else {
-      actionError = res.error || translate('downloader.action_failed');
+      actionError = res.message || res.error || translate('downloader.action_failed');
     }
     extractBusyGid = null;
   }
@@ -574,7 +574,7 @@
           <div class="mb-5">
             <div class="flex items-center gap-2 mb-3">
               <h3 data-testid="downloader-section-title" class="m-0 text-c-card-title font-semibold text-[var(--hv-shell-text-strong)] inline-flex items-center gap-2"><IconDownload size={18} class="text-[var(--hv-primary)]" /> <span>{$t('downloader.active_downloads_title')}</span></h3>
-              <span class="min-w-5 h-5 px-1.5 grid place-items-center rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary)] text-c-xs font-bold">{activeTasks.length}</span>
+              <span class="min-w-5 h-5 px-1.5 grid place-items-center rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)] text-c-xs font-bold">{activeTasks.length}</span>
             </div>
             {#if activeTasks.length === 0}
               <div class="flex flex-col items-center gap-3 py-10 text-center text-[var(--hv-shell-text)]">
@@ -587,6 +587,7 @@
                 {#each activeTasks as task (task.gid)}
                   <div
                     data-testid="downloader-card"
+                    data-gid={task.gid}
                     class={cn('px-3 py-2.5 rounded-lg bg-card border transition-colors hover:border-[var(--hv-primary)]/40', selectedTask?.gid === task.gid ? 'border-[var(--hv-primary)]' : 'border-[var(--hv-shell-border)]')}
                   >
                     <!-- The card is a container, not a button: the selectable
@@ -635,6 +636,7 @@
                 {#each completedTasks as task (task.gid)}
                   <div
                     data-testid="downloader-card"
+                    data-gid={task.gid}
                     class={cn('flex items-center gap-3 px-3 py-2.5 rounded-lg bg-card border transition-colors hover:border-[var(--hv-primary)]/40', selectedTask?.gid === task.gid ? 'border-[var(--hv-primary)]' : 'border-[var(--hv-shell-border)]')}
                   >
                     <button
@@ -676,7 +678,7 @@
                   <div class="text-xs text-[var(--hv-shell-text-2)] truncate font-[family-name:var(--hv-font-mono)]">{selectedTask.dir}</div>
                 </div>
               </div>
-              <span class={cn('px-2 py-0.5 rounded-full text-c-xs font-bold uppercase flex-none', selectedTask.status === 'complete' ? 'bg-[var(--hv-success-bg)] text-[var(--hv-success)]' : selectedTask.status === 'error' || selectedTask.status === 'removed' ? 'bg-[var(--hv-error-bg)] text-[var(--hv-error)]' : 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]')}>{statusLabel(selectedTask.status)}</span>
+              <span class={cn('px-2 py-0.5 rounded-full text-c-xs font-bold uppercase flex-none', selectedTask.status === 'complete' ? 'bg-[var(--hv-success-bg)] text-[var(--hv-success)]' : selectedTask.status === 'error' || selectedTask.status === 'removed' ? 'bg-[var(--hv-error-bg)] text-[var(--hv-error)]' : 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]')}>{statusLabel(selectedTask.status)}</span>
             </div>
             <div class="mt-4">
               <div class={progressTrack}><div class={cn('h-full rounded-full transition-[width]', selectedTask.status === 'complete' ? 'bg-[var(--hv-success)]' : 'bg-[var(--hv-primary)]')} style="width: {getProgress(selectedTask)}%"></div></div>
@@ -867,7 +869,7 @@
   {/snippet}
   {#snippet footer()}
     <div class="flex justify-end">
-      <Button variant="primary" onclick={() => (showRss = false)}>{$t('common.close')}</Button>
+      <Button variant="primary" data-testid="downloader-rss-close" onclick={() => (showRss = false)}>{$t('common.close')}</Button>
     </div>
   {/snippet}
 </Modal>

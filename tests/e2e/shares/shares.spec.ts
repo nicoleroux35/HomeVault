@@ -295,6 +295,21 @@ test.describe('2 — Form fields', () => {
     await win(page).locator('[data-testid="shares-new"]').click();
     await expect(modal(page).locator('[data-testid="shares-req"]')).toHaveCount(2);
   });
+
+  test('2.4 — Create explains missing required fields and keeps the dialog open', async ({ page }) => {
+    let creates = 0;
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && req.url().includes('/api/shares/definitions')) creates += 1;
+    });
+    await gotoShares(page, adminTokens, 'fr');
+    await win(page).locator('[data-testid="shares-new"]').click();
+    await modal(page).getByRole('button', { name: 'Créer' }).click();
+    await expect(modal(page).getByRole('alert')).toContainText(
+      'Indiquez un nom, un chemin et au moins un protocole.',
+    );
+    await expect(modal(page)).toBeVisible();
+    expect(creates).toBe(0);
+  });
 });
 
 // ===========================================================================
@@ -655,6 +670,24 @@ test.describe('4 — All user interactions', () => {
   test('4.11 — NFS advanced offers Auto/3/4/4.2 and saves the applied config', async ({ page }) => {
     let payload: Record<string, unknown> | null = null;
     await page.route('**/api/shares/nfs/config', async (route) => {
+      if (route.request().method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            success: true,
+            data: {
+              networks: ['*'],
+              default_access: 'rw',
+              version: 'auto',
+              root_squash: 'root_squash',
+              security_flavor: 'sys',
+              custom_options: [],
+            },
+          }),
+        });
+        return;
+      }
       if (route.request().method() !== 'PUT') return route.continue();
       payload = route.request().postDataJSON();
       await route.fulfill({
@@ -1199,6 +1232,53 @@ test.describe('15 — Action failure feedback', () => {
     const toast = page.locator('[data-sonner-toast][data-type="error"]').first();
     await expect(toast).toBeVisible({ timeout: 8_000 });
     await expect(toast).toContainText('e2e refusal: share is in use');
+  });
+
+  test('15.1b — an unsupported quota reason is shown in the reader language', async ({ page }) => {
+    await page.route('**/api/shares', async (route) => {
+      if (route.request().method() !== 'GET') return route.continue();
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          data: [
+            { name: 'e2e-quota', path: '/mnt/e2e-quota', share_type: 'smb', enabled: true, comment: '' },
+          ],
+        }),
+      });
+    });
+    await page.route('**/api/shares/e2e-quota/smb/quota', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          data: {
+            share_name: 'e2e-quota',
+            share_type: 'smb',
+            backend: 'unsupported',
+            supported: false,
+            filesystem: 'ext4',
+            reason: "the 'ext4' filesystem has no per-directory quota this build can enforce — use ZFS, a Btrfs subvolume, or XFS with prjquota",
+            quota_bytes: 0,
+            used_bytes: 0,
+            free_bytes: 0,
+            percent: 0,
+            quota_human: '0 B',
+            used_human: '0 B',
+            min_bytes: 1,
+            max_bytes: 0,
+          },
+        }),
+      });
+    });
+
+    await gotoShares(page, adminTokens, 'fr');
+    const reason = win(page).locator('[data-testid="shares-quota-unsupported"]');
+    await expect(reason).toBeVisible({ timeout: 10_000 });
+    await expect(reason).toContainText('ne permet pas de quota par dossier');
+    await expect(reason).not.toContainText('has no per-directory quota');
   });
 
   test('15.2 — a refused protocol config save shows the server reason in a toast', async ({ page }) => {

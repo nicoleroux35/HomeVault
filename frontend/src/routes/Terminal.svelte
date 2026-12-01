@@ -674,7 +674,7 @@
     <span data-testid="terminal-info-cwd" title={activeTab?.cwd || ''}>{activeTab?.cwd || '~'}</span>
     <span class="flex-1"></span>
     <span data-testid="terminal-info-badge" class:connected={activeTab?.connected} class={cn('inline-flex items-center px-2 py-0.5 rounded-full text-micro font-bold uppercase', activeTab?.connected ? 'bg-[var(--hv-success-bg)] text-[var(--hv-success)]' : 'bg-[var(--hv-shell-border-soft)] text-[var(--hv-shell-text-2)]')}>
-      {$t('terminal.ssh')} · local
+      {$t('terminal.ssh')} · {$t('terminal.local')}
     </span>
     <span data-testid="terminal-info-shell">{$t('terminal.shell_version')}</span>
   </div>

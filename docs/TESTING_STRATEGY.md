@@ -12,7 +12,7 @@ This document provides a complete overview of HomeVault's testing strategy, cove
                   │   E2E (77 specs)  │  ← Full user flows, real browser
                   └───────────────────┘
               ┌─────────────────────────────┐
-              │  Integration (110 files)    │  ← API handlers, DB, real router
+              │  Integration (114 files)    │  ← API handlers, DB, real router
               └─────────────────────────────┘
           ┌───────────────────────────────────────┐
           │    Unit Tests (236 files)             │  ← Pure logic, validators
@@ -24,27 +24,42 @@ This document provides a complete overview of HomeVault's testing strategy, cove
 | Type | Count | Runs On | Purpose | Frequency |
 |------|-------|---------|---------|-----------|
 | **Unit** | 235 modules | Every push | Pure logic, validators | Always |
-| **Integration** | 109 files | Every push | API + DB contracts | Always |
-| **E2E** | 77 specs | Push to main | Real user flows | Main only |
+| **Integration** | 115 files | Every push | API + DB contracts | Always |
+| **API surface** | 777 routes | Every push | No documented route succeeds anonymously | Always |
+| **E2E** | 77 specs | Push to main + PRs | Real user flows | Main/PR |
 | **Property** | 28 tests | Every push | Invariant verification | Always |
 | **Contract** | 7 tests | Every push | API stability | Always |
+| **Payload contracts** | 35 endpoints (23 read + 12 write) | Every push | Field shape + auth boundary | Always |
 | **Mutation** | Full codebase | On demand | Test quality | Manual |
 | **Chaos** | 10 scenarios | On-demand | Failure resilience | Manual |
 | **i18n** | 16 tests | E2E run | Locale correctness | E2E |
 | **Load (k6)** | 3 scenarios | Manual | Performance baseline | Manual |
-| **Frontend (Vitest)** | 83 tests / 11 files | Every push | Stores, helpers, component snapshots | Always |
+| **Frontend (Vitest)** | 420 tests / 30 files | Every push | Stores, helpers, component snapshots | Always |
 | **Soak** | 4 scenarios | Manual | Endurance testing | Manual |
 | **Fuzz** | Deterministic | Every push | Input validation | Always |
 
 ## Coverage Goals
 
 ### Backend (Rust)
-- **Line coverage**: ≥45% (enforced in CI)
-- **Mutation score**: ≥80% target
+- **Line coverage**: ≥45% (enforced in CI over **lib + integration** with
+  `cargo llvm-cov --all-targets`)
+- **Mutation score**: ≥80% target; **enforced on targeted mutation runs**
+  (the file under change), reported globally
 - **Integration coverage**: Every DB-touching handler
+- **API surface**: Every documented route must refuse an anonymous caller
+  (`tests/api_surface_integration.rs`, 777 routes), with no 404/405 and no
+  anonymous success. The global gate (`src/middleware/api_auth.rs`) answers
+  `401` before any extractor, so malformed queries/bodies cannot mask it. The
+  generated document itself is audited for completeness: every operation has a
+  unique `operationId`, a tag, a 200 response and, unless public, 401/403.
 - **Property coverage**: All critical validators
 
 ### Frontend (Svelte)
+- **Module coverage**: report only — its denominator moves whenever a large
+  module enters the test graph (`api.ts` took it from 83.8 % to 38.9 %)
+- **App-wide coverage**: **4.75 % lines** measured over all 330 source files —
+  the honest baseline. `npm run test:coverage:app` enforces a ratchet
+  (`frontend/coverage-baseline.json`); the floors may only rise
 - **E2E coverage**: every screen listed in `SCREENS.md` has a spec directory
 - **Snapshot coverage**: all reusable components (Vitest snapshots)
 - **i18n coverage**: 4 locales (en, fr, es, de)
@@ -64,6 +79,7 @@ cargo test --lib                          # Unit tests only
 cargo test --test <module>_integration    # Integration tests
 cargo test --test property_testing        # Property-based tests
 cargo test --test contract_testing        # Contract tests
+cargo test --test api_surface_integration # Every documented route vs anonymous callers
 cargo test --test chaos_testing           # Chaos engineering
 cargo test --test soak_integration        # Soak/endurance
 cargo test --test fuzz_smoke              # Fuzz smoke tests
@@ -73,7 +89,8 @@ cargo mutants                             # Mutation testing (slow)
 cd frontend
 npm test                                  # Vitest: stores, helpers, component snapshots
 npm test -- -u                            # rewrite snapshots after an intentional change
-npm run test:coverage                     # coverage (v8), thresholds enforced at 60 %
+npm run test:coverage                     # coverage (v8) on imported modules, ≥60 %
+npm run test:coverage:app                 # app-wide coverage + ratchet (every src file)
 
 # ── E2E Tests ──────────────────────────────────────────────────────
 npx playwright test                       # All E2E (Firefox default)
@@ -131,7 +148,7 @@ cd frontend && npm audit --audit-level=high
 │ • Audit  │            └──────────────┘
 └──────────┘
       │
-      │  Push to main only
+      │  Push to main + PRs
       ▼
 ┌────────────────────────┐
 │ e2e-playwright.yml     │
@@ -296,6 +313,6 @@ k6 run tests/load/homevault-load-test.js
 ---
 
 **Last Updated**: 2026-11-19  
-**Test Count**: 4 658 Rust test functions (~7 600 executions), 83 frontend tests  
-(11 files), ~4 400 E2E executions across 77 spec files  
+**Test Count**: 4 668 Rust test functions (~7 700 executions), 420 frontend tests  
+(30 files), ~4 400 E2E executions across 77 spec files, 777 API-surface routes  
 **CI Runtime**: ~20 min (unit + component + integration), ~2.5 h (full E2E)

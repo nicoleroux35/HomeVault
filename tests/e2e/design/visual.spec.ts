@@ -117,6 +117,31 @@ const HOST_DEPENDENT: Partial<
     probe: async (page) => (await page.getByTestId('shares-card').count()) > 0,
     why: "the host lists Samba's own shares next to the app's; the baseline is the CI empty state",
   },
+  // `backup` and `destinations` switch their whole body between "Restic (or
+  // rest-server) not installed" install hints, the empty state and a real list
+  // depending on the host's tools and its own configuration (see the comment
+  // above). The committed baselines are the CI ones — a root container with
+  // neither tool and no repository/tenant — but the two screens were never
+  // probed, so a workstation that *has* restic, or whose instance already holds
+  // a configured repository/tenant, rendered a different card and failed the
+  // gate on a correct product instead of skipping it.
+  //
+  // Each probe therefore returns true whenever the rendered state can no longer
+  // be the baseline's premise (`no install hint AND no card`): any deviation
+  // from that exact screenshot means the baseline does not describe this host.
+  backup: {
+    probe: async (page) =>
+      (await page.getByTestId('restic-empty').count()) === 0 ||
+      (await page.getByTestId('restic-repo-card').count()) > 0 ||
+      (await page.getByTestId('restic-loading').count()) > 0,
+    why: 'restic is installed on this host, so the screen shows its install hints / real list instead of the CI baseline',
+  },
+  destinations: {
+    probe: async (page) =>
+      (await page.getByText(/rest-server.*(not installed|installed)/i).count()) === 0 ||
+      (await page.getByTestId('destinations-tenant').count()) > 0,
+    why: 'rest-server is available on this host, so the screen shows the real card instead of the CI "not installed" baseline',
+  },
 };
 
 /**

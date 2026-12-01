@@ -156,6 +156,8 @@
   let wifiPassword = $state('');
   let wifiSecurity = $state('wpa2');
   let wifiScanned = $state(false);
+  /** Why the last scan could not run, when it could not (`available:false`). */
+  let wifiScanReason = $state('');
 
   // Config form
   let configMethod: 'dhcp' | 'static' = $state('dhcp');
@@ -222,12 +224,14 @@
   let routeVia = $state('');
   let routeMetric = $state('');
   let routeInterface = $state('');
+  /** Interfaces a route may leave through, as the backend filters them. */
+  let routeInterfaceOptions = $state<string[]>([]);
   let routeError = $state('');
   let savingRoute = $state(false);
 
   $effect(() => {
-    if (!routeInterface && interfaces.length > 0) {
-      routeInterface = interfaces[0].name;
+    if (!routeInterface && routeInterfaceOptions.length > 0) {
+      routeInterface = routeInterfaceOptions[0];
     }
   });
 
@@ -328,8 +332,20 @@
   async function loadRoutes() {
     const response = await api.getNetworkRoutes();
     if (response.success && response.data) {
-      routes = response.data.routes || [];
-      routesAvailable = response.data.available !== false;
+      const data = response.data as {
+        routes?: StaticRoute[];
+        available?: boolean;
+        interfaces?: string[];
+      };
+      routes = data.routes || [];
+      routesAvailable = data.available !== false;
+      // Only what the backend says a route can leave through: a Docker bridge or
+      // a veth has no reachable next hop, and offering it produced a kernel
+      // refusal the person could not act on (2026-11-26).
+      routeInterfaceOptions = data.interfaces || [];
+      if (routeInterface && !routeInterfaceOptions.includes(routeInterface)) {
+        routeInterface = routeInterfaceOptions[0] || '';
+      }
     }
   }
 
@@ -455,7 +471,24 @@
     scanningWifi = true;
     const response = await api.scanWifiNetworks();
     if (response.success && response.data) {
-      wifiNetworks = response.data.networks || [];
+      const data = response.data as {
+        networks?: WifiNetwork[];
+        available?: boolean;
+        reason_code?: string;
+        reason?: string;
+      };
+      wifiNetworks = data.networks || [];
+      // `available:false` means the scan could not run at all — the empty list
+      // is "nothing was measured", not "nothing is in range". The backend sends
+      // a stable `reason_code` (the JSON API has no request locale), so the
+      // explanation follows the UI language; an unknown code falls back to the
+      // server's own sentence so the cause is never hidden.
+      wifiScanReason =
+        data.available === false
+          ? data.reason_code
+            ? translate(`network.scan_reason_${data.reason_code}`)
+            : data.reason || translate('network.scan_unavailable')
+          : '';
       wifiScanned = true;
     } else {
       notifyNetworkError(response.message || translate('network.scan_failed'));
@@ -719,7 +752,17 @@
             <div class="flex items-center gap-2 text-xs"><span class={cn('w-2 h-2 rounded-full', diagnostics.gateway_reachable ? 'bg-[var(--hv-success)]' : 'bg-[var(--hv-error)]')}></span> {diagnostics.gateway_reachable ? $t('network.gateway_reachable') : $t('network.gateway_unreachable')}</div>
             <div class="flex items-center gap-2 text-xs mt-1"><span class={cn('w-2 h-2 rounded-full', diagnostics.dns_working ? 'bg-[var(--hv-success)]' : 'bg-[var(--hv-error)]')}></span> {diagnostics.dns_working ? $t('network.dns_working') : $t('network.dns_unreachable')}</div>
             <div class="flex items-center gap-2 text-xs mt-1"><span class={cn('w-2 h-2 rounded-full', diagnostics.internet_reachable ? 'bg-[var(--hv-success)]' : 'bg-[var(--hv-error)]')}></span> {diagnostics.internet_reachable ? $t('network.internet_reachable') : $t('network.internet_unreachable')}{#if diagnostics.latency_ms != null} <span class="text-[var(--hv-shell-text-2)]">{translate('network.latency_ms', { ms: String(diagnostics.latency_ms) })}</span>{/if}</div>
-            <div class="text-xs text-[var(--hv-shell-text-2)] mt-1">{diagnostics.message}</div>
+            <!-- The backend's `message` is English-only; derive the summary
+                 from the booleans so it follows the UI language. -->
+            <div class="text-xs text-[var(--hv-shell-text-2)] mt-1">
+              {diagnostics.internet_reachable && diagnostics.dns_working && diagnostics.gateway_reachable
+                ? $t('network.diagnostics_ok')
+                : !diagnostics.gateway_reachable
+                  ? $t('network.diagnostics_check_cable')
+                  : !diagnostics.dns_working
+                    ? $t('network.diagnostics_check_dns')
+                    : $t('network.diagnostics_check_gateway')}
+            </div>
           </div>
         {/if}
       </div>
@@ -738,7 +781,7 @@
             <div data-testid="network-card" class="rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)] overflow-hidden">
               <div class="flex items-center justify-between gap-3 px-4 pt-4">
                 <div class="flex items-center gap-3 min-w-0">
-                  <span class={cn('grid place-items-center w-8 h-8 rounded-[9px] flex-none', iface.status === 'up' ? 'bg-[var(--hv-success-bg)] text-[var(--hv-success)]' : 'bg-[var(--hv-shell-border-soft)] text-[var(--hv-shell-text-2)]')}><IconPlug size={20} /></span>
+                  <span class={cn('grid place-items-center w-8 h-8 rounded-badge flex-none', iface.status === 'up' ? 'bg-[var(--hv-success-bg)] text-[var(--hv-success)]' : 'bg-[var(--hv-shell-border-soft)] text-[var(--hv-shell-text-2)]')}><IconPlug size={20} /></span>
                   <div class="min-w-0">
                     <div class="text-sm font-bold text-[var(--hv-shell-text-strong)] truncate">{iface.name}</div>
                     <div class="text-xs text-[var(--hv-shell-text-2)] truncate">{iface.iface_type.charAt(0).toUpperCase() + iface.iface_type.slice(1)}{#if iface.driver} · {iface.driver}{/if}</div>
@@ -786,7 +829,7 @@
           <!-- Bond -->
           <div data-testid="network-bond-card" class="rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)] p-4">
             <div class="flex items-center gap-3 mb-3">
-              <span class="grid place-items-center w-8 h-8 rounded-[9px] flex-none bg-[var(--hv-success-bg)] text-[var(--hv-primary)]"><IconLink size={20} /></span>
+              <span class="grid place-items-center w-8 h-8 rounded-badge flex-none bg-[var(--hv-success-bg)] text-[var(--hv-primary)]"><IconLink size={20} /></span>
               <div class="min-w-0">
                 <div class="text-sm font-bold text-[var(--hv-shell-text-strong)]">{$t('network.bonds')}</div>
                 <div class="text-xs text-[var(--hv-shell-text-2)]">{$t('network.bonds_hint')}</div>
@@ -851,7 +894,7 @@
           <!-- VLAN -->
           <div data-testid="network-vlan-card" class="rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)] p-4">
             <div class="flex items-center gap-3 mb-3">
-              <span class="grid place-items-center w-8 h-8 rounded-[9px] flex-none bg-[var(--hv-success-bg)] text-[var(--hv-primary)]"><IconSitemap size={20} /></span>
+              <span class="grid place-items-center w-8 h-8 rounded-badge flex-none bg-[var(--hv-success-bg)] text-[var(--hv-primary)]"><IconSitemap size={20} /></span>
               <div class="min-w-0">
                 <div class="text-sm font-bold text-[var(--hv-shell-text-strong)]">{$t('network.vlans')}</div>
                 <div class="text-xs text-[var(--hv-shell-text-2)]">{$t('network.vlans_hint')}</div>
@@ -903,7 +946,7 @@
           <!-- Static routes -->
           <div data-testid="network-routes-card" class="rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)] p-4">
             <div class="flex items-center gap-3 mb-3">
-              <span class="grid place-items-center w-8 h-8 rounded-[9px] flex-none bg-[var(--hv-success-bg)] text-[var(--hv-primary)]"><IconRoute size={20} /></span>
+              <span class="grid place-items-center w-8 h-8 rounded-badge flex-none bg-[var(--hv-success-bg)] text-[var(--hv-primary)]"><IconRoute size={20} /></span>
               <div class="min-w-0">
                 <div class="text-sm font-bold text-[var(--hv-shell-text-strong)]">{$t('network.routes')}</div>
                 <div class="text-xs text-[var(--hv-shell-text-2)]">{$t('network.routes_hint')}</div>
@@ -941,7 +984,7 @@
                 <div>
                   <label class="block text-xs font-semibold text-[var(--hv-shell-text-2)] mb-1" for="route-interface">{$t('network.route_interface')}</label>
                   <select id="route-interface" data-testid="network-route-interface" class="w-full h-9 px-3 rounded-lg border border-[var(--hv-shell-border)] bg-[var(--hv-shell-glass)] text-c-base" bind:value={routeInterface}>
-                    {#each interfaces as iface (iface.name)}<option value={iface.name}>{iface.name}</option>{/each}
+                    {#each routeInterfaceOptions as name (name)}<option value={name}>{name}</option>{/each}
                   </select>
                 </div>
                 <div>
@@ -966,7 +1009,7 @@
         <div data-testid="network-card" class="rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)] overflow-hidden mb-4">
           <div class="flex items-center justify-between gap-3 px-4 pt-4">
             <div class="flex items-center gap-3 min-w-0">
-              <span class="grid place-items-center w-8 h-8 rounded-[9px] flex-none bg-[var(--hv-success-bg)] text-[var(--hv-success)]"><IconWifi size={20} /></span>
+              <span class="grid place-items-center w-8 h-8 rounded-badge flex-none bg-[var(--hv-success-bg)] text-[var(--hv-success)]"><IconWifi size={20} /></span>
               <div class="min-w-0">
                 <div class="text-sm font-bold text-[var(--hv-shell-text-strong)]">{$t('network.connected')}</div>
                 <div class="text-xs text-[var(--hv-shell-text-2)]">{$t('network.current_wifi')}</div>
@@ -985,7 +1028,7 @@
 
       <div data-testid="network-card" class="rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)] overflow-hidden">
         <div class="flex items-center gap-3 px-4 pt-4">
-          <span class="grid place-items-center w-8 h-8 rounded-[9px] flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary)]"><IconRadio size={20} /></span>
+          <span class="grid place-items-center w-8 h-8 rounded-badge flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]"><IconRadio size={20} /></span>
           <div class="flex-1 min-w-0">
             <div class="text-sm font-bold text-[var(--hv-shell-text-strong)]">{$t('network.available_networks')}</div>
             <div class="text-xs text-[var(--hv-shell-text-2)]">{$t('network.wifi_in_range')}</div>
@@ -994,7 +1037,12 @@
         </div>
         <div class="px-4 py-3">
           {#if wifiNetworks.length === 0}
-            <EmptyState compact data-testid="network-empty-mini" title={$t('network.no_networks2')}>
+            <EmptyState
+              compact
+              data-testid="network-empty-mini"
+              title={wifiScanReason ? $t('network.scan_unavailable') : $t('network.no_networks2')}
+              description={wifiScanReason || undefined}
+            >
               {#snippet iconSnippet()}<IconWifiOff size={20} strokeWidth={1.8} />{/snippet}
             </EmptyState>
           {:else}
@@ -1021,7 +1069,7 @@
                     {#if network.security.includes('WPA3')}
                       <span class={cn(badge, 'bg-[var(--hv-success-bg)] text-[var(--hv-success)]')}>{$t('network.security_wpa3')}</span>
                     {:else if network.security.includes('WPA2')}
-                      <span class={cn(badge, 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]')}>{$t('network.security_wpa2')}</span>
+                      <span class={cn(badge, 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]')}>{$t('network.security_wpa2')}</span>
                     {:else if network.security.includes('WPA')}
                       <span class={cn(badge, 'bg-[var(--hv-warning-bg)] text-[var(--hv-warning)]')}>{$t('network.security_wpa')}</span>
                     {:else if network.security.includes('WEP')}

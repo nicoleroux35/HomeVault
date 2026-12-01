@@ -20,10 +20,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api } from '$lib/services/api';
-  import { t, translate } from '$lib/stores/i18n';
+  import { t, translate, languageStore } from '$lib/stores/i18n';
   import { Button } from '$lib/components/theme';
   import { SectionCard, ConfirmDialog } from '$lib/components/app';
   import { createConfirmState } from '$lib/utils/confirmDialog.svelte';
+  import { onAppVisible } from '$lib/utils/autoRevalidate';
+  import { formatDateTime } from '$lib/utils/datetime';
   import { cn } from '$lib/utils.js';
   import { IconDeviceDesktop, IconTrash, IconShieldCheckered } from '$lib/icons/lucide';
 
@@ -57,12 +59,17 @@
     loading = false;
   }
 
-  onMount(load);
+  // No manual "Refresh" button: the list revalidates when the window regains
+  // attention (CLAUDE.md, 2026-09-08).
+  onMount(() => {
+    void load();
+    return onAppVisible(load);
+  });
 
+  // One formatter for the whole UI: the interface language decides the date
+  // order, not the browser's own locale.
   function formatDate(value: string | null): string {
-    if (!value) return '—';
-    const d = new Date(value);
-    return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
+    return formatDateTime(value, $languageStore);
   }
 
   async function revoke(device: Device) {
@@ -153,7 +160,6 @@
   {/if}
 
   <div class="flex flex-wrap gap-2.5 mt-4">
-    <Button variant="ghost" onclick={load} disabled={loading}>{$t('common.refresh')}</Button>
     <Button variant="danger" onclick={revokeAll} disabled={busy || devices.length === 0}>
       {$t('account.devices_revoke_all_btn')}
     </Button>

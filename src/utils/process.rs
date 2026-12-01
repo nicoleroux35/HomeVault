@@ -45,6 +45,63 @@ pub const HOST_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// cheap probes stay snappy while SMART still gets a fair chance to answer.
 pub const SMART_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// True when a command failure is a missing privilege rather than bad input:
+/// the host cannot perform the action at all, so the right answer is `503`
+/// (capability), not `400` (fix your request).
+pub fn is_privilege_failure(detail: &str) -> bool {
+    let lowered = detail.to_ascii_lowercase();
+    lowered.contains("sudo:")
+        || lowered.contains("a password is required")
+        || lowered.contains("no tty present")
+        || lowered.contains("a terminal is required")
+        || lowered.contains("not in the sudoers")
+        || lowered.contains("is not allowed to execute")
+        || lowered.contains("must have a tty")
+}
+
+/// Plain-language reason for a privileged host command that failed.
+///
+/// The unprivileged deployment runs privileged helpers through `sudo`. When
+/// the service account has no usable credential (a bare development instance,
+/// a broken sudoers rule) `sudo` prints its own multi-line diagnostic and the
+/// app used to echo it verbatim into a toast or dialog — English stderr full of
+/// paths and options. Handlers keep their own context sentence and pass the
+/// captured stderr (or an `io::Error` string) here; the result is one short
+/// sentence that says what the person can check.
+///
+/// Anything the helper does not recognise is returned as its first non-empty
+/// line, trimmed of the common `Command failed:` wrapper and capped at 240
+/// characters, so an unexpected error stays diagnosable instead of disappearing.
+pub fn describe_failure(detail: &str) -> String {
+    let lowered = detail.to_ascii_lowercase();
+    let sudo_denied = lowered.contains("sudo:")
+        || lowered.contains("a password is required")
+        || lowered.contains("no tty present")
+        || lowered.contains("a terminal is required")
+        || lowered.contains("not in the sudoers")
+        || lowered.contains("is not allowed to execute")
+        || lowered.contains("must have a tty");
+    if sudo_denied {
+        return "the HomeVault service account is not allowed to run this privileged command — check the installation's sudoers rule".to_string();
+    }
+    if lowered.contains("permission denied") || lowered.contains("os error 13") {
+        return "the server does not have permission to do that".to_string();
+    }
+    let first = detail
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let cleaned = first.trim_start_matches("Command failed:").trim();
+    if cleaned.chars().count() <= 240 {
+        cleaned.to_string()
+    } else {
+        let mut out: String = cleaned.chars().take(237).collect();
+        out.push_str("...");
+        out
+    }
+}
+
 /// Deadline for archive tools (`tar`, `zip`, `7z`, `gunzip`).
 ///
 /// A ceiling, not an estimate: the first extraction of a large library
@@ -78,6 +135,23 @@ pub fn run_timed_with_stdin(
     run_timed_inner(cmd, deadline, StdinInput::Bytes(input), true)
 }
 
+/// Default grace for the pipe readers of a command that has already exited.
+///
+/// Some host tools fork a *surviving* child that inherits the write ends of
+/// our pipes and outlives the process we started — `dhclient <iface>` is the
+/// reference (`dhclient` re-execs itself into the background right after
+/// configuring the interface, still holding stdout/stderr). `try_wait` sees
+/// the parent exit, but `read_to_end` on the inherited pipe never returns EOF
+/// while that child lives, so joining the reader threads blocked the caller
+/// **forever** — past the deadline and past any caller-side timeout. The
+/// handler that hit it answered nothing at all (an empty reply after minutes)
+/// even though its rollback had completed.
+///
+/// The deadline cannot cover this: the work is done, only the capture is
+/// unreachable. So the readers get a short grace after the exit, then the
+/// pipes are abandoned — the child keeps its copy and nothing is lost.
+pub const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
 /// [`run_timed`] with the child's stdout pointed at a file instead of a pipe.
 ///
 /// Extracting a `.gz` archive means `gunzip -c archive > out_file`: the data
@@ -93,6 +167,56 @@ pub fn run_timed_to_file(
     run_timed_inner(cmd, deadline, StdinInput::Closed, false)
 }
 
+/// Start a command with **both** streams detached and return immediately —
+/// only the spawn is confirmed, never the exit.
+///
+/// `dhclient <iface>` is why this exists. It stays in the foreground while it
+/// retries (exactly the silhouette [`run_timed_detached`] would kill at a
+/// deadline), and it only re-execs itself into the background **once it has a
+/// lease**. Waiting for its status therefore cannot work in either direction:
+/// with a lease the parent exits and the daemon keeps our pipes (the bug
+/// [`PIPE_DRAIN_GRACE`] closes), and without one it never exits at all.
+///
+/// The caller keeps the handle and stops the client itself when its own
+/// verification says the change did not take effect.
+pub fn spawn_detached(cmd: &mut Command) -> Result<std::process::Child, String> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    pin_english_locale(cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // A fresh process group: the client re-execs itself into the background, so
+    // the survivor is a *grandchild* of the process we spawned and a plain
+    // `Child::kill` misses it. With its own group, [`stop_detached_tree`] can
+    // stop the daemon and the retrying child together.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd.spawn()
+        .map_err(|e| format!("Failed to run {}: {}", program, e))
+}
+
+/// Stop a [`spawn_detached`] command **and everything it forked**, then reap it.
+///
+/// The detached spawn is a process-group leader, so a negative `kill` reaches
+/// the daemonised child that `Child::kill` alone leaves behind — observed live
+/// as an orphaned `dhclient <iface>` still retrying for a lease the operator
+/// was just told does not exist.
+pub fn stop_detached_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        if pid > 0 {
+            // SAFETY: `kill` on a group this process created; a failure means
+            // the group is already gone, which the reaping calls below cover.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Run a command with **both** streams detached (`/dev/null`) under a hard
 /// deadline, killing the child on expiry. Only the exit status comes back.
 ///
@@ -104,6 +228,7 @@ pub fn run_timed_to_file(
 /// the log itself.
 pub fn run_timed_detached(cmd: &mut Command, deadline: Duration) -> Result<ExitStatus, String> {
     let program = cmd.get_program().to_string_lossy().into_owned();
+    pin_english_locale(cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -161,6 +286,7 @@ pub fn run_pipeline_timed(stages: &[Vec<String>], deadline: Duration) -> Result<
         };
         let mut cmd = Command::new(program);
         cmd.args(args);
+        pin_english_locale(&mut cmd);
         // A fresh process group per stage: `zfs send`/`ssh` may fork helpers
         // that inherit our pipe ends, and killing only the direct child would
         // leave those helpers holding the pipes open (the stderr drain thread
@@ -311,6 +437,31 @@ enum StdinInput<'a> {
     Bytes(&'a [u8]),
 }
 
+/// Pin a host command to the C locale.
+///
+/// Every caller in this codebase decides what a tool said by matching a fixed
+/// English phrase: `DiskService::not_mounted_error` tolerates
+/// `umount …: not mounted`, `friendly_tool_error` recognises "busy", "too
+/// small", "in use", "permission", and the mdadm/ZFS parsers read English
+/// state words. A French, German or Spanish appliance translates those
+/// diagnostics, and the match silently fails.
+///
+/// That is not cosmetic: on a French host, destroying an mdadm virtual disk
+/// unmounted the filesystem, then read `umount: /dev/md/x: non monté` as a
+/// *failed* unmount, aborted the teardown, and left the array stopped in
+/// neither state — the destructive action could never complete. Forcing
+/// `LC_ALL=C` here — the single choke point every bounded command goes
+/// through — keeps the diagnostics stable on every host locale, which is what
+/// the rest of the code already assumes.
+pub fn pin_english_locale(cmd: &mut Command) {
+    cmd.env("LC_ALL", "C");
+}
+
+/// [`pin_english_locale`] for a `tokio::process::Command`.
+pub fn pin_english_locale_async(cmd: &mut tokio::process::Command) {
+    cmd.env("LC_ALL", "C");
+}
+
 fn run_timed_inner(
     cmd: &mut Command,
     deadline: Duration,
@@ -318,6 +469,7 @@ fn run_timed_inner(
     pipe_stdout: bool,
 ) -> Result<Output, String> {
     let program = cmd.get_program().to_string_lossy().into_owned();
+    pin_english_locale(cmd);
     match stdin {
         StdinInput::Bytes(_) => {
             cmd.stdin(Stdio::piped());
@@ -376,8 +528,8 @@ fn run_timed_inner(
                 if started.elapsed() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = out_reader.join();
-                    let _ = err_reader.join();
+                    let _ = join_bounded(out_reader, PIPE_DRAIN_GRACE);
+                    let _ = join_bounded(err_reader, PIPE_DRAIN_GRACE);
                     return Err(format!(
                         "{} did not finish within {} seconds",
                         program,
@@ -388,8 +540,8 @@ fn run_timed_inner(
             }
             Err(e) => {
                 let _ = child.kill();
-                let _ = out_reader.join();
-                let _ = err_reader.join();
+                let _ = join_bounded(out_reader, PIPE_DRAIN_GRACE);
+                let _ = join_bounded(err_reader, PIPE_DRAIN_GRACE);
                 return Err(format!("Failed to wait for {}: {}", program, e));
             }
         }
@@ -397,9 +549,32 @@ fn run_timed_inner(
 
     Ok(Output {
         status,
-        stdout: out_reader.join().unwrap_or_default(),
-        stderr: err_reader.join().unwrap_or_default(),
+        stdout: join_bounded(out_reader, PIPE_DRAIN_GRACE).unwrap_or_default(),
+        stderr: join_bounded(err_reader, PIPE_DRAIN_GRACE).unwrap_or_default(),
     })
+}
+
+/// Join a pipe-reader thread, but never wait for it forever.
+///
+/// The child has already exited (or was killed); normally its pipe reaches EOF
+/// immediately and this is just `join`. A tool that re-execs itself into the
+/// background keeps a copy of the write end, so EOF never arrives — polling
+/// `is_finished` (stable since Rust 1.61) bounded by `grace` keeps the caller
+/// free, and the thread is simply abandoned (it holds no resource the caller
+/// still needs, and the process exits shortly after).
+fn join_bounded(
+    handle: std::thread::JoinHandle<Vec<u8>>,
+    grace: Duration,
+) -> std::thread::Result<Vec<u8>> {
+    let started = Instant::now();
+    while !handle.is_finished() {
+        if started.elapsed() >= grace {
+            // Nothing to drain: the surviving child owns the pipe now.
+            return Ok(Vec::new());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    handle.join()
 }
 
 /// Run an async (tokio) command with a hard deadline.
@@ -459,6 +634,7 @@ pub async fn run_timed_async_with_stdin(
     use tokio::io::AsyncWriteExt as _;
 
     let program = cmd.as_std().get_program().to_string_lossy().into_owned();
+    pin_english_locale_async(cmd);
     cmd.kill_on_drop(true)
         .stdin(Stdio::piped())
         // Piped, like `run_timed_with_stdin`: the caller (`sudo tee`) reports
@@ -500,6 +676,7 @@ pub async fn run_timed_async_result(
     deadline: Duration,
 ) -> Result<Output, ProcessFailure> {
     let program = cmd.as_std().get_program().to_string_lossy().into_owned();
+    pin_english_locale_async(cmd);
     cmd.kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -706,6 +883,111 @@ mod tests {
         let err = run_timed_with_stdin(&mut cmd, Duration::from_secs(1), b"x")
             .expect_err("a missing program is an error");
         assert!(err.contains("Failed to run"), "{err}");
+    }
+
+    /// The bug this pins (live, 2026-11-26): `dhclient <iface>` configures the
+    /// interface, then re-execs itself into the background **still holding the
+    /// inherited pipes**. `try_wait` saw the parent exit, the drain threads
+    /// never saw EOF, and joining them blocked the `spawn_blocking` worker for
+    /// minutes — long past the deadline — so a DHCP config PUT answered nothing
+    /// at all. A short-lived child that leaves a pipe-holding survivor behind
+    /// must not be able to do that again.
+    #[test]
+    fn run_timed_survives_a_child_that_leaves_a_pipe_holding_survivor() {
+        let started = Instant::now();
+        // `sh -c '(sleep 30) & echo forked'` — the backgrounded `sleep` inherits
+        // stdout/stderr and outlives the shell, exactly like a daemonised
+        // client. The shell itself exits immediately.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "(sleep 30) & echo forked"]);
+        let out = run_timed(&mut cmd, Duration::from_secs(5))
+            .expect("the parent exits, so this must not be a timeout");
+        assert!(out.status.success());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the caller must not wait for the survivor's pipes: took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn spawn_detached_returns_a_handle_and_a_missing_program_is_an_error() {
+        let child = spawn_detached(Command::new("sleep").arg("0.1"));
+        let mut child = child.expect("sleep must spawn");
+        let _ = child.wait();
+
+        let err = spawn_detached(&mut Command::new("homevault-no-such-binary"))
+            .expect_err("a missing program is an error");
+        assert!(err.contains("Failed to run"), "{err}");
+    }
+
+    /// The leak this pins (observed live): a detached client re-execs itself
+    /// into the background, so the retrying process is a *grandchild*. A plain
+    /// `Child::kill` reaped the parent and left the daemon running — an
+    /// orphaned `dhclient <iface>` still hammering a segment the operator had
+    /// just been told has no DHCP server. `stop_detached_tree` signals the
+    /// whole group.
+    #[test]
+    fn stop_detached_tree_kills_the_grandchild_the_client_leaves_behind() {
+        // `sh -c 'sleep 60 & wait'` — the shell stays alive and its backgrounded
+        // `sleep` is the grandchild under test: the same shape as
+        // `sudo` -> `dhclient` -> daemonised `dhclient`. Its pid is read from
+        // the process table, because a pid file would race the group kill.
+        let mut child = spawn_detached(Command::new("sh").arg("-c").arg("sleep 60 & wait"))
+            .expect("the stand-in must spawn");
+        let shell_pid = child.id() as i32;
+
+        let started = Instant::now();
+        let mut grandchild = None;
+        while started.elapsed() < Duration::from_secs(5) {
+            let mut children = Vec::new();
+            if let Ok(entries) = std::fs::read_dir("/proc") {
+                for entry in entries.flatten() {
+                    let Some(pid) = entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|s| s.parse::<i32>().ok())
+                    else {
+                        continue;
+                    };
+                    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                        continue;
+                    };
+                    // Field 4 is the parent pid, after the parenthesised comm.
+                    if let Some((_, rest)) = stat.rsplit_once(')') {
+                        let fields: Vec<&str> = rest.split_whitespace().collect();
+                        if fields.len() > 1 && fields[1].parse::<i32>() == Ok(shell_pid) {
+                            children.push(pid);
+                        }
+                    }
+                }
+            }
+            if let Some(pid) = children.first() {
+                grandchild = Some(*pid);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let grandchild = grandchild.expect("the grandchild must exist");
+
+        stop_detached_tree(&mut child);
+
+        // The grandchild must be gone — allow it a moment to be reaped by init.
+        let started = Instant::now();
+        let mut gone = false;
+        while started.elapsed() < Duration::from_secs(5) {
+            // SAFETY: probing a pid just observed; failure is the answer.
+            let alive = unsafe { libc::kill(grandchild, 0) } == 0;
+            if !alive {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            gone,
+            "the daemonised grandchild survived stop_detached_tree"
+        );
     }
 
     #[test]
@@ -1015,5 +1297,37 @@ mod tests {
             LONG_RUNNING_CHILDREN.len() <= 8,
             "the exemption list is growing without review"
         );
+    }
+
+    /// A host tool's diagnostics must not follow the appliance's locale.
+    ///
+    /// `DiskService::not_mounted_error` (and every `friendly_tool_error`
+    /// pattern) matches English words. On a French host, `umount` answers
+    /// `non monté`, the match failed, and destroying an mdadm virtual disk
+    /// aborted *after* unmounting it — the array was left half torn down and
+    /// the action could never complete. Pinning `LC_ALL=C` here is the single
+    /// fix for that whole class.
+    #[test]
+    fn run_timed_pins_the_c_locale_even_when_the_host_asks_for_another() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo $LC_ALL"])
+            .env("LC_ALL", "fr_FR.UTF-8");
+        let out = run_timed(&mut cmd, Duration::from_secs(5)).expect("sh must finish");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "C",
+            "the child must not inherit the host locale"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_async_helper_pins_the_c_locale_too() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "echo $LC_ALL"])
+            .env("LC_ALL", "de_DE.UTF-8");
+        let out = run_timed_async_result(&mut cmd, Duration::from_secs(5))
+            .await
+            .expect("sh must finish");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "C");
     }
 }

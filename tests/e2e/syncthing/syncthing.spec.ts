@@ -309,7 +309,17 @@ async function api(
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
       const j = await r.json().catch(() => ({}));
-      return { http: r.status, success: j?.success, error: j?.error || '', data: j?.data };
+      // `message` is the canonical envelope field (docs/guides/errors.md §1);
+      // the capability refusals (`json_unavailable`) use it, while the module's
+      // own refusals still answer `error`. Surface both so an assertion can
+      // read the sentence whichever one the handler chose.
+      return {
+        http: r.status,
+        success: j?.success,
+        error: j?.error || '',
+        message: j?.message || '',
+        data: j?.data,
+      };
     },
     { t, method, path, body },
   );
@@ -485,7 +495,7 @@ test.describe('3 — Security', () => {
 // ===========================================================================
 
 test.describe('4 — Validation', () => {
-  test('4.1 — pause/resume/scan reject a body missing the required field (422)', async ({ page }) => {
+  test('4.1 — pause/resume/scan reject a body missing the required field (400)', async ({ page }) => {
     await gotoSyncthing(page, adminTokens);
     for (const [path, body] of [
       ['/api/syncthing/pause', { not_device: 'x' }],
@@ -493,11 +503,13 @@ test.describe('4 — Validation', () => {
       ['/api/syncthing/scan', { not_folder: 'x' }],
     ] as const) {
       const r = await api(page, adminTokens, 'POST', path, body);
-      expect(r.http, path).toBe(422);
+      // A deserializer refusal is `422` at the extractor and the documented
+      // `400` on the wire (`middleware::api_errors`, docs/API.md).
+      expect(r.http, path).toBe(400);
     }
   });
 
-  test('4.2 — pause/scan with a valid body fail cleanly when the daemon is down (no 500)', async ({
+  test('4.2 — pause/scan with a valid body name the missing daemon (503, never 500)', async ({
     page,
   }) => {
     await gotoSyncthing(page, adminTokens);
@@ -510,9 +522,12 @@ test.describe('4 — Validation', () => {
       ['/api/syncthing/scan', { folder: 'default' }],
     ] as const) {
       const r = await api(page, adminTokens, 'POST', path, body);
-      expect(r.http, path).toBe(200);
+      // A missing daemon is a capability refusal (`503`), not a bad request and
+      // never a `500`: `is_unavailable_error` draws that line, so a caller can
+      // tell "install Syncthing" from "fix my body".
+      expect(r.http, path).toBe(503);
       expect(r.success, path).toBe(false);
-      expect(r.error, path).toMatch(/failed to connect to syncthing|syncthing api error/i);
+      expect(r.message || r.error, path).toMatch(/not installed or not running/i);
     }
   });
 

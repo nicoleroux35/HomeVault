@@ -510,11 +510,18 @@ pub async fn handle_2fa_setup(
                 _ => return ResponseHelper::json_error("User not found".to_string()),
             };
 
+            // A wrong *step-up* password is not a session problem: the session
+            // token is valid, the caller simply mistyped the confirmation.
+            // Answering `401` here made the SPA treat it as an expired
+            // session, clear the token and drop the whole window — the
+            // inline "current password is incorrect" never rendered (E2E
+            // `account.spec.ts` 8.4). `401` keeps its documented meaning
+            // (missing/unknown/expired token), the refusal is a `400`.
             if !state
                 .auth
                 .verify_password(req.password.as_deref().unwrap_or(""), &user.password_hash)
             {
-                return ResponseHelper::json_unauthorized("Invalid password".to_string());
+                return ResponseHelper::json_error("Invalid password".to_string());
             }
 
             // Read the pending secret that was shown to the user during "generate".
@@ -535,7 +542,11 @@ pub async fn handle_2fa_setup(
                 .await
                 .unwrap_or(false);
             if !code_valid {
-                return ResponseHelper::json_unauthorized("Invalid verification code".to_string());
+                // Same rule as the password above: a mistyped authenticator
+                // code is a refused request (`400`), never an expired session
+                // — a `401` logged the person out of the appliance instead of
+                // showing the inline error (E2E `account.spec.ts` 7.4).
+                return ResponseHelper::json_error("Invalid verification code".to_string());
             }
 
             match state.auth.enable_2fa(&username, &secret).await {
@@ -559,7 +570,9 @@ pub async fn handle_2fa_setup(
             };
 
             if !state.auth.verify_password(password, &user.password_hash) {
-                return ResponseHelper::json_unauthorized("Invalid password".to_string());
+                // Step-up refusal, not a session expiry — see the "verify"
+                // branch above.
+                return ResponseHelper::json_error("Invalid password".to_string());
             }
 
             match state.auth.disable_2fa(&username).await {

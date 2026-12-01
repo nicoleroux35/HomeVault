@@ -211,6 +211,44 @@ or `json`. The Journal toolbar has an **Export CSV** button that fetches with
 the session token and saves the file; the format is never taken from the URL
 alone.
 
+### Numeric query fields must survive `#[serde(flatten)]` (2026-11-28)
+
+`JournalExportQuery` embeds `JournalQuery` through `#[serde(flatten)]`, and
+`AuditExportQuery` does the same with `AuditQuery`. `serde_urlencoded` — the
+deserializer behind axum's `Query` extractor — buffers a flattened map into
+`Content::String` values before the child struct sees it, so a plain
+`Option<u8>`/`Option<u32>`/`Option<usize>` field **cannot** be read from the
+query string. Every numeric filter was answered with the framework's generic
+`400 The request is not valid.` while the identical filter worked on
+`/journal/entries` (which is not flattened).
+
+That was a live bug, not a corner case: the Export button sends `priority`
+whenever the System (journald) source is selected, so **exporting the system
+journal always failed**, and the screen could only report the generic
+"Export failed" sentence because the refusal named no field.
+
+The fix is one annotation — `#[serde(default, deserialize_with =
+"crate::utils::deserialize_opt_number")]` (`src/utils/query.rs`) — on every
+numeric field of a flattened query struct. It accepts a real JSON number, a
+numeric string and an empty value (`priority=` means "cleared", not invalid),
+and still refuses a genuine typo (`priority=high` → `400`). Any new numeric
+query parameter added to a flattened struct needs the same annotation;
+`utils::query`'s tests pin the wire shape and
+`journal_integration.rs::journal_export_accepts_the_numeric_filters_it_documents`
++ `audit_integration.rs::test_audit_export_accepts_its_numeric_filters` pin it
+end to end.
+
+### The Clear dialog's copy describes the real behaviour (2026-11-28)
+
+Clearing truncates the live files in place and new activity is visible on the
+next query (see *Invariants*). Until 2026-11-28 all four locales told the
+operator the opposite — "New activity won't appear here again until the log
+rotates tomorrow or the server restarts" — and the French version read "Ceci
+supprimé" instead of "supprime". A warning that hides a working feature is a
+product bug: the sentence now says new entries reappear as soon as they are
+written, and `test_a_logged_event_appears_immediately_after_a_clear` pins the
+behaviour the sentence describes.
+
 ## Remote syslog forwarding (Log Center → Log Sending)
 
 An admin can copy this box's audit stream to a collector over the network, so
@@ -332,6 +370,15 @@ and shows the message inside it (`journal-clear-error` /
 `journal-action-error` banner. The Clear and Auto-cleanup buttons are
 `$isAdmin`-gated, so a non-admin never sees a control that can only 403.
 
+Copying an entry (double-click, or Enter/Space on the focused row) is an action
+whose only effect is on the clipboard, so it confirms itself: `notifySuccess`
+shows `journal.copied`, and a refusal — the clipboard API is unavailable on an
+insecure origin, or the permission was denied — shows `journal.copy_failed`
+through `notifyError`. Until 2026-11-28 `copyEntry()` swallowed its result in an
+empty `catch`, so a working copy and a blocked one looked identical and the
+`journal.copied` key sat unused in all four locale files. Guard:
+`tests/e2e/journal/journal.spec.ts` 11.3.
+
 ## Invariants
 
 - Clearing the `app` source **truncates** the files the appender still holds
@@ -413,28 +460,71 @@ and shows the message inside it (`journal-clear-error` /
 
 ## Tests
 
-- `src/handlers/journal.rs` — 20 unit tests (`priority_text`,
+- `src/handlers/journal.rs` — 24 unit tests (`priority_text`,
   `is_app_log_filename`, `text_log_path`, `strip_target_prefix`,
   `parse_app_log_line`, `seconds_to_iso`, and — added 2026-10-23 —
   `source_kind`, `scan_limit`, `validate_unit_filter`, `clear_outcome`,
-  `run_timed` (fast command, failing exit code, killed at the deadline) and
-  `read_file_tail` (whole file, seek-cut first line, unreadable file)).
+  `run_timed` (fast command, failing exit code, killed at the deadline),
+  `read_file_tail` (whole file, seek-cut first line, unreadable file), the CSV
+  writer, `structured_filter_used` and `audit_query_from_journal`).
+- `src/utils/query.rs` — 6 unit tests on `deserialize_opt_number`: the
+  flattened (`Content::String`) wire shape, an absent/empty value meaning "not
+  set", a non-numeric value and an out-of-range value refused, a negative count
+  refused, and a real JSON number still accepted.
 - `src/journal_cleanup_scheduler.rs` — 4 unit tests on `plan_tick` (first
   test in the module): disabled, baseline instead of cleaning a first run,
   the interval boundary, and a zero interval treated as one day.
-- `tests/journal_integration.rs` — 17: the auth split, host sources 403 for
+- `src/i18n.rs` — `journal_empty_state_keys_are_at_parity_in_every_locale`
+  pins the two empty-state sentences: both present and non-empty in all four
+  locales, and never collapsed into the same text (a bounded search that reads
+  like a complete one is the defect above).
+- `tests/journal_integration.rs` — 25: the auth split, host sources 403 for
   a non-admin / reachable for an admin, `/sources` filtered per role, the
   `app` source read for real from `DATA_DIRECTORY/logs`, search reaching an
   entry older than the page, `meta.search_truncated` when the window fills,
   an invalid unit filter as a 400, an unknown source as a 400, `clear`
-  touching only `homevault.log*`, and the cleanup-settings default /
-  round-trip / clamp.
-- `tests/e2e/journal/journal.spec.ts` — 37 `test(`: page load, sources,
-  filters (+ the bounded-search hint), the clear flow (never confirmed), the
-  cleanup modal, navigation, responsive, accessibility (a failed read is an
-  error with a retry, not the empty state), console/network, security
-  (+ a non-admin session refused on host sources and not offered the tile),
-  edge cases and the memory regression.
+  touching only `homevault.log*`, a logged event visible immediately after a
+  clear, the cleanup-settings default / round-trip / clamp, the audit source's
+  structured filters and paging, and the export's numeric filters surviving
+  `#[serde(flatten)]`.
+- `tests/e2e/journal/journal.spec.ts` — 42 `test(` (45 runtime: the
+  responsive loop adds three, one per extra width): page load, sources,
+  filters (+ the bounded-search hint, + the honest empty state of a bounded
+  search and its "plain sentence" counterpart), the clear flow (never
+  confirmed), the cleanup modal, navigation, responsive (320/360/768/1920 +
+  the admin toolbar staying inside a 320px window), accessibility, console &
+  network, security (+ a non-admin session refused on host sources and not
+  offered the tile), edge cases, the audit structured filters and the memory
+  regression.
+
+## Narrow windows and bounded searches (2026-11-29)
+
+Two production defects were found and fixed by driving the screen at the
+WCAG 2.2 §1.4.10 width, against the live instance:
+
+- **The admin toolbar overflowed a 320px window.** The shared
+  `WindowToolbar`'s two clusters were both `flex-wrap: nowrap` and the right
+  cluster was `flex: none`, so Journal's "Clear logs" + "Auto-cleanup" pair
+  (302px) pushed the last button's right edge 12px past the window: the page
+  scrolled sideways and the button lost 12px of its 44px target. Both clusters
+  and their children now wrap; that costs nothing at any wider width (the
+  default row still measures the same at 360/768/1280). The fix lives in the
+  shared `desktop/WindowToolbar.svelte`, so every app whose right cluster is
+  wide (Docker, Downloader, Shares, Network, VPN, iSCSI) is checked too.
+- **An empty result from a *bounded* search claimed nothing matched.** The
+  backend searches `limit × 20` newest lines before cutting the page; when that
+  window filled up and nothing in it matched, `data` was `[]` with
+  `meta.search_truncated: true`, and the screen rendered the plain empty state
+  — "No log entries match the current filters." That asserts a fact the read
+  cannot know: an older line may well contain the term. The empty state now
+  switches on `search_truncated` and names the window (`journal.empty_truncated` in all four
+  locales), while a fully-scanned source keeps the plain sentence so the
+  warning stays meaningful.
+
+Both are pinned: `journal.spec.ts` 7.320 (two tests — page overflow and each
+admin button fully inside the window with a ≥44px target) and 3.4 / 3.5 (the
+bounded empty state vs the fully-scanned one). `src/i18n.rs`'s
+`journal_empty_state_keys_are_at_parity_in_every_locale` pins the new key.
 
 ## Related
 

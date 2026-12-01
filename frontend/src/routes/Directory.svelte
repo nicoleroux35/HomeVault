@@ -212,6 +212,17 @@
   let loading = $state(true);
   let busy = $state<'save' | 'test' | 'identity' | null>(null);
   let error = $state('');
+  /**
+   * Which provider's configuration could not be read. Saving that form would
+   * write the empty defaults over whatever the server actually holds (the
+   * forms are always rendered), so Save stays disabled until a reload
+   * succeeds — the same rule the Settings screen applies to its own draft.
+   */
+  let loadFailed = $state<{ directory: boolean; oidc: boolean; saml: boolean }>({
+    directory: false,
+    oidc: false,
+    saml: false,
+  });
 
   /** Typed but not yet saved: the server never echoes it back. */
   let bindPassword = $state('');
@@ -384,10 +395,13 @@
       const resp = await api.get('/directory');
       if (resp.success && resp.data) {
         applyPayload(resp.data as Payload);
+        loadFailed.directory = false;
       } else {
+        loadFailed.directory = true;
         error = resp.message || resp.error || translate('directory.load_failed');
       }
     } catch {
+      loadFailed.directory = true;
       error = translate('directory.load_failed');
     } finally {
       loading = false;
@@ -411,10 +425,17 @@
   async function loadOidc() {
     try {
       const resp = await api.get('/oidc');
-      if (resp.success && resp.data) applyOidc(resp.data as OidcPayload);
+      if (resp.success && resp.data) {
+        applyOidc(resp.data as OidcPayload);
+        loadFailed.oidc = false;
+      } else {
+        loadFailed.oidc = true;
+      }
     } catch {
       // The directory payload's banner already reports a failed load; a second
-      // one saying the same thing would just be noise.
+      // one saying the same thing would just be noise. The flag is not noise:
+      // it is what keeps Save from overwriting the stored provider.
+      loadFailed.oidc = true;
     }
   }
 
@@ -503,9 +524,16 @@
   async function loadSaml() {
     try {
       const resp = await api.get('/saml');
-      if (resp.success && resp.data) applySaml(resp.data as SamlPayload);
+      if (resp.success && resp.data) {
+        applySaml(resp.data as SamlPayload);
+        loadFailed.saml = false;
+      } else {
+        loadFailed.saml = true;
+      }
     } catch {
-      // Same reasoning as the OIDC half: one load error is enough.
+      // Same reasoning as the OIDC half: one load error is enough to read,
+      // but the flag still has to block the save.
+      loadFailed.saml = true;
     }
   }
 
@@ -830,7 +858,7 @@
             ? 'oidc-save'
             : 'saml-save'}
         loading={busy === 'save'}
-        disabled={busy !== null}
+        disabled={busy !== null || loadFailed[tab]}
         onclick={tab === 'directory' ? save : tab === 'oidc' ? saveOidc : saveSaml}
       >
         <IconCheck size={16} strokeWidth={1.8} /> {translate('common.save')}
@@ -848,6 +876,13 @@
       {#if error}
         <div data-testid="directory-error">
           <Alert variant="error">{error}</Alert>
+        </div>
+      {/if}
+      {#if loadFailed[tab]}
+        <!-- The form is rendered even when its read failed; saving it would
+             replace the stored configuration with empty defaults. -->
+        <div data-testid="directory-save-blocked" id="directory-save-blocked-hint">
+          <Alert variant="warning">{translate('directory.save_blocked')}</Alert>
         </div>
       {/if}
 
@@ -1446,7 +1481,7 @@
                 class={inp}
                 type="text"
                 bind:value={oidc.label}
-                placeholder="Sign in with Authentik"
+                placeholder={translate('oidc.label_placeholder')}
                 autocomplete="off"
                 data-testid="oidc-label"
               />

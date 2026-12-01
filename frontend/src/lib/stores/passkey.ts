@@ -71,9 +71,35 @@ function fromBytes(bytes: ArrayBuffer): string {
 }
 
 /**
+ * Turn a ceremony failure into a stable code the screens can translate.
+ *
+ * The browser's own `DOMException.message` is English and names WebAuthn
+ * internals ("The relying party ID is not a registrable domain suffix…"), so it
+ * must never reach a French or German screen verbatim.
+ */
+export function ceremonyError(e: any): string {
+  switch (e?.name) {
+    case 'NotAllowedError':
+      // The user cancelled, or no authenticator answered in time.
+      return 'cancelled';
+    case 'SecurityError':
+      // Origin / RP ID mismatch: the page address is not the address the
+      // passkeys are bound to.
+      return 'origin-mismatch';
+    case 'NotSupportedError':
+      return 'unsupported';
+    case 'InvalidStateError':
+      // This authenticator already holds a credential for the account.
+      return 'already-registered';
+    default:
+      return 'ceremony-failed';
+  }
+}
+
+/**
  * Register a new passkey for the signed-in account.
  *
- * Answers the stored credential on success, and a **sentence** on failure —
+ * Answers the stored credential on success, and a **code** on failure —
  * including the case where the browser has no authenticator, which is not an
  * error worth a stack trace.
  */
@@ -115,8 +141,7 @@ export async function registerPasskey(
     })) as PublicKeyCredential | null;
   } catch (e: any) {
     // The user cancelling is the common case and must not look like a bug.
-    if (e?.name === 'NotAllowedError') return { ok: false, error: 'cancelled' };
-    return { ok: false, error: e?.message || 'ceremony-failed' };
+    return { ok: false, error: ceremonyError(e) };
   }
   if (!credential) return { ok: false, error: 'cancelled' };
 
@@ -167,8 +192,7 @@ export async function signInWithPasskey(
       }
     })) as PublicKeyCredential | null;
   } catch (e: any) {
-    if (e?.name === 'NotAllowedError') return { ok: false, error: 'cancelled' };
-    return { ok: false, error: e?.message || 'ceremony-failed' };
+    return { ok: false, error: ceremonyError(e) };
   }
   if (!credential) return { ok: false, error: 'cancelled' };
 

@@ -48,12 +48,20 @@
 {/if}
 
 <style>
+  /* WCAG 2.2 §1.4.10 (reflow): the toolbar must never force a horizontal
+     scroll at 320px. When the two clusters together are wider than the
+     window — Journal's "Clear logs" + "Auto-cleanup" pair is 302px against
+     the 286px a 320px window leaves — the clusters and their children wrap
+     onto extra rows instead of pushing the right cluster past the edge,
+     which used to clip the last button's 12px. The default (wide) layout is
+     unchanged: `nowrap` only matters once the content no longer fits. */
   .hv-wintoolbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
     flex: none;
+    flex-wrap: wrap;
     min-height: var(--hv-window-toolbar-h, 44px);
     padding: 6px 16px;
     background: var(--hv-shell-fill);
@@ -64,6 +72,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-wrap: wrap;
     min-width: 0;
     flex: 1;
   }
@@ -72,7 +81,13 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    flex: none;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    /* Shrinks down to the row width instead of overflowing it; `max-width`
+       keeps it inside the toolbar's content box when it is the only row. */
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
   }
 
   /* Shared tool-button shape — 44px touch target, appliance 8px

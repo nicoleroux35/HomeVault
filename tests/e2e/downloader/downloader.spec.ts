@@ -53,6 +53,11 @@
  */
 
 import { test, expect, type Page, type APIRequestContext } from '@playwright/test';
+import { createServer } from 'node:http';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const BASE = process.env.BASE_URL || 'http://localhost:8080';
 const ADMIN_USER = process.env.E2E_ADMIN_USER || 'e2eadmin';
@@ -439,7 +444,7 @@ test.describe('3 — Validation', () => {
     expect(addCalls).toBe(0);
   });
 
-  test('3.2 — the add endpoint rejects a missing uri field (422, no aria2 work)', async ({
+  test('3.2 — the add endpoint rejects a missing uri field (400, no aria2 work)', async ({
     page,
   }) => {
     await gotoDownloader(page, adminTokens);
@@ -458,7 +463,10 @@ test.describe('3 — Validation', () => {
       },
       { token: adminTokens.token, csrf: adminTokens.csrf },
     );
-    expect(status).toBe(422);
+    // `middleware::api_errors` maps a deserializer refusal (`422`) to the
+    // documented `400` for every `/api/` body (docs/API.md → the error
+    // contract), so the caller sees one answer whatever the extractor said.
+    expect(status).toBe(400);
   });
 
   test('3.3 — pause/remove with an unknown gid fail cleanly (no 500)', async ({ page }) => {
@@ -1043,9 +1051,11 @@ test.describe('13 — Real download lifecycle', () => {
       expect(task.completed_length).toBe('25966');
       expect(task.files?.[0]?.path).toContain(dir);
 
-      // The UI reflects it in the Completed section.
+      // The UI reflects it in the Completed section. Scope by gid so a card
+      // left over from another test (same downloaded file name) cannot make
+      // the locator ambiguous.
       await expect(
-        win(page).locator('[data-testid="downloader-card-name"]', { hasText: 'hv-01-thumb.webp' }),
+        win(page).locator(`[data-testid="downloader-card"][data-gid="${gid}"] [data-testid="downloader-card-name"]`, { hasText: 'hv-01-thumb.webp' }),
       ).toBeVisible({ timeout: 8_000 });
     } finally {
       const removed = await apiRemove(page, adminTokens, gid);
@@ -1080,7 +1090,7 @@ test.describe('13 — Real download lifecycle', () => {
       await page.waitForSelector('[data-testid="downloader-page"]', { timeout: 10_000 });
 
       const card = win(page)
-        .locator('[data-testid="downloader-card"]', { has: page.locator('[data-testid="downloader-card-name"]', { hasText: 'hv-01-thumb.webp' }) })
+        .locator(`[data-testid="downloader-card"][data-gid="${gid}"]`)
         .first();
       await expect(card).toBeVisible({ timeout: 8_000 });
       await card.locator('[data-testid="downloader-action-danger"]').click();
@@ -1092,8 +1102,82 @@ test.describe('13 — Real download lifecycle', () => {
       await apiRemove(page, adminTokens, gid).catch(() => {});
     }
   });
-});
 
+  test('13.3 — the Extract action unpacks a finished .tar.gz (tar argv is valid)', async ({ page }) => {
+    // Regression guard for the real-host bug: `tar --no-absolute-names` exits
+    // 64 on GNU tar 1.35, so every `.tar*` extraction failed while the argv
+    // unit test (which only asserted the string) stayed green. This test makes
+    // the real `tar` run through the server's extract path.
+    await gotoDownloader(page, adminTokens);
+    await skipIfNoAria2(page);
+
+    const work = mkdtempSync(join(tmpdir(), 'hv-dl-e2e-tar-'));
+    const archivePath = join(work, 'hv-e2e.tar.gz');
+    writeFileSync(join(work, 'payload.txt'), 'extracted by HomeVault');
+    try {
+      execFileSync('tar', ['-czf', archivePath, '-C', work, 'payload.txt'], { stdio: 'ignore' });
+    } catch {
+      rmSync(work, { recursive: true, force: true });
+      test.skip(true, 'tar is not available on this host — extraction cannot be exercised');
+      return;
+    }
+    const archiveBytes = readFileSync(archivePath);
+    const server = createServer((_req, res) => {
+      res.writeHead(200, {
+        'content-type': 'application/gzip',
+        'content-length': String(archiveBytes.length),
+      });
+      res.end(archiveBytes);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    const dir = `hv-dl-e2e-tar-${Date.now().toString(36)}`;
+
+    let gid: string | null = null;
+    try {
+      const added = await apiAdd(page, adminTokens, `http://127.0.0.1:${port}/hv-e2e.tar.gz`, dir);
+      if (!added.success) test.skip(true, `add failed: ${added.error}`);
+      gid = added.gid;
+
+      await expect
+        .poll(async () => {
+          const t = await apiTasks(page, adminTokens);
+          return (t.data || []).find((x) => x.gid === gid)?.status ?? 'missing';
+        }, { timeout: 15_000, intervals: [500] })
+        .toBe('complete');
+
+      // The button a user presses on the completed card exists...
+      await expect(
+        win(page).locator(`[data-testid="downloader-card"][data-gid="${gid}"] [data-testid="downloader-extract"]`),
+      ).toBeVisible({ timeout: 10_000 });
+
+      // ...and the server's extract pass really runs `tar` (success + the
+      // archive's own name are only returned when tar exited 0).
+      const res = await page.evaluate(
+        async ({ token, csrf, id }) => {
+          const r = await fetch('/api/downloader/extract', {
+            method: 'POST',
+            headers: {
+              'x-session-token': token,
+              'x-csrf-token': csrf,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ gid: id }),
+          });
+          const body = await r.json().catch(() => ({}));
+          return { http: r.status, success: body?.success, data: body?.data, error: body?.error };
+        },
+        { token: adminTokens.token, csrf: adminTokens.csrf, id: gid },
+      );
+      expect(res.success, `extract failed: ${res.error}`).toBe(true);
+      expect(res.data).toContain('hv-e2e.tar.gz');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (gid) await apiRemove(page, adminTokens, gid).catch(() => {});
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+});
 // ===========================================================================
 // 14. Edge cases & memory regression
 // ===========================================================================
@@ -1187,7 +1271,7 @@ test.describe('15 — RSS subscriptions and automatic extraction', () => {
     await expect(error).toBeVisible({ timeout: 10_000 });
     await expect(error).toContainText(/private or loopback/i);
 
-    await modal.getByRole('button', { name: /Close/i }).click();
+    await modal.locator('[data-testid="downloader-rss-close"]').click();
     await expect(modal).toBeHidden();
   });
 

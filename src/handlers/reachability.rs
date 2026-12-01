@@ -60,13 +60,17 @@ mod tests {
         let checks = vec![
             reachability::Check {
                 id: "a",
+                code: "tls.enabled.on",
                 state: reachability::CheckState::Ok,
+                params: Default::default(),
                 detail: "fine".to_string(),
                 fix: None,
             },
             reachability::Check {
                 id: "b",
+                code: "ports.http01_other",
                 state: reachability::CheckState::Warn,
+                params: Default::default(),
                 detail: "meh".to_string(),
                 fix: Some("do it".to_string()),
             },

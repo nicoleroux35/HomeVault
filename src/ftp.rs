@@ -186,6 +186,64 @@ impl FtpJailService {
             .map_err(|e| FtpError::CommandFailed(e.to_string()))
     }
 
+    /// Parse the home field from one `getent passwd` line.
+    fn parse_passwd_home(line: &str) -> Option<&str> {
+        let fields: Vec<&str> = line.split(':').collect();
+        (fields.len() >= 7)
+            .then(|| fields[5])
+            .filter(|home| !home.is_empty())
+    }
+
+    /// vsftpd enters the passwd home before applying `local_root`. HomeVault
+    /// deliberately provisions share-only accounts with `useradd -M`, so an
+    /// FTP grant must create that empty private home first; otherwise login
+    /// fails with `500 OOPS: cannot change directory` before the jail is used.
+    fn ensure_login_home(username: &str) -> Result<(), FtpError> {
+        validate_share_name(username)
+            .map_err(|e| FtpError::InvalidField(format!("username: {e}")))?;
+        let output = Self::run(Command::new("getent").args(["passwd", username]))?;
+        if !output.status.success() {
+            return Err(FtpError::CommandFailed(format!(
+                "getent passwd {username} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let home = Self::parse_passwd_home(text.lines().next().unwrap_or("")).ok_or_else(|| {
+            FtpError::CommandFailed(format!(
+                "getent passwd {username} returned no home directory"
+            ))
+        })?;
+        validate_share_path(home)
+            .map_err(|e| FtpError::InvalidField(format!("account home: {e}")))?;
+        if std::path::Path::new(home).exists() {
+            return Ok(());
+        }
+        if !["/home/", "/mnt/", "/srv/"].iter().any(|prefix| {
+            home.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty())
+        }) {
+            return Err(FtpError::CommandFailed(format!(
+                "FTP account '{username}' has missing home '{home}' outside /home, /mnt or /srv"
+            )));
+        }
+        for args in [
+            vec!["mkdir", "-p", home],
+            vec!["chown", username, home],
+            vec!["chmod", "700", home],
+        ] {
+            let output = Self::run(Command::new("sudo").args(&args))?;
+            if !output.status.success() {
+                return Err(FtpError::CommandFailed(format!(
+                    "sudo {} failed: {}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_bind_mount(share_path: &str, mountpoint: &str) -> Result<(), FtpError> {
         validate_share_path(share_path)
             .map_err(|e| FtpError::InvalidField(format!("share path: {e}")))?;
@@ -240,6 +298,7 @@ impl FtpJailService {
             validate_share_name(&jail.username)
                 .map_err(|e| FtpError::InvalidField(format!("username: {e}")))?;
             Self::ensure_account(&jail.username)?;
+            Self::ensure_login_home(&jail.username)?;
             let root = paths::ftp_jails_dir().join(&jail.username);
             Self::mkdir_as_root(&root.to_string_lossy())?;
 
@@ -342,6 +401,18 @@ mod tests {
             )),
             "{text}"
         );
+    }
+
+    #[test]
+    fn test_parse_passwd_home_uses_the_sixth_colon_field() {
+        assert_eq!(
+            FtpJailService::parse_passwd_home(
+                "alice:x:1001:1001::/home/homevault/alice:/usr/sbin/nologin"
+            ),
+            Some("/home/homevault/alice")
+        );
+        assert_eq!(FtpJailService::parse_passwd_home("alice:x:1001"), None);
+        assert_eq!(FtpJailService::parse_passwd_home("alice:x:1:1:::"), None);
     }
 
     #[test]

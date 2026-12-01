@@ -24,6 +24,7 @@
  */
 
 import { writable } from 'svelte/store';
+import { localizeNotificationText } from '$lib/utils/serverMessages';
 
 /** A single notification: shown in the notification center to inform the user. */
 export interface Notification {
@@ -33,6 +34,11 @@ export interface Notification {
   type: 'info' | 'success' | 'warning' | 'error';
   timestamp: Date;
   read: boolean;
+  /** In-app destination (`app:<id>`) the row can open. */
+  link?: string | null;
+  /** True for client-local action feedback (`add`), which the 30 s poll must
+   *  not erase: it never exists server-side. */
+  local?: boolean;
 }
 
 /** Shape of a notification row as returned by `GET /api/notifications`. */
@@ -45,6 +51,8 @@ export interface ServerNotification {
   source: string;
   created_at: string;
   read_at: string | null;
+  /** In-app destination (`app:<id>`) when the event maps to a screen. */
+  link?: string | null;
 }
 
 /** The paginated envelope `GET /api/notifications` answers with (ROADMAP 21.3). */
@@ -87,11 +95,12 @@ function severityToType(severity: string): Notification['type'] {
 function rowsToNotifications(rows: ServerNotification[]): Notification[] {
   return rows.map(r => ({
     id: r.id,
-    title: r.title,
-    message: r.message,
+    title: localizeNotificationText(r.title),
+    message: localizeNotificationText(r.message),
     type: severityToType(r.severity),
     timestamp: new Date(r.created_at),
-    read: r.read_at !== null
+    read: r.read_at !== null,
+    link: r.link ?? null
   }));
 }
 
@@ -115,14 +124,20 @@ function createNotificationsStore() {
      * backend, preserving server ids. Resets the pagination window.
      */
     setFromServer(page: NotificationsPage) {
-      const notifications = rowsToNotifications(page.notifications);
-      set({
-        notifications,
-        unreadCount: notifications.filter(n => !n.read).length,
-        total: page.total,
-        offset: page.offset,
-        hasMore: page.offset + page.notifications.length < page.total,
-        loadingOlder: false,
+      update(state => {
+        // Local feedback rows (Settings/Tasks/Network action results) have no
+        // server counterpart: replacing the list wholesale erased them a few
+        // seconds after the action. Keep them at the top of the new page.
+        const local = state.notifications.filter(n => n.local);
+        const notifications = capped([...local, ...rowsToNotifications(page.notifications)]);
+        return {
+          notifications,
+          unreadCount: notifications.filter(n => !n.read).length,
+          total: page.total,
+          offset: page.offset,
+          hasMore: page.offset + page.notifications.length < page.total,
+          loadingOlder: false,
+        };
       });
     },
 
@@ -155,7 +170,8 @@ function createNotificationsStore() {
           ...notification,
           id: crypto.randomUUID(),
           timestamp: new Date(),
-          read: false
+          read: false,
+          local: true
         };
 
         return {
@@ -179,10 +195,11 @@ function createNotificationsStore() {
         const notif: Notification = {
           id: row.id,
           title: row.title,
-          message: row.message,
+          message: localizeNotificationText(row.message),
           type: severityToType(row.severity),
           timestamp: new Date(row.created_at),
-          read: row.read_at !== null
+          read: row.read_at !== null,
+          link: row.link ?? null
         };
         return {
           ...state,
@@ -190,6 +207,22 @@ function createNotificationsStore() {
           unreadCount: state.unreadCount + (notif.read ? 0 : 1)
         };
       });
+    },
+
+    /** Replace the badge with the server's authoritative unread count.
+     *
+     *  Local action-feedback rows have no server counterpart, so their unread
+     *  count is added on top: otherwise the badge read 0 while an unread
+     *  entry sat in the list.
+     */
+    setUnreadCount(count: number) {
+      update(state => ({
+        ...state,
+        unreadCount: Math.max(
+          0,
+          count + state.notifications.filter(n => n.local && !n.read).length,
+        ),
+      }));
     },
 
     markAsRead(id: string) {

@@ -41,6 +41,8 @@ jobs:
         run: npm test
       - name: Coverage ratchet (Vitest + v8)
         run: npm run test:coverage
+      - name: App-wide coverage ratchet (every source file)
+        run: npm run test:coverage:app
       - name: i18n + design-token lint
         run: npm run lint:ui
       - name: Type-check (svelte-check + tsc)

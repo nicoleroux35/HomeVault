@@ -25,9 +25,9 @@
 <script lang="ts">
   import { IconSearch, IconX, IconRefresh, IconTrash, IconPlayerPlay, IconPlayerPause, IconSquare, IconDownload, IconCheck, IconCopy, IconPhoto as ImageIcon, IconAlertTriangle, IconContainer, IconPlus, IconTerminal, IconExternalLink, IconDeviceTv, IconCloud, IconShield, IconLock, IconHome, IconGlobe, IconDatabase, IconActivity, IconPackage, IconPackages, IconServer, IconNetwork, IconKey, IconShieldOff, IconGitBranch, IconRss, IconTextScan2, IconBook, IconLayoutDashboard, IconMusic, IconListCheck, IconPipeline, IconBoxMultiple, IconBox, IconPencil, IconStar, IconInfoCircle, IconTool, IconSettings, IconBolt, IconFolder, IconCalendar } from '$lib/icons/lucide';
   import { api } from '$lib/services/api';
-  import { t, translate } from '$lib/stores/i18n';
+  import { t, translate, languageStore } from '$lib/stores/i18n';
   import { onAppVisible } from '$lib/utils/autoRevalidate';
-  import { Button, Toggle, Modal, Alert } from '$lib/components/theme';
+  import { Button, Toggle, Modal, Alert, Spinner } from '$lib/components/theme';
   import { PageLayout, ConfirmDialog, iconBtn, actionBtn, actionIconBtn, dangerHover, textInput, EmptyState } from '$lib/components/app';
   import { createConfirmState } from '$lib/utils/confirmDialog.svelte';
   import { cn } from '$lib/utils.js';
@@ -95,6 +95,14 @@
   let banner = $state<{ kind: 'error' | 'ok'; text: string } | null>(null);
 
   let containers = $state<Container[]>([]);
+  /** First-fetch state of the three list tabs that have no skeleton of their
+   *  own. Until the daemon answers, `containers`/`images`/`networks` are
+   *  empty — rendering the empty state then tells the admin "there is
+   *  nothing here, create one" while the list is still on its way, which on a
+   *  slow `docker ps` is both a lie and a wrong call to action. */
+  let containersLoading = $state(true);
+  let imagesLoading = $state(false);
+  let networksLoading = $state(false);
   let images = $state<Image[]>([]);
   let networks = $state<DockerNetwork[]>([]);
   let projects = $state<ComposeProject[]>([]);
@@ -370,15 +378,68 @@
     })
   );
 
-  // Compact SI byte formatter for the container I/O chips.
+  // Compact SI byte formatter for the container I/O chips. The unit is
+  // language data ("MB" / "Mo") — the chips printed English units in a French
+  // interface, one card apart from the localised memory figures.
   function fmtBytes(n: number | null): string {
     if (n === null || n === undefined) return '—';
-    if (n < 1000) return `${n} B`;
-    const units = ['kB', 'MB', 'GB', 'TB'];
+    const units = [
+      $t('docker.unit_b'),
+      $t('docker.unit_kb'),
+      $t('docker.unit_mb'),
+      $t('docker.unit_gb'),
+      $t('docker.unit_tb'),
+    ];
+    if (n < 1000) return `${n} ${units[0]}`;
     let v = n / 1000;
-    let i = 0;
+    let i = 1;
     while (v >= 1000 && i < units.length - 1) { v /= 1000; i++; }
     return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
+  }
+
+  /** `docker inspect` reports its raw enum (`running`, `exited`); the screen
+   *  must not print the daemon's vocabulary in a French dialog. */
+  function containerStateLabel(state: string): string {
+    switch ((state || '').toLowerCase()) {
+      case 'running': return $t('docker.state_active');
+      case 'paused': return $t('docker.state_paused');
+      case 'restarting': return $t('docker.state_restarting');
+      case 'exited':
+      case 'dead': return $t('docker.state_stopped');
+      case 'created': return $t('docker.state_created');
+      default: return state;
+    }
+  }
+
+  function healthStateLabel(health: string): string {
+    switch ((health || '').toLowerCase()) {
+      case 'healthy': return $t('docker.health_healthy');
+      case 'unhealthy': return $t('docker.health_unhealthy');
+      case 'starting': return $t('docker.health_starting');
+      default: return health;
+    }
+  }
+
+  /** A Compose project's aggregate status (`running|stopped|partial|unknown`). */
+  function stackStatusLabel(status: string): string {
+    switch ((status || '').toLowerCase()) {
+      case 'running': return $t('docker.stack_running');
+      case 'stopped': return $t('docker.stack_stopped_status');
+      case 'partial': return $t('docker.stack_partial');
+      default: return $t('docker.stack_unknown');
+    }
+  }
+
+  /** `docker inspect`'s `RestartPolicy.Name` → the same words the Limits
+   *  dialog and the create form use. */
+  function restartPolicyLabel(policy: string): string {
+    switch ((policy || '').toLowerCase()) {
+      case 'no': return $t('docker.restart_no');
+      case 'on-failure': return $t('docker.restart_on_failure');
+      case 'always': return $t('docker.restart_always');
+      case 'unless-stopped': return $t('docker.restart_unless');
+      default: return policy;
+    }
   }
 
   // ── Derived ───────────────────────────────────────────────────────────────
@@ -443,6 +504,7 @@
       api.getDockerContainerList(),
     ]);
     dockerAvailable = avail.success && !!avail.data?.available;
+    containersLoading = false;
     if (!dockerAvailable) return;
     if (containersRes.success && containersRes.data) containers = containersRes.data;
     else setBanner('error', containersRes.message || containersRes.error || translate('docker.load_containers_failed'));
@@ -451,8 +513,10 @@
 
   async function loadContainers() {
     busy = true;
+    containersLoading = containers.length === 0;
     const res = await api.getDockerContainerList();
     busy = false;
+    containersLoading = false;
     if (res.success && res.data) containers = res.data;
     else setBanner('error', res.message || res.error || translate('docker.load_containers_failed'));
     fillContainerStats();
@@ -483,24 +547,30 @@
 
   async function loadImages() {
     busy = true;
+    imagesLoading = images.length === 0;
     const res = await api.getDockerImages();
     busy = false;
+    imagesLoading = false;
     if (res.success && res.data) images = res.data;
     else setBanner('error', res.message || res.error || translate('docker.load_images_failed'));
   }
 
   async function loadNetworks() {
     busy = true;
+    networksLoading = networks.length === 0;
     const res = await api.getDockerNetworks();
     busy = false;
+    networksLoading = false;
     if (res.success && res.data) networks = res.data;
     else setBanner('error', res.message || res.error || translate('docker.load_networks_failed'));
   }
 
   async function loadProjects() {
     busy = true;
+    projectsLoading = projects.length === 0;
     const res = await api.getDockerComposeProjects();
     busy = false;
+    projectsLoading = false;
     if (res.success && res.data) projects = res.data;
     else setBanner('error', res.message || res.error || translate('docker.load_projects_failed'));
   }
@@ -512,7 +582,7 @@
 
   async function loadCatalog() {
     catalogLoading = true;
-    const res = await api.getDockerCatalogList();
+    const res = await api.getDockerCatalogList($languageStore);
     catalogLoading = false;
     if (res.success && res.data) catalogApps = res.data;
     else setBanner('error', res.message || res.error || translate('docker.catalog_load_failed'));
@@ -963,6 +1033,9 @@
     await loadContainers();
   }
 
+  /** First-fetch state of the Compose tab's project list. */
+  let projectsLoading = $state(false);
+
   // ── Image actions (real) ──────────────────────────────────────────────────
   function openPullModal() {
     pullImageName = '';
@@ -982,8 +1055,11 @@
     await loadImages();
   }
 
-  async function removeImage(id: string) {
-    if (!(await dlg.ask(translate('docker.image_delete_confirm', { id })))) return;
+  async function removeImage(id: string, name?: string) {
+    // Name the image, not its sha256 prefix: "Supprimer l'image « 16cdb484b020 »"
+    // told a home user nothing about what was about to disappear.
+    const label = name?.trim() ? `${name}` : id;
+    if (!(await dlg.ask(translate('docker.image_delete_confirm', { id: label })))) return;
     busy = true;
     const res = await api.removeDockerImage(id, true);
     busy = false;
@@ -1090,10 +1166,33 @@
     if (!composeYaml.trim()) { composeStatus = { text: translate('docker.paste_compose_first'), color: 'var(--hv-error)' }; return; }
     composeDeploying = true;
     composeStatus = { text: translate('docker.deploying'), color: 'var(--hv-shell-text-2)' };
-    const res = await api.createDockerComposeProject(composeName, composeYaml);
+    const name = composeName.trim();
+    const res = await api.createDockerComposeProject(name, composeYaml);
+    if (!res.success) {
+      composeDeploying = false;
+      composeStatus = { text: res.message || res.error || translate('docker.deploy_failed'), color: 'var(--hv-error)' };
+      return;
+    }
+    // `POST /compose/projects` only writes the files; the box under the form
+    // promises "la pile est créée ET démarrée", so Deploy has to start it.
+    // It used to stop here and report success over a project with no container.
+    const start = await api.dockerComposeAction(name, 'start');
     composeDeploying = false;
-    if (res.success) { composeStatus = { text: translate('docker.stack_deployed'), color: 'var(--hv-success)' }; composeName = ''; composeYaml = ''; await loadProjects(); await loadContainers(); }
-    else composeStatus = { text: res.message || res.error || translate('docker.deploy_failed'), color: 'var(--hv-error)' };
+    if (start.success) {
+      composeStatus = { text: translate('docker.stack_deployed'), color: 'var(--hv-success)' };
+      composeName = '';
+      composeYaml = '';
+    } else {
+      composeStatus = {
+        text:
+          translate('docker.stack_created_not_started', { name }) +
+          ' ' +
+          (start.message || start.error || ''),
+        color: 'var(--hv-error)',
+      };
+    }
+    await loadProjects();
+    await loadContainers();
   }
 
   // Validate the compose YAML without deploying it, so mistakes surface before
@@ -1126,10 +1225,17 @@
     else daemonLogs = res.message || res.error || translate('docker.logs_failed');
   }
   function closeDaemonLogs() { daemonLogsOpen = false; daemonLogs = ''; }
+  let composeBusyFor = $state<string | null>(null);
+
   async function composeAction(name: string, action: 'start' | 'stop' | 'restart') {
     busy = true;
-    const res = await api.dockerComposeAction(name, action);
-    busy = false;
+    composeBusyFor = name;
+    let res;
+    try {
+      res = await api.dockerComposeAction(name, action);
+    } finally {
+      composeBusyFor = null;
+    }
     const actionKey = action === 'start' ? 'stack_started' : action === 'stop' ? 'stack_stopped' : 'stack_restarted';
     if (res.success) setBanner('ok', translate(`docker.${actionKey}`, { name }));
     else setBanner('error', res.message || res.error || translate('docker.action_failed', { action }));
@@ -1139,13 +1245,23 @@
   async function removeProject(name: string) {
     if (!(await dlg.ask(translate('docker.stack_delete_confirm', { name })))) return;
     busy = true;
-    const res = await api.removeDockerComposeProject(name);
-    busy = false;
+    composeBusyFor = name;
+    let res;
+    try {
+      res = await api.removeDockerComposeProject(name);
+    } finally {
+      composeBusyFor = null;
+    }
     if (res.success) setBanner('ok', translate('docker.stack_deleted'));
     else setBanner('error', res.message || res.error || translate('docker.stack_delete_failed'));
     await loadProjects();
     await loadContainers();
   }
+
+  /** Docker's own networks: the daemon always refuses to remove them, so the
+   *  screen must not offer the action at all (it used to answer with a raw
+   *  `Error response from daemon: … pre-defined network … exit status 1`). */
+  const PREDEFINED_NETWORKS = new Set(['bridge', 'host', 'none']);
 
   // ── Volumes ───────────────────────────────────────────────────────────────
   let volumes = $state<DockerVolume[]>([]);
@@ -1519,8 +1635,13 @@
   // ── Compose: pull newest images and redeploy ──────────────────────────────
   async function updateProject(name: string) {
     busy = true;
-    const res = await api.updateDockerComposeProjectImages(name);
-    busy = false;
+    composeBusyFor = name;
+    let res;
+    try {
+      res = await api.updateDockerComposeProjectImages(name);
+    } finally {
+      composeBusyFor = null;
+    }
     if (res.success) setBanner('ok', translate('docker.stack_updated', { name }));
     else setBanner('error', res.message || res.error || translate('docker.stack_update_failed'));
     await loadProjects();
@@ -1603,9 +1724,9 @@
           <input type="text" class="flex-1 min-w-[140px] border-none bg-transparent text-sm text-[var(--hv-shell-text-strong)] outline-none" bind:value={cSearch} placeholder={$t('docker.filter_placeholder')}>
         </div>
         <div class="flex gap-1" role="group" aria-label={$t('docker.filter_placeholder')}>
-          <button data-testid="docker-chip" class:dk-chip-active={cFilter === 'all'} class={cn('h-9 px-3 rounded-lg border border-[var(--hv-shell-border)] bg-[var(--hv-shell-glass)] text-c-sm font-medium cursor-pointer', cFilter === 'all' && 'bg-[var(--hv-primary-light)] border-[var(--hv-primary)]/50 text-[var(--hv-primary)]')} onclick={() => cFilter = 'all'}>{$t('docker.filter_all')}</button>
-          <button data-testid="docker-chip" class:dk-chip-active={cFilter === 'running'} class={cn('h-9 px-3 rounded-lg border border-[var(--hv-shell-border)] bg-[var(--hv-shell-glass)] text-c-sm font-medium cursor-pointer', cFilter === 'running' && 'bg-[var(--hv-primary-light)] border-[var(--hv-primary)]/50 text-[var(--hv-primary)]')} onclick={() => cFilter = 'running'}>{$t('docker.filter_running')}</button>
-          <button data-testid="docker-chip" class:dk-chip-active={cFilter === 'stopped'} class={cn('h-9 px-3 rounded-lg border border-[var(--hv-shell-border)] bg-[var(--hv-shell-glass)] text-c-sm font-medium cursor-pointer', cFilter === 'stopped' && 'bg-[var(--hv-primary-light)] border-[var(--hv-primary)]/50 text-[var(--hv-primary)]')} onclick={() => cFilter = 'stopped'}>{$t('docker.filter_stopped')}</button>
+          <button data-testid="docker-chip" class:dk-chip-active={cFilter === 'all'} class={cn('h-9 px-3 rounded-lg border border-[var(--hv-shell-border)] bg-[var(--hv-shell-glass)] text-c-sm font-medium cursor-pointer', cFilter === 'all' && 'bg-[var(--hv-primary-light)] border-[var(--hv-primary)]/50 text-[var(--hv-primary-700)]')} onclick={() => cFilter = 'all'}>{$t('docker.filter_all')}</button>
+          <button data-testid="docker-chip" class:dk-chip-active={cFilter === 'running'} class={cn('h-9 px-3 rounded-lg border border-[var(--hv-shell-border)] bg-[var(--hv-shell-glass)] text-c-sm font-medium cursor-pointer', cFilter === 'running' && 'bg-[var(--hv-primary-light)] border-[var(--hv-primary)]/50 text-[var(--hv-primary-700)]')} onclick={() => cFilter = 'running'}>{$t('docker.filter_running')}</button>
+          <button data-testid="docker-chip" class:dk-chip-active={cFilter === 'stopped'} class={cn('h-9 px-3 rounded-lg border border-[var(--hv-shell-border)] bg-[var(--hv-shell-glass)] text-c-sm font-medium cursor-pointer', cFilter === 'stopped' && 'bg-[var(--hv-primary-light)] border-[var(--hv-primary)]/50 text-[var(--hv-primary-700)]')} onclick={() => cFilter = 'stopped'}>{$t('docker.filter_stopped')}</button>
         </div>
       {/if}
       <div data-testid="docker-toolbar-actions" class="ml-auto flex gap-2">
@@ -1643,7 +1764,17 @@
     </div>
 
   {:else if tab === 'containers'}
-    {#if containers.length === 0}
+    {#if containersLoading && containers.length === 0}
+      <div data-testid="docker-loading" class="grid gap-3 p-3 [grid-template-columns:repeat(auto-fill,minmax(340px,1fr))]" role="status">
+        <span class="sr-only">{$t('common.loading')}</span>
+        {#each Array(3) as _}
+          <div class="flex flex-col gap-1.5 p-4 rounded-2xl bg-card border border-border" aria-hidden="true">
+            <span class="hv-skeleton-text block w-1/2"></span>
+            <span class="hv-skeleton-text block w-3/4"></span>
+          </div>
+        {/each}
+      </div>
+    {:else if containers.length === 0}
       <EmptyState data-testid="docker-empty" title={$t('docker.no_containers2')} description={$t('docker.no_containers_desc')}>
         {#snippet iconSnippet()}<IconContainer size={32} strokeWidth={1.5} />{/snippet}
         {#snippet action()}<Button variant="primary" onclick={() => openCreateModal()}><IconPlus size={16} strokeWidth={1.8} /> {$t('docker.new_container')}</Button>{/snippet}
@@ -1652,10 +1783,10 @@
       <div data-testid="docker-card-grid" class="grid gap-3 p-3 [grid-template-columns:repeat(auto-fill,minmax(340px,1fr))]">
         {#each filteredContainers as c (c.id)}
           {@const ic = iconFor(c.image)}
-          <div data-testid="docker-ctr-card" class="rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)] overflow-hidden">
+          <div data-testid="docker-ctr-card" data-ctr-state={c.state} class="rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)] overflow-hidden">
             <div class="px-4 pt-3">
               <div class="flex items-center gap-3">
-                <span class="grid place-items-center w-8 h-8 rounded-[9px] flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary)]"><ic.icon size={22} strokeWidth={1.8} /></span>
+                <span class="grid place-items-center w-8 h-8 rounded-badge flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]"><ic.icon size={22} strokeWidth={1.8} /></span>
                 <div class="flex-1 min-w-0">
                   <div class="flex items-center gap-2 flex-wrap">
                     <span class="text-sm font-bold text-[var(--hv-shell-text-strong)] truncate">{c.name}</span>
@@ -1690,7 +1821,7 @@
                 <IconGlobe size={20} strokeWidth={1.8} class="text-[var(--hv-shell-text-2)]" />
                 <span class="flex-1 text-c-base text-[var(--hv-shell-text-2)] font-[family-name:var(--hv-font-mono)] truncate">{url}</span>
                 <div class="relative">
-                  <button class="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border-none bg-transparent text-[var(--hv-primary)] text-xs font-semibold cursor-pointer hover:bg-[var(--hv-primary-light)]" aria-haspopup="menu" aria-expanded={urlMenuFor === c.id} onclick={(e) => { e.stopPropagation(); if (urlMenuFor === c.id) { urlMenuFor = null; return; } ctrMenuFor = null; urlMenuFor = c.id; menuPos = menuAnchor(e.currentTarget as HTMLElement, 176, 92); }}><IconExternalLink size={17} strokeWidth={1.8} /> {$t('docker.open_app')}</button>
+                  <button class="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg border-none bg-transparent text-[var(--hv-primary-700)] text-xs font-semibold cursor-pointer hover:bg-[var(--hv-primary-light)]" aria-haspopup="menu" aria-expanded={urlMenuFor === c.id} onclick={(e) => { e.stopPropagation(); if (urlMenuFor === c.id) { urlMenuFor = null; return; } ctrMenuFor = null; urlMenuFor = c.id; menuPos = menuAnchor(e.currentTarget as HTMLElement, 176, 92); }}><IconExternalLink size={17} strokeWidth={1.8} /> {$t('docker.open_app')}</button>
                   {#if urlMenuFor === c.id && menuPos}
                     <button type="button" class="fixed inset-0 z-40 cursor-default" aria-label={$t('common.close')} onclick={() => urlMenuFor = null}></button>
                     <div style="top: {menuPos.top}px; left: {menuPos.left}px" class="fixed z-50 w-44 rounded-2xl bg-[var(--hv-shell-glass)] border border-[var(--hv-shell-border)] shadow-[var(--hv-shell-shadow-card)] p-1" role="menu">
@@ -1707,7 +1838,7 @@
                 <span>{$t('docker.no_web_ui')}</span>
               </div>
             {/if}
-            <div data-testid="docker-ctr-actions" class="flex gap-2 px-4 py-3">
+            <div data-testid="docker-ctr-actions" class="flex flex-wrap gap-2 px-4 py-3">
               {#if c.state === 'Running'}
                 <button class={actionBtn} onclick={() => containerAction(c.name, 'stop')}><IconSquare size={17} /> {$t('docker.btn_stop')}</button>
               {:else}
@@ -1754,7 +1885,17 @@
     {/if}
 
   {:else if tab === 'images'}
-    {#if images.length === 0}
+    {#if imagesLoading && images.length === 0}
+      <div data-testid="docker-loading" class="grid gap-3 p-3 [grid-template-columns:repeat(auto-fill,minmax(300px,1fr))]" role="status">
+        <span class="sr-only">{$t('common.loading')}</span>
+        {#each Array(3) as _}
+          <div class="flex flex-col gap-1.5 p-4 rounded-2xl bg-card border border-border" aria-hidden="true">
+            <span class="hv-skeleton-text block w-1/2"></span>
+            <span class="hv-skeleton-text block w-3/4"></span>
+          </div>
+        {/each}
+      </div>
+    {:else if images.length === 0}
       <EmptyState data-testid="docker-empty" title={$t('docker.no_images2')} description={$t('docker.pull_image_desc')}>
         {#snippet iconSnippet()}<ImageIcon size={32} strokeWidth={1.5} />{/snippet}
         {#snippet action()}<Button variant="primary" onclick={openPullModal}><IconDownload size={16} strokeWidth={1.8} /> {$t('docker.pull_image2')}</Button>{/snippet}
@@ -1772,7 +1913,7 @@
               </div>
               <span class="text-xs text-[var(--hv-shell-text-2)] flex-none">{img.size}</span>
               <button class={actionBtn} onclick={() => openCreateModal(`${img.repository}:${img.tag}`)}>{$t('docker.deploy_image')}</button>
-              <button class={cn(actionIconBtn, dangerHover)} onclick={() => removeImage(img.id)} aria-label={$t('common.delete')}><IconTrash size={17} /></button>
+              <button class={cn(actionIconBtn, dangerHover)} onclick={() => removeImage(img.id, `${img.repository}:${img.tag}`)} aria-label={$t('common.delete')}><IconTrash size={17} /></button>
             </div>
           {/each}
         </div>
@@ -1859,7 +2000,7 @@
                 <div class="flex items-center gap-2">
                   <span class="text-c-base font-semibold text-[var(--hv-shell-text-strong)] truncate">{v.name}</span>
                   {#if v.in_use}
-                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary)] text-c-xs font-bold">{$t('docker.volume_in_use')}</span>
+                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)] text-c-xs font-bold">{$t('docker.volume_in_use')}</span>
                   {:else}
                     <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--hv-shell-border-soft)] text-[var(--hv-shell-text-2)] text-c-xs font-bold">{$t('docker.volume_unused')}</span>
                   {/if}
@@ -1878,7 +2019,17 @@
     {/if}
 
   {:else if tab === 'networks'}
-    {#if networks.length === 0}
+    {#if networksLoading && networks.length === 0}
+      <div data-testid="docker-loading" class="grid gap-3 p-3 [grid-template-columns:repeat(auto-fill,minmax(300px,1fr))]" role="status">
+        <span class="sr-only">{$t('common.loading')}</span>
+        {#each Array(3) as _}
+          <div class="flex flex-col gap-1.5 p-4 rounded-2xl bg-card border border-border" aria-hidden="true">
+            <span class="hv-skeleton-text block w-1/2"></span>
+            <span class="hv-skeleton-text block w-3/4"></span>
+          </div>
+        {/each}
+      </div>
+    {:else if networks.length === 0}
       <EmptyState data-testid="docker-empty" title={$t('docker.no_networks')} description={$t('docker.create_network_title')}>
         {#snippet iconSnippet()}<IconNetwork size={32} strokeWidth={1.5} />{/snippet}
         {#snippet action()}<Button variant="primary" onclick={openNetModal}><IconPlus size={16} strokeWidth={1.8} /> {$t('docker.create_network')}</Button>{/snippet}
@@ -1888,17 +2039,23 @@
         {#each networks as net (net.id)}
           <div data-testid="docker-net-card" class="rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)] overflow-hidden">
             <div class="flex items-center gap-3 px-4 pt-4">
-              <span class="grid place-items-center w-8 h-8 rounded-[9px] flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary)]"><IconNetwork size={20} strokeWidth={1.8} /></span>
+              <span class="grid place-items-center w-8 h-8 rounded-badge flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]"><IconNetwork size={20} strokeWidth={1.8} /></span>
               <div class="min-w-0">
                 <div class="text-sm font-bold text-[var(--hv-shell-text-strong)] truncate">{net.name}</div>
-                <div class="text-xs text-[var(--hv-shell-text-2)]">{net.driver}</div>
+                <div class="text-xs text-[var(--hv-shell-text-2)]">{net.driver === 'null' ? '—' : net.driver}</div>
               </div>
             </div>
             <div class="px-4 py-3 flex flex-col gap-1.5 text-sm">
               <div class="flex justify-between"><span class="text-xs text-[var(--hv-shell-text-2)]">{$t('docker.subnet_label')}</span><span class="font-[family-name:var(--hv-font-mono)] text-xs text-[var(--hv-shell-text-strong)]">{net.subnet || '—'}</span></div>
               <div class="flex justify-between"><span class="text-xs text-[var(--hv-shell-text-2)]">{$t('docker.containers_label')}</span><span class="text-xs text-[var(--hv-shell-text-strong)]">{$t('docker.attached_count', { count: String(net.containers.length) })}</span></div>
             </div>
-            <div class="px-4 pb-4"><Button variant="danger" onclick={() => removeNetwork(net.name)}><IconTrash size={16} /> {$t('common.delete')}</Button></div>
+            <div class="px-4 pb-4">
+              {#if PREDEFINED_NETWORKS.has(net.name)}
+                <span class="text-c-xs text-[var(--hv-shell-text-2)]">{$t('docker.network_builtin')}</span>
+              {:else}
+                <Button variant="danger" onclick={() => removeNetwork(net.name)}><IconTrash size={16} /> {$t('common.delete')}</Button>
+              {/if}
+            </div>
           </div>
         {/each}
       </div>
@@ -1910,7 +2067,7 @@
         <IconSearch size={20} strokeWidth={1.8} />
         <input type="text" class="flex-1 min-w-0 border-none bg-transparent text-sm text-[var(--hv-shell-text-strong)] outline-none" bind:value={hubQuery} onkeydown={(e) => { if (e.key === 'Enter') searchHub(); }} placeholder={$t('docker.search_placeholder')}>
       </div>
-      <button class={cn('h-10 px-4 rounded-lg border border-[var(--hv-shell-border)] bg-[var(--hv-shell-card)] text-c-base font-medium cursor-pointer inline-flex items-center gap-1.5', 'bg-[var(--hv-primary-light)] border-[var(--hv-primary)]/50 text-[var(--hv-primary)]')} onclick={searchHub} disabled={hubLoading}>
+      <button class={cn('h-10 px-4 rounded-lg border border-[var(--hv-shell-border)] bg-[var(--hv-shell-card)] text-c-base font-medium cursor-pointer inline-flex items-center gap-1.5', 'bg-[var(--hv-primary-light)] border-[var(--hv-primary)]/50 text-[var(--hv-primary-700)]')} onclick={searchHub} disabled={hubLoading}>
         <IconSearch size={15} strokeWidth={1.8} /> {hubLoading ? $t('docker.searching') : $t('common.search')}
       </button>
     </div>
@@ -1931,7 +2088,7 @@
       <div class="grid gap-3 p-3 [grid-template-columns:repeat(auto-fill,minmax(240px,1fr))]">
         {#each hubResults as r (r.name)}
           <div data-testid="docker-app-card" class="flex flex-col gap-1.5 p-4 rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)]">
-            <span class="grid place-items-center w-8 h-8 rounded-[9px] bg-[var(--hv-primary-light)] text-[var(--hv-primary)]"><ImageIcon size={20} strokeWidth={1.8} /></span>
+            <span class="grid place-items-center w-8 h-8 rounded-badge bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]"><ImageIcon size={20} strokeWidth={1.8} /></span>
             <div class="text-sm font-bold text-[var(--hv-shell-text-strong)]">{r.name}{#if r.is_official}<span class="ml-1 px-1.5 py-0.5 rounded bg-[var(--hv-success-bg)] text-[var(--hv-success)] text-micro font-bold uppercase">{$t('docker.official')}</span>{/if}</div>
             <div class="text-c-xs text-[var(--hv-shell-text-2)]"><IconStar size={12} fill="currentColor" /> {r.star_count} · {r.pull_count}</div>
             <p class="m-0 text-xs text-[var(--hv-shell-text)] leading-relaxed flex-1">{r.description || $t('docker.no_description')}</p>
@@ -2028,7 +2185,7 @@
           {#each appStores as s (s.id)}
             <div class="flex items-center gap-2 px-3 py-2 rounded-lg bg-[var(--hv-shell-border-soft)] border border-[var(--hv-shell-border)]">
               <div class="flex-1 min-w-0"><span class="block text-c-base font-semibold text-[var(--hv-shell-text-strong)]">{s.name}</span><span class="block text-c-xs text-[var(--hv-shell-text-2)]">{s.git_url}{#if s.last_error}<span class="text-[var(--hv-error)]"> · {s.last_error}</span>{:else if s.signature_error}<span class="text-[var(--hv-error)]"> · {s.signature_error}</span>{:else if !s.last_synced_at}<span> · {$t('docker.stores_never_synced')}</span>{/if}</span></div>
-              <span class="px-2 py-0.5 rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary)] text-c-xs font-bold">{ $t('docker.stores_app_count', { count: String(s.app_count) })}</span>
+              <span class="px-2 py-0.5 rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)] text-c-xs font-bold">{ $t('docker.stores_app_count', { count: String(s.app_count) })}</span>
               <!-- P1-27: the trust anchor is visible, not implied. -->
               {#if s.signature === 'verified'}
                 <span class="px-2 py-0.5 rounded-full bg-[var(--hv-success-bg)] text-[var(--hv-success)] text-c-xs font-bold" data-testid="docker-store-signature" data-state="verified">{$t('docker.stores_signature_verified')}</span>
@@ -2060,12 +2217,12 @@
         {#each filteredCatalog as app (app.id)}
           {@const CatalogIcon = catalogIconFor(app.icon)}
           <div data-testid="docker-app-card" class="flex flex-col gap-1.5 p-4 rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)]">
-            <span class="grid place-items-center w-8 h-8 rounded-[9px] bg-[var(--hv-primary-light)] text-[var(--hv-primary)]">
+            <span class="grid place-items-center w-8 h-8 rounded-badge bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]">
               {#if app.has_icon}<img src={`/api/docker/catalog/${encodeURIComponent(app.id)}/icon`} alt="" width="20" height="20" />{:else}<CatalogIcon size={20} strokeWidth={1.8} />{/if}
             </span>
             <div class="text-sm font-bold text-[var(--hv-shell-text-strong)]">{app.name}</div>
             <div class="flex items-center gap-1.5 text-c-xs text-[var(--hv-shell-text-2)]">
-              {#if app.store_id !== 'homevault'}<span class="px-1.5 py-0.5 rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary)] font-bold">{app.store_name}</span>{/if}
+              {#if app.store_id !== 'homevault'}<span class="px-1.5 py-0.5 rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)] font-bold">{app.store_name}</span>{/if}
               <span>v{app.version}</span>
               {#if app.developer}<span>{$t('docker.catalog_by', { dev: app.developer })}</span>{/if}
             </div>
@@ -2134,7 +2291,17 @@
         </div>
       </div>
     </div>
-    {#if projects.length}
+    {#if projectsLoading && projects.length === 0}
+      <div data-testid="docker-loading" class="grid gap-3 p-3" role="status">
+        <span class="sr-only">{$t('common.loading')}</span>
+        {#each Array(2) as _}
+          <div class="flex flex-col gap-1.5 p-4 rounded-2xl bg-card border border-border" aria-hidden="true">
+            <span class="hv-skeleton-text block w-1/3"></span>
+            <span class="hv-skeleton-text block w-1/2"></span>
+          </div>
+        {/each}
+      </div>
+    {:else if projects.length}
       <h3 class="px-3 pt-1 text-c-card-title font-semibold text-[var(--hv-shell-text-strong)]">{$t('docker.deployed_stacks')}</h3>
       <div class="px-3 pb-3">
         <div data-testid="docker-panel" class="flex flex-col gap-1.5">
@@ -2144,19 +2311,27 @@
                 <div class="text-c-base font-semibold text-[var(--hv-shell-text-strong)]">{p.name}</div>
                 <div class="text-c-xs text-[var(--hv-shell-text-2)]">{p.services.join(', ') || '—'}</div>
               </div>
-              <span class={cn('inline-flex items-center gap-1 text-c-xs font-bold', p.status === 'running' ? 'text-[var(--hv-success)]' : 'text-[var(--hv-shell-text-2)]')}><span class={cn('w-1.5 h-1.5 rounded-full', p.status === 'running' ? 'bg-[var(--hv-success)]' : 'bg-[var(--hv-shell-text-3)]')}></span>{p.status}</span>
-              {#if p.status === 'running'}
-                <button class={actionIconBtn} onclick={() => composeAction(p.name, 'stop')} aria-label={$t('docker.btn_stop')}><IconSquare size={16} /></button>
+              <span class={cn('inline-flex items-center gap-1 text-c-xs font-bold', p.status === 'running' ? 'text-[var(--hv-success)]' : 'text-[var(--hv-shell-text-2)]')}><span class={cn('w-1.5 h-1.5 rounded-full', p.status === 'running' ? 'bg-[var(--hv-success)]' : 'bg-[var(--hv-shell-text-3)]')}></span>{stackStatusLabel(p.status)}</span>
+              {#if composeBusyFor === p.name}
+                <span class="w-9 h-9 grid place-items-center" data-testid="docker-stack-busy"><Spinner /></span>
               {:else}
-                <button class={actionIconBtn} onclick={() => composeAction(p.name, 'start')} aria-label={$t('docker.btn_start')}><IconPlayerPlay size={16} /></button>
+                {#if p.status === 'running'}
+                  <button class={actionIconBtn} onclick={() => composeAction(p.name, 'stop')} aria-label={$t('docker.btn_stop')}><IconSquare size={16} /></button>
+                {:else}
+                  <button class={actionIconBtn} onclick={() => composeAction(p.name, 'start')} aria-label={$t('docker.btn_start')}><IconPlayerPlay size={16} /></button>
+                {/if}
+                <button class={actionIconBtn} onclick={() => composeAction(p.name, 'restart')} aria-label={$t('docker.btn_restart')}><IconRefresh size={16} /></button>
+                <button class={actionIconBtn} disabled={busy} onclick={() => updateProject(p.name)} aria-label={$t('docker.stack_update')} title={$t('docker.stack_update')}><IconDownload size={16} /></button>
+                <button class={cn(actionIconBtn, dangerHover)} onclick={() => removeProject(p.name)} aria-label={$t('common.delete')}><IconTrash size={16} /></button>
               {/if}
-              <button class={actionIconBtn} onclick={() => composeAction(p.name, 'restart')} aria-label={$t('docker.btn_restart')}><IconRefresh size={16} /></button>
-              <button class={actionIconBtn} disabled={busy} onclick={() => updateProject(p.name)} aria-label={$t('docker.stack_update')} title={$t('docker.stack_update')}><IconDownload size={16} /></button>
-              <button class={cn(actionIconBtn, dangerHover)} onclick={() => removeProject(p.name)} aria-label={$t('common.delete')}><IconTrash size={16} /></button>
             </div>
           {/each}
         </div>
       </div>
+    {:else}
+      <EmptyState data-testid="docker-empty" title={$t('docker.no_stacks')} description={$t('docker.no_stacks_desc')}>
+        {#snippet iconSnippet()}<IconPackage size={32} strokeWidth={1.5} />{/snippet}
+      </EmptyState>
     {/if}
   {/if}
 <ConfirmDialog
@@ -2252,10 +2427,18 @@
       {/if}
     {/snippet}
     {#snippet footer()}
-      <div class="flex gap-2.5 justify-end">
-        <Button variant="secondary" onclick={() => catalogPortModal = null}>{$t('common.cancel')}</Button>
-        <Button variant="primary" disabled={catalogBusyId === cp.id || portHint(cp.port).kind === 'bad' || cp.reviewLoading || !!cp.review?.incompatibility_reason} onclick={confirmCatalogInstall}><IconCheck size={14} strokeWidth={1.8} /> {$t('docker.catalog_install')}</Button>
-      </div>
+      {#if catalogBusyId === cp.id}
+        <!-- An install pulls the image and starts the stack: tens of seconds
+             where the dialog used to look frozen (only a greyed-out button). -->
+        <div class="flex items-center justify-end gap-2.5 text-sm text-[var(--hv-shell-text-2)]" role="status" data-testid="catalog-installing">
+          <Spinner /> {$t('docker.catalog_installing', { name: cp.name })}
+        </div>
+      {:else}
+        <div class="flex gap-2.5 justify-end">
+          <Button variant="secondary" onclick={() => catalogPortModal = null}>{$t('common.cancel')}</Button>
+          <Button variant="primary" disabled={portHint(cp.port).kind === 'bad' || cp.reviewLoading || !!cp.review?.incompatibility_reason} onclick={confirmCatalogInstall}><IconCheck size={14} strokeWidth={1.8} /> {$t('docker.catalog_install')}</Button>
+        </div>
+      {/if}
     {/snippet}
   </Modal>
 {/if}
@@ -2403,9 +2586,9 @@
         {#each cPorts as p, i}
           {@const ph = portHint(p.host_port, cPorts.map(x => x.host_port))}
           <div data-testid="docker-row3" class={row3}>
-            <input type="text" class={cn(textInput, ph.kind === 'bad' && 'border-[var(--hv-error)]')} class:dk-input-bad={ph.kind === 'bad'} bind:value={p.host_port} placeholder={$t('docker.ph_host')} oninput={() => onPortInput(p.host_port)} />
-            <input type="text" class={textInput} bind:value={p.container_port} placeholder={$t('docker.ph_container')} />
-            <select class={textInput} bind:value={p.protocol}><option value="tcp">TCP</option><option value="udp">UDP</option></select>
+            <input type="text" class={cn(textInput, ph.kind === 'bad' && 'border-[var(--hv-error)]')} class:dk-input-bad={ph.kind === 'bad'} bind:value={p.host_port} placeholder={$t('docker.ph_host')} aria-label={$t('docker.a11y_port_host')} oninput={() => onPortInput(p.host_port)} />
+            <input type="text" class={textInput} bind:value={p.container_port} placeholder={$t('docker.ph_container')} aria-label={$t('docker.a11y_port_container')} />
+            <select class={textInput} bind:value={p.protocol} aria-label={$t('docker.a11y_port_protocol')}><option value="tcp">TCP</option><option value="udp">UDP</option></select>
             <button data-testid="docker-icon-btn" class={iconBtn} type="button" onclick={() => removePort(i)} aria-label={$t('common.delete')}><IconX size={14} /></button>
           </div>
           {#if ph.kind !== 'none'}<span class={cn('text-c-xs', ph.kind === 'bad' ? 'text-[var(--hv-error)]' : 'text-[var(--hv-warning)]')}>{ph.text}</span>{/if}
@@ -2413,8 +2596,8 @@
         <div data-testid="docker-section" class="flex items-center gap-2 text-sm font-semibold text-[var(--hv-shell-text-strong)]">{$t('docker.volumes_section')} <Button variant="secondary" size="sm" type="button" onclick={addVolume}><IconPlus size={12} strokeWidth={1.8} /> {$t('docker.add_volume2')}</Button></div>
         {#each cVolumes as v, i}
           <div class={cn(row3, 'grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto_auto]')}>
-            <PathField bind:value={v.host_path} mode="folder" placeholder={$t('docker.ph_host_path')} />
-            <input type="text" class={textInput} bind:value={v.container_path} placeholder={$t('docker.ph_container_path')} />
+            <PathField bind:value={v.host_path} mode="folder" placeholder={$t('docker.ph_host_path')} ariaLabel={$t('docker.a11y_volume_host')} />
+            <input type="text" class={textInput} bind:value={v.container_path} placeholder={$t('docker.ph_container_path')} aria-label={$t('docker.a11y_volume_container')} />
             <label class="flex items-center gap-1.5 text-c-sm text-[var(--hv-shell-text-2)] cursor-pointer"><input type="checkbox" class="accent-[var(--hv-primary)]" bind:checked={v.read_only}> {$t('docker.ro')}</label>
             <button data-testid="docker-icon-btn" class={iconBtn} type="button" onclick={() => removeVolume(i)} aria-label={$t('common.delete')}><IconX size={14} /></button>
           </div>
@@ -2422,8 +2605,8 @@
         <div data-testid="docker-section" class="flex items-center gap-2 text-sm font-semibold text-[var(--hv-shell-text-strong)]">{$t('docker.env_section')} <Button variant="secondary" size="sm" type="button" onclick={addEnv}><IconPlus size={12} strokeWidth={1.8} /> {$t('docker.add_env2')}</Button></div>
         {#each cEnv as e, i}
           <div data-testid="docker-row3" class={row3}>
-            <input type="text" class={textInput} bind:value={e.key} placeholder={$t('docker.ph_key')} />
-            <input type="text" class={textInput} bind:value={e.value} placeholder={$t('docker.ph_value')} />
+            <input type="text" class={textInput} bind:value={e.key} placeholder={$t('docker.ph_key')} aria-label={$t('docker.a11y_env_key')} />
+            <input type="text" class={textInput} bind:value={e.value} placeholder={$t('docker.ph_value')} aria-label={$t('docker.a11y_env_value')} />
             <span></span>
             <button data-testid="docker-icon-btn" class={iconBtn} type="button" onclick={() => removeEnv(i)} aria-label={$t('common.delete')}><IconX size={14} /></button>
           </div>
@@ -2467,8 +2650,11 @@
   </Modal>
 {/if}
 
-<!-- CREATE NETWORK MODAL -->
-{#if netModalOpen}
+<!-- PULL IMAGE MODAL -->
+<!-- Its own guard on purpose: it used to sit INSIDE the `{#if netModalOpen}`
+     block below, so the Images tab's primary action set `pullModalOpen` and
+     rendered nothing — pulling an image was dead on every host. -->
+{#if pullModalOpen}
   <Modal open={pullModalOpen} title={$t('docker.pull_image2')} size="sm" onclose={() => pullModalOpen = false}>
     {#snippet children()}
       <div class={field}>
@@ -2483,13 +2669,17 @@
       </div>
     {/snippet}
   </Modal>
+{/if}
+
+<!-- CREATE NETWORK MODAL -->
+{#if netModalOpen}
   <Modal open={netModalOpen} title={$t('docker.create_network_title')} size="md" onclose={() => netModalOpen = false}>
     {#snippet icon()}<IconNetwork size={22} strokeWidth={1.8} />{/snippet}
     {#snippet children()}
       <p class="m-0 mb-3 text-sm text-[var(--hv-shell-text)]">{$t('docker.modal_config')}</p>
       <div class="flex flex-col gap-3">
         <div class={field}>
-          <label class={fieldLabel} for="nName">{$t('docker.container_name')}</label>
+          <label class={fieldLabel} for="nName">{$t('docker.network_name')}</label>
           <input type="text" id="nName" class={textInput} bind:value={nName}>
         </div>
         <div class={field}>
@@ -2560,11 +2750,11 @@
             <dt class="text-[var(--hv-shell-text-2)]">{$t('docker.inspect_image')}</dt>
             <dd class="m-0 font-[family-name:var(--hv-font-mono)] text-c-sm break-all">{d.image}</dd>
             <dt class="text-[var(--hv-shell-text-2)]">{$t('docker.inspect_state')}</dt>
-            <dd class="m-0">{d.state}{#if d.health} · {$t('docker.inspect_health')}: {d.health}{/if}</dd>
+            <dd class="m-0">{containerStateLabel(d.state)}{#if d.health}{' · '}{$t('docker.inspect_health')}: {healthStateLabel(d.health)}{/if}</dd>
             <dt class="text-[var(--hv-shell-text-2)]">{$t('docker.inspect_created')}</dt>
             <dd class="m-0">{d.created}</dd>
             <dt class="text-[var(--hv-shell-text-2)]">{$t('docker.inspect_restart_policy')}</dt>
-            <dd class="m-0">{d.restart_policy} · {$t('docker.inspect_restarts', { count: String(d.restart_count) })}</dd>
+            <dd class="m-0">{restartPolicyLabel(d.restart_policy)}{' · '}{$t('docker.inspect_restarts', { count: String(d.restart_count) })}</dd>
             {#if d.exit_code !== null && d.state !== 'running'}
               <dt class="text-[var(--hv-shell-text-2)]">{$t('docker.inspect_exit_code')}</dt>
               <dd class="m-0">{d.exit_code}</dd>
@@ -2576,12 +2766,12 @@
               <dd class="m-0 font-[family-name:var(--hv-font-mono)] text-c-sm">{d.working_dir}</dd>
             {/if}
             <dt class="text-[var(--hv-shell-text-2)]">{$t('docker.inspect_hostname')}</dt>
-            <dd class="m-0">{d.hostname || '—'}{#if d.user} · {$t('docker.inspect_user')}: {d.user}{/if}</dd>
+            <dd class="m-0">{d.hostname || '—'}{#if d.user}{' · '}{$t('docker.inspect_user')}: {d.user}{/if}</dd>
             <dt class="text-[var(--hv-shell-text-2)]">{$t('docker.inspect_networks')}</dt>
-            <dd class="m-0">{d.networks.join(', ') || '—'}{#if d.ip_address} · {d.ip_address}{/if}</dd>
+            <dd class="m-0">{d.networks.join(', ') || '—'}{#if d.ip_address}{' · '}{d.ip_address}{/if}</dd>
             <dt class="text-[var(--hv-shell-text-2)]">{$t('docker.inspect_limits')}</dt>
             <dd class="m-0">
-              {#if d.memory_limit && d.memory_limit > 0}{Math.round(d.memory_limit / 1024 / 1024)} MB{:else}{$t('docker.inspect_unlimited')}{/if}
+              {#if d.memory_limit && d.memory_limit > 0}{Math.round(d.memory_limit / 1024 / 1024)} {$t('docker.unit_mb')}{:else}{$t('docker.inspect_unlimited')}{/if}
               {#if d.nano_cpus && d.nano_cpus > 0} · {(d.nano_cpus / 1e9).toFixed(2)} CPU{/if}
               {#if d.privileged} · {$t('docker.privileged2')}{/if}
             </dd>
@@ -2750,7 +2940,7 @@
       <div class="flex flex-col gap-3">
         <div class={field}>
           <label class={fieldLabel} for="buildContext">{$t('docker.build_context')}</label>
-          <PathField bind:value={bd.context} mode="folder" placeholder="/var/lib/homevault/apps/myapp" />
+          <PathField id="buildContext" bind:value={bd.context} mode="folder" placeholder="/var/lib/homevault/apps/myapp" />
           <span class="text-c-xs text-[var(--hv-shell-text-2)]">{$t('docker.build_context_hint')}</span>
         </div>
         <div class={field}>

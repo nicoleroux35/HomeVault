@@ -42,15 +42,19 @@ async function apiLogin(ctx: APIRequestContext): Promise<Tokens> {
   return { token: body?.data?.token || '', csrf: body?.data?.csrf_token || '' };
 }
 
-async function gotoDesktop(page: Page, tokens: Tokens) {
-  await page.addInitScript((t) => {
-    try {
-      localStorage.setItem('session-token', t.token);
-      localStorage.setItem('csrf-token', t.csrf);
-    } catch {
-      /* storage unavailable — the test will surface it */
-    }
-  }, tokens);
+async function gotoDesktop(page: Page, tokens: Tokens, language?: string) {
+  await page.addInitScript(
+    (t) => {
+      try {
+        localStorage.setItem('session-token', t.token);
+        localStorage.setItem('csrf-token', t.csrf);
+        if (t.language) localStorage.setItem('hv-language', t.language);
+      } catch {
+        /* storage unavailable — the test will surface it */
+      }
+    },
+    { ...tokens, language },
+  );
   await page.goto('/desktop', { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('.hv-user-pill', { timeout: 20_000 });
   // Monitor widgets overlap the dock on this layout — hide them so clicks land.
@@ -113,11 +117,11 @@ function baseSettings() {
   };
 }
 
-function payload(settings: any, state: any) {
+function payload(settings: any, state: any, interfaces?: any[]) {
   return {
     settings,
     capabilities: capabilities(),
-    interfaces: [
+    interfaces: interfaces ?? [
       { name: 'eth0', type: 'ethernet', status: 'up', ipv4: '192.168.1.10' },
       { name: 'wlan0', type: 'wifi', status: 'down', ipv4: null },
     ],
@@ -141,11 +145,18 @@ interface Recorder {
 
 async function mockApi(
   page: Page,
-  options: { settings?: any; state?: any; putStatus?: number; putMessage?: string } = {},
+  options: {
+    settings?: any;
+    state?: any;
+    putStatus?: number;
+    putMessage?: string;
+    interfaces?: any[];
+  } = {},
 ): Promise<Recorder> {
   const recorder: Recorder = { puts: [], pauses: [], applies: 0 };
   let settings = options.settings ?? baseSettings();
   const state = options.state ?? SHAPING_ON;
+  const interfaces = options.interfaces;
 
   await page.route('**/api/network/traffic-control**', async (route: Route) => {
     const request = route.request();
@@ -159,7 +170,7 @@ async function mockApi(
       return route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ success: true, data: payload(settings, state) }),
+        body: JSON.stringify({ success: true, data: payload(settings, state, interfaces) }),
       });
     }
 
@@ -258,8 +269,8 @@ test.beforeEach(() => {
   test.setTimeout(60_000);
 });
 
-async function openTraffic(page: Page) {
-  await gotoDesktop(page, tokens);
+async function openTraffic(page: Page, language?: string) {
+  await gotoDesktop(page, tokens, language);
   await dismissWhatsNew(page);
   await page.locator('.hv-dock-item[aria-label="Applications"]').click();
   const card = page.locator('.lp-card[data-app-id="traffic-control"]');
@@ -439,5 +450,83 @@ test.describe('5 — Accessibility', () => {
       });
       expect(name.length).toBeGreaterThan(0);
     }
+  });
+});
+
+// ===========================================================================
+// 6. The kernel is the truth (2026-11-27)
+// ===========================================================================
+
+test.describe('6 — Status reflects the kernel', () => {
+  /**
+   * The card used to derive "shaping active" from the saved policy alone, so a
+   * failed apply (an interface that disappeared) showed a green "shaping
+   * active" next to the red "The policy could not be applied" alert.
+   */
+  test('6.1 — a policy that wants shaping but has no queue reads as not shaping', async ({
+    page,
+  }) => {
+    await mockApi(page, {
+      state: {
+        shaping: false,
+        wanted: true,
+        reason: null,
+        reason_code: 'apply_failed',
+        commands: ['sudo tc qdisc add dev eth0 root handle 1: htb default 30'],
+      },
+    });
+    await openTraffic(page);
+    await expect(win(page).locator('[data-testid="traffic-status"]')).toContainText(
+      'Shaping is stopped',
+    );
+    // The reason is a localised sentence, never the raw code.
+    await expect(win(page).locator('[data-testid="traffic-status"]')).not.toContainText(
+      'apply_failed',
+    );
+    await expect(win(page).locator('[data-testid="traffic-status"]')).toContainText(
+      'could not be applied',
+    );
+  });
+
+  test('6.2 — the footer follows the real state, not the policy', async ({ page }) => {
+    await mockApi(page, {
+      state: { shaping: false, wanted: true, reason: null, reason_code: 'apply_failed', commands: [] },
+    });
+    await openTraffic(page);
+    await expect(win(page).locator('[data-testid="traffic-footer"]')).toContainText(
+      'Shaping is stopped',
+    );
+  });
+
+  test('6.3 — a rate outside the allowed range is refused in the reader language', async ({
+    page,
+  }) => {
+    await mockApi(page, {
+      putStatus: 400,
+      putMessage: "The limit for 'smb' must be between 0 and 10000000 kbit/s",
+    });
+    // A French UI: the API answers in English, so a translated sentence can
+    // only come from `serverMessages.ts`.
+    await openTraffic(page, 'fr');
+    await win(page).locator('[data-testid="traffic-rate-smb"]').fill('20000000');
+    await win(page).locator('[data-testid="traffic-save"]').click();
+    const alert = win(page).locator('[role="alert"]').first();
+    await expect(alert).toBeVisible();
+    await expect(alert).toContainText('doit être comprise entre 0 et 10000000 kbit/s');
+    await expect(alert).not.toContainText('must be between');
+  });
+
+  test('6.4 — the interface picker offers the default-route interface first', async ({ page }) => {
+    await mockApi(page, {
+      interfaces: [
+        { name: 'eth0', type: 'ethernet', status: 'up', ipv4: '192.168.1.10' },
+        { name: 'veth0b52365', type: 'ethernet', status: 'up', ipv4: null },
+        { name: 'docker0', type: 'ethernet', status: 'up', ipv4: '172.17.0.1' },
+      ],
+    });
+    await openTraffic(page);
+    const options = win(page).locator('[data-testid="traffic-interface"] option');
+    // Option 0 is the empty "choose one"; the real uplink comes next.
+    await expect(options.nth(1)).toHaveAttribute('value', 'eth0');
   });
 });

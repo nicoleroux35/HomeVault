@@ -68,6 +68,8 @@
     cron_expr: string | null;
     /** When the scheduler will next run this job. */
     next_run_at: string | null;
+    /** Whether the job deletes destination-only files (destructive). */
+    delete_extras: boolean;
     stats: {
       files_synced: number;
       bytes_transferred: number;
@@ -146,6 +148,13 @@
   let syncDestPath = '';
   let syncDelete = false;
   let syncDryRun = true;
+  /** Job identity and cadence. A saved job needs a name a human recognises
+   *  (the table used to print the numeric id) and, for a scheduled run, a
+   *  cadence — this screen had no way to express one at all. */
+  let syncJobName = '';
+  let syncScheduleKind: 'none' | 'interval' | 'cron' = 'none';
+  let syncIntervalMinutes = 60;
+  let syncCronExpr = '0 3 * * *';
 
   // Folder picker for local source/destination paths. `syncSourceRemote`/
   // `syncDestRemote` hold a real filesystem path (not an rclone remote
@@ -256,6 +265,7 @@
         interval_minutes: r.interval_minutes ?? null,
         cron_expr: r.cron_expr ?? null,
         next_run_at: r.next_run_at ?? null,
+        delete_extras: r.delete_extras === true,
         stats: { files_synced: 0, bytes_transferred: 0, errors: 0 },
       }));
     } else if (response.error) {
@@ -381,14 +391,30 @@
 
   async function saveSyncJob() {
     errorMessage = null;
+    // A scheduled job must carry a computable cadence — the server refuses one
+    // it cannot evaluate, so the screen asks for the field it needs instead of
+    // sending `interval` with no value.
+    if (syncScheduleKind === 'interval' && !(syncIntervalMinutes >= 1)) {
+      showFailure({ error: translate('rclone.schedule_interval_required') });
+      return;
+    }
+    if (syncScheduleKind === 'cron' && !syncCronExpr.trim()) {
+      showFailure({ error: translate('rclone.schedule_cron_required') });
+      return;
+    }
+
     const response = await api.createSyncJob({
-      name: `job-${Date.now()}`,
+      name: syncJobName.trim() || `sync-${new Date().toISOString().slice(0, 16)}`,
       source_type: syncSourceType,
       source: syncSourceRemote,
       source_path: syncSourcePath || undefined,
       dest_type: syncDestType,
       destination: syncDestRemote,
       dest_path: syncDestPath || undefined,
+      delete_extras: syncDelete,
+      schedule_kind: syncScheduleKind,
+      interval_minutes: syncScheduleKind === 'interval' ? syncIntervalMinutes : undefined,
+      cron_expr: syncScheduleKind === 'cron' ? syncCronExpr.trim() : undefined,
     });
     if (response.success) {
       await loadSyncJobs();
@@ -414,6 +440,7 @@
       job.interval_minutes = updated.interval_minutes ?? null;
       job.cron_expr = updated.cron_expr ?? null;
       job.next_run_at = updated.next_run_at ?? null;
+      job.delete_extras = updated.delete_extras === true;
     } else {
       // No body to trust (an older server, or a transport error): report the
       // failure and refresh rather than inventing a state.
@@ -503,7 +530,23 @@
     syncDestPath = '';
     syncDelete = false;
     syncDryRun = true;
+    syncJobName = '';
+    syncScheduleKind = 'none';
+    syncIntervalMinutes = 60;
+    syncCronExpr = '0 3 * * *';
     showSyncModal = true;
+  }
+
+  /** A human-readable summary of a job's cadence, for the table. */
+  function describeSchedule(job: SyncJob): string {
+    if (job.schedule_kind === 'interval' && job.interval_minutes) {
+      const minutes = job.interval_minutes;
+      if (minutes % 1440 === 0) return translate('rclone.schedule_every_days', { days: String(minutes / 1440) });
+      if (minutes % 60 === 0) return translate('rclone.schedule_every_hours', { hours: String(minutes / 60) });
+      return translate('rclone.schedule_every_minutes', { minutes: String(minutes) });
+    }
+    if (job.schedule_kind === 'cron' && job.cron_expr) return job.cron_expr;
+    return translate('rclone.schedule_manual');
   }
 
   async function openConfigModal() {
@@ -618,7 +661,7 @@
           {#each remotes as remote}
             <div data-testid="cloudsync-remote-card" class="rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)] overflow-hidden">
               <div class="flex items-center gap-3 px-4 pt-4">
-                <span class="grid place-items-center w-8 h-8 rounded-[9px] flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary)]"><Icon name={getProviderIcon(remote.type)} size={22} /></span>
+                <span class="grid place-items-center w-8 h-8 rounded-badge flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]"><Icon name={getProviderIcon(remote.type)} size={22} /></span>
                 <div class="flex-1 min-w-0">
                   <div class="text-sm font-bold text-[var(--hv-shell-text-strong)] truncate">{remote.name}</div>
                   <div class="text-xs text-[var(--hv-shell-text-2)]">{remote.type}</div>
@@ -724,14 +767,20 @@
       {:else}
         <SectionCard class="overflow-x-auto">
           <table class="w-full border-collapse">
-            <thead><tr><th class={th}>{$t('common.name')}</th><th class={th}>{$t('rclone.sync.source')}</th><th class={th}>{$t('rclone.sync.destination')}</th><th class={th}>{$t('rclone.direction')}</th><th class={th}>{$t('rclone.last_run')}</th><th class={th}>{$t('common.status')}</th><th class={th}>{$t('common.actions')}</th></tr></thead>
+            <thead><tr><th class={th}>{$t('common.name')}</th><th class={th}>{$t('rclone.sync.source')}</th><th class={th}>{$t('rclone.sync.destination')}</th><th class={th}>{$t('rclone.direction')}</th><th class={th}>{$t('rclone.schedule')}</th><th class={th}>{$t('rclone.last_run')}</th><th class={th}>{$t('common.status')}</th><th class={th}>{$t('common.actions')}</th></tr></thead>
             <tbody>
               {#each syncJobs as job}
                 <tr>
-                  <td class={td}><span class="inline-flex items-center gap-2"><IconCloud size={16} class="text-[var(--hv-shell-text-2)]" /><strong>{job.id}</strong></span></td>
+                  <td class={td}><span class="inline-flex items-center gap-2"><IconCloud size={16} class="text-[var(--hv-shell-text-2)]" /><strong>{job.name || job.id}</strong></span></td>
                   <td class={td}><code class="text-xs font-[family-name:var(--hv-font-mono)]">{job.source}</code></td>
                   <td class={td}><code class="text-xs font-[family-name:var(--hv-font-mono)]">{job.destination}</code></td>
-                  <td class={td}><span class={cn(badge, job.direction === 'local-to-cloud' ? 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]' : 'bg-[var(--hv-warning-bg)] text-[var(--hv-warning)]')}>{job.direction === 'local-to-cloud' ? $t('rclone.direction_local_to_cloud') : $t('rclone.direction_cloud_to_local')}</span></td>
+                  <td class={td}><span class={cn(badge, job.direction === 'local-to-cloud' ? 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]' : 'bg-[var(--hv-warning-bg)] text-[var(--hv-warning)]')}>{job.direction === 'local-to-cloud' ? $t('rclone.direction_local_to_cloud') : $t('rclone.direction_cloud_to_local')}</span></td>
+                  <td class={td}>
+                    <span class="text-xs text-[var(--hv-shell-text-strong)]">{describeSchedule(job)}</span>
+                    {#if job.delete_extras}
+                      <span class={cn(badge, 'ms-2 bg-[var(--hv-error-bg)] text-[var(--hv-error)]')} title={$t('rclone.delete_extras_hint')}>{$t('rclone.delete_extras')}</span>
+                    {/if}
+                  </td>
                   <td class={td}>{#if job.last_run}{new Date(job.last_run).toLocaleString()}{:else}<span class="text-xs text-[var(--hv-shell-text-2)]">{$t('rclone.never')}</span>{/if}</td>
                   <td class={td}><span class={cn(badge, job.status === 'completed' ? 'bg-[var(--hv-success-bg)] text-[var(--hv-success)]' : job.status === 'error' ? 'bg-[var(--hv-error-bg)] text-[var(--hv-error)]' : (job.status as string) === 'running' ? 'bg-[var(--hv-warning-bg)] text-[var(--hv-warning)]' : 'bg-[var(--hv-shell-border-soft)] text-[var(--hv-shell-text-2)]')}>{$t(`rclone.job_status_${job.status}`)}</span></td>
                   <td class={td}><div class="flex gap-2"><Button variant="primary" size="sm" onclick={() => runSyncJobById(job)}><IconRefresh size={13} /> {$t('rclone.run')}</Button><Button variant="danger" size="sm" onclick={() => deleteSyncJobById(job)}><IconX size={13} /> {$t('common.delete')}</Button></div></td>
@@ -749,15 +798,15 @@
         </div>
         <div class="flex flex-col gap-3">
           <div class="flex items-start gap-3">
-            <span class="grid place-items-center w-8 h-8 rounded-[9px] flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary)]"><IconCloudUpload size={20} /></span>
+            <span class="grid place-items-center w-8 h-8 rounded-badge flex-none bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]"><IconCloudUpload size={20} /></span>
             <div><h4 class="m-0 text-sm font-semibold text-[var(--hv-shell-text-strong)]">{$t('rclone.direction_local_to_cloud')}</h4><p class="m-0 mt-0.5 text-xs text-[var(--hv-shell-text)]">{$t('rclone.local_to_cloud_desc')}</p></div>
           </div>
           <div class="flex items-start gap-3">
-            <span class="grid place-items-center w-8 h-8 rounded-[9px] flex-none bg-[var(--hv-success-bg)] text-[var(--hv-success)]"><IconCloudDownload size={20} /></span>
+            <span class="grid place-items-center w-8 h-8 rounded-badge flex-none bg-[var(--hv-success-bg)] text-[var(--hv-success)]"><IconCloudDownload size={20} /></span>
             <div><h4 class="m-0 text-sm font-semibold text-[var(--hv-shell-text-strong)]">{$t('rclone.direction_cloud_to_local')}</h4><p class="m-0 mt-0.5 text-xs text-[var(--hv-shell-text)]">{$t('rclone.cloud_to_local_desc')}</p></div>
           </div>
           <div class="flex items-start gap-3">
-            <span class="grid place-items-center w-8 h-8 rounded-[9px] flex-none bg-[var(--hv-warning-bg)] text-[var(--hv-warning)]"><IconCloud size={20} /></span>
+            <span class="grid place-items-center w-8 h-8 rounded-badge flex-none bg-[var(--hv-warning-bg)] text-[var(--hv-warning)]"><IconCloud size={20} /></span>
             <div><h4 class="m-0 text-sm font-semibold text-[var(--hv-shell-text-strong)]">{$t('rclone.two_way_sync')}</h4><p class="m-0 mt-0.5 text-xs text-[var(--hv-shell-text)]">{$t('rclone.two_way_sync_desc')}</p></div>
           </div>
         </div>
@@ -776,7 +825,7 @@
   <div class="flex flex-col gap-3">
     <div class="flex flex-col gap-1.5">
       <label for="remote-name" class={fieldLabel}>{$t('rclone.remote_name')} <span class="text-[var(--hv-error)]">*</span></label>
-      <input type="text" id="remote-name" class={inp} bind:value={newRemoteName} placeholder="e.g., gdrive, dropbox, s3backup" />
+      <input type="text" id="remote-name" class={inp} bind:value={newRemoteName} placeholder={$t('rclone.remote_name_placeholder')} />
       <span class="text-c-xs text-[var(--hv-shell-text-2)]">{$t('rclone.remote_name_hint')}</span>
     </div>
     <div class="flex flex-col gap-1.5">
@@ -804,6 +853,11 @@
 
 <!-- Sync Modal -->
 <Modal open={showSyncModal} title={$t('rclone.new_sync_job')} size="lg" onclose={() => showSyncModal = false}>
+  <div class="flex flex-col gap-1.5 mb-4">
+    <label for="sync-job-name" class={fieldLabel}>{$t('rclone.job_name')}</label>
+    <input type="text" id="sync-job-name" class={inp} bind:value={syncJobName} placeholder={$t('rclone.job_name_placeholder')} />
+    <span class="text-c-xs text-[var(--hv-shell-text-2)]">{$t('rclone.job_name_hint')}</span>
+  </div>
   <div class="grid grid-cols-1 @min-[700px]:grid-cols-[1fr_auto_1fr] gap-4 items-start">
     <div>
       <h3 class="m-0 mb-2 text-sm font-semibold text-[var(--hv-shell-text-strong)] inline-flex items-center gap-1.5"><IconDatabase size={16} /> {$t('rclone.sync.source')}</h3>
@@ -869,9 +923,30 @@
   </div>
   <div class="mt-4 pt-3 border-t border-[var(--hv-shell-border-soft)]">
     <h4 class="m-0 mb-2 text-sm font-semibold text-[var(--hv-shell-text-strong)]">{$t('rclone.sync_options')}</h4>
-    <div class="flex gap-4">
+    <div class="flex flex-wrap gap-4">
       <label class="flex items-center gap-1.5 text-c-label text-[var(--hv-shell-text-strong)] cursor-pointer"><input type="checkbox" class="accent-[var(--hv-primary)]" bind:checked={syncDelete} /> <span>{$t('rclone.sync.delete_extra')}</span></label>
       <label class="flex items-center gap-1.5 text-c-label text-[var(--hv-shell-text-strong)] cursor-pointer"><input type="checkbox" class="accent-[var(--hv-primary)]" bind:checked={syncDryRun} /> <span>{$t('rclone.dry_run_hint')}</span></label>
+    </div>
+    <p class="m-0 mt-1 text-c-xs text-[var(--hv-shell-text-2)]">{$t('rclone.delete_extras_hint')}</p>
+    <!-- Cadence: a saved job without one only runs on demand, so the screen
+         has to offer the interval/cron the scheduler actually understands. -->
+    <div class="mt-3 flex flex-col gap-1.5">
+      <label for="sync-job-schedule" class={fieldLabel}>{$t('rclone.schedule')}</label>
+      <select id="sync-job-schedule" class={selectCls} bind:value={syncScheduleKind}>
+        <option value="none">{$t('rclone.schedule_manual')}</option>
+        <option value="interval">{$t('rclone.schedule_interval')}</option>
+        <option value="cron">{$t('rclone.schedule_cron')}</option>
+      </select>
+      {#if syncScheduleKind === 'interval'}
+        <div class="flex items-center gap-2 mt-1">
+          <label for="sync-job-interval" class="text-c-xs text-[var(--hv-shell-text)]">{$t('rclone.schedule_every')}</label>
+          <input type="number" id="sync-job-interval" class={cn(inp, 'w-28')} min="1" bind:value={syncIntervalMinutes} />
+          <span class="text-c-xs text-[var(--hv-shell-text)]">{$t('rclone.schedule_minutes')}</span>
+        </div>
+      {:else if syncScheduleKind === 'cron'}
+        <input type="text" id="sync-job-cron" class={cn(inp, 'mt-1 font-[family-name:var(--hv-font-mono)]')} bind:value={syncCronExpr} placeholder="0 3 * * *" />
+        <span class="text-c-xs text-[var(--hv-shell-text-2)]">{$t('rclone.schedule_cron_hint')}</span>
+      {/if}
     </div>
   </div>
   {#snippet footer()}

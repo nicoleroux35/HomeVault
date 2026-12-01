@@ -36,6 +36,7 @@
 //! still redirects non-admins, but that redirect is a courtesy, not the
 //! boundary.
 
+use axum::http::StatusCode;
 use axum::{
     extract::{Path, Query, State},
     http::HeaderMap,
@@ -49,9 +50,17 @@ use serde_json::json;
 use crate::handlers::AppStateArc;
 use crate::storage::transfer_quota_repo::{QuotaLimits, TransferQuotaRepository};
 use crate::transfer_quota::{self, Period};
+use crate::utils::ResponseHelper;
 
 fn valid_subject_type(subject_type: &str) -> bool {
     matches!(subject_type, "user" | "group")
+}
+
+/// A refused quota body is a client error (400) with the envelope, not a 200
+/// carrying `success:false`: a client that branches on the status read the
+/// refusal as success.
+fn bad_request(message: impl Into<String>) -> Response {
+    ResponseHelper::json_error_with_status(StatusCode::BAD_REQUEST, message.into())
 }
 
 /// Serialises one row, adding the computed "next reset" instant the UI shows.
@@ -76,10 +85,7 @@ pub async fn handle_transfer_quota_get(
     };
 
     if !valid_subject_type(&subject_type) {
-        return Json(
-            json!({ "success": false, "error": "subject_type must be 'user' or 'group'" }),
-        )
-        .into_response();
+        return bad_request("subject_type must be 'user' or 'group'");
     }
 
     let is_self = subject_type == "user" && caller == subject_name;
@@ -92,11 +98,7 @@ pub async fn handle_transfer_quota_get(
     let repo = TransferQuotaRepository::new(state.db.pool());
     match repo.get(&subject_type, &subject_name).await {
         Ok(quota) => Json(json!({ "success": true, "data": quota_json(&quota) })).into_response(),
-        Err(e) => Json(json!({
-            "success": false,
-            "error": format!("Failed to load quota: {}", e)
-        }))
-        .into_response(),
+        Err(e) => ResponseHelper::json_internal_error(format!("Failed to load quota: {}", e)),
     }
 }
 
@@ -116,10 +118,7 @@ pub async fn handle_transfer_quotas_list(
     }
 
     if !valid_subject_type(&subject_type) {
-        return Json(
-            json!({ "success": false, "error": "subject_type must be 'user' or 'group'" }),
-        )
-        .into_response();
+        return bad_request("subject_type must be 'user' or 'group'");
     }
 
     let repo = TransferQuotaRepository::new(state.db.pool());
@@ -168,18 +167,14 @@ pub async fn handle_transfer_quota_set(
     };
 
     if !valid_subject_type(&subject_type) {
-        return Json(
-            json!({ "success": false, "error": "subject_type must be 'user' or 'group'" }),
-        )
-        .into_response();
+        return bad_request("subject_type must be 'user' or 'group'");
     }
     if body.upload_limit_bytes < 0 || body.download_limit_bytes < 0 {
-        return Json(json!({ "success": false, "error": "Quota limits cannot be negative" }))
-            .into_response();
+        return bad_request("Quota limits cannot be negative");
     }
     let period = match Period::parse(&body.period) {
         Ok(period) => period,
-        Err(e) => return Json(json!({ "success": false, "error": e })).into_response(),
+        Err(e) => return bad_request(e),
     };
 
     // The window a saved quota is counted in opens at the current calendar
@@ -226,11 +221,7 @@ pub async fn handle_transfer_quota_set(
             ));
             Json(json!({ "success": true, "data": quota_json(&quota) })).into_response()
         }
-        Err(e) => Json(json!({
-            "success": false,
-            "error": format!("Failed to save quota: {}", e)
-        }))
-        .into_response(),
+        Err(e) => ResponseHelper::json_internal_error(format!("Failed to save quota: {}", e)),
     }
 }
 
@@ -247,10 +238,7 @@ pub async fn handle_transfer_quota_delete(
     };
 
     if !valid_subject_type(&subject_type) {
-        return Json(
-            json!({ "success": false, "error": "subject_type must be 'user' or 'group'" }),
-        )
-        .into_response();
+        return bad_request("subject_type must be 'user' or 'group'");
     }
 
     let repo = TransferQuotaRepository::new(state.db.pool());
@@ -262,11 +250,7 @@ pub async fn handle_transfer_quota_delete(
             ));
             Json(json!({ "success": true })).into_response()
         }
-        Err(e) => Json(json!({
-            "success": false,
-            "error": format!("Failed to remove quota: {}", e)
-        }))
-        .into_response(),
+        Err(e) => ResponseHelper::json_internal_error(format!("Failed to remove quota: {}", e)),
     }
 }
 

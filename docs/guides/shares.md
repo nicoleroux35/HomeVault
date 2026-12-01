@@ -101,7 +101,7 @@ handlers surface them as a `400` naming the offending field.
 | `path` | absolute, no whitespace/control/`( ) , # ;`, no `..` | first column of `/etc/exports` and of the SFTP `/etc/fstab` bind entry — a space shifts columns, `)`/`#` rewrite the option list |
 | `options` (NFS, per share) | one token each: no whitespace/control/`( ) , # " '`, ≤ 16 entries | merged with the service defaults by class, then written as `path client(opt1,opt2)` |
 | NFS global `networks` | non-empty; `*` or a CIDR/IP/hostname; no whitespace/control/`( ) , # " ' [ ] ; \`, ≤ 64 chars | each entry becomes a client clause; a space or `)` forged another clause |
-| NFS global `default_access` / `root_squash` / `version` | `rw`\|`ro` · `root_squash`\|`no_root_squash`\|`all_squash` · `auto`\|`3`\|`4`\|`4.1`\|`4.2` | written as `ro`/`root_squash`/`vers=…`; an unknown value would be ignored by the kernel |
+| NFS global `default_access` / `root_squash` / `version` | `rw`\|`ro` · `root_squash`\|`no_root_squash`\|`all_squash` · `auto`\|`3`\|`4`\|`4.1`\|`4.2` | access/squash are written to `/etc/exports`; the version is applied to `[nfsd]` in `/etc/nfs.conf`, never as a `vers=` export option |
 | NFS global `security_flavor` | `sys`\|`krb5`\|`krb5i`\|`krb5p` | written as `sec=…`; Kerberos requires an explicit v4/4.1/4.2 and a configured keytab |
 | SMB global | `workgroup` one line ≤ 15, `security_mode` ∈ {user, share, ads} (`server` refused), `ads` requires a DNS `realm` + valid `idmap_range`, `protocol_version` ∈ {SMB2, SMB3} (**NT1 refused**), masks 3-4 octal digits, `additional_params` = allowlisted `key = value` | `[global]` directives are one line each; ADS renders realm/idmap/winbind/ACL mapping, SMB1 is deprecated |
 | FTP ports | `port`/passive bounds non-zero u16, `passive_ports` = `min` or `min-max` with min < max, `max_clients` ≥ 1 | parsed then formatted into `vsftpd.conf` |
@@ -127,6 +127,12 @@ exactly one line:
   whose path basename matched, so two exports `/data/media` and `/backup/media`
   silently deleted each other. A name that matches several exports is now an
   explicit `400` listing the colliding paths instead of a wrong-line edit.
+- Every generated line ends with `# homevault-nfs-share:<name>`. `exportfs`
+  accepts the inline comment, and the parser uses it instead of the path
+  basename. Without it, creating `hvnfs` at `/mnt/pool/share` came back as
+  `share`, so later update/delete calls targeted a name that did not exist.
+  Untagged legacy lines keep the basename fallback and gain the tag on their
+  next rewrite.
 
 ### NFS Kerberos (P2-2, 2026-11-05)
 
@@ -152,19 +158,25 @@ the generated line:
 
 - `networks` becomes one client clause per entry
   (`path 192.168.1.0/24(opts) 10.0.0.0/8(opts)`);
-- `default_access`, `root_squash` and `version` seed the option list
-  (`rw`/`ro`, `root_squash`/`no_root_squash`/`all_squash`, `vers=3|4|4.1|4.2`);
+- `default_access` and `root_squash` seed the option list
+  (`rw`/`ro`, `root_squash`/`no_root_squash`/`all_squash`);
+- `version` is applied through `nfsconf --set nfsd vers3|vers4|vers4.0|vers4.1|vers4.2`.
+  nfs-utils 2.6 removed `vers=` from `/etc/exports`; writing it there made
+  `exportfs -ra` reject the entire file. An active `nfs-server` is restarted so
+  `rpc.nfsd` reads the new versions immediately; a stopped service stays stopped;
 - `custom_options` are appended after `validate_nfs_options`;
 - per-share options **override by class** (access, sync, subtree, squash,
-  `vers=`, `sec=`) without reordering the line;
+  `sec=`) without reordering the line. Per-share `vers=`/`nfsvers=` is refused
+  because protocol versions are service-wide; legacy tokens are stripped on
+  the next rewrite;
 - `save_nfs_config` re-renders every export line in `/etc/exports` (the file
   is HomeVault-owned) and runs `exportfs -ra`, so saving the service form now
   changes the real exports.
 
-`version` defaults to **`auto`** (kernel negotiation, the historical
-behaviour); an explicit 3/4/4.2 is enforced. `validate_nfs_config` rejects an
-empty network list, an unknown version/squash value, and any network token
-that could open a second client clause.
+`version` defaults to **`auto`** (all versions supported by the host); an
+explicit 3/4/4.1/4.2 enables only that generation. `validate_nfs_config`
+rejects an empty network list, an unknown version/squash value, and any
+network token that could open a second client clause.
 
 **SMB.** `security_mode` accepts **user**, **share** and **ads**. ADS is a
 real join path now: it requires a `realm` and an `idmap_range`, renders
@@ -368,7 +380,7 @@ at the ceiling:
 | Call | Deadline | Why |
 |---|---|---|
 | `sudo tee`/`sudo tee -a`, `sudo mkdir -p` | `SHARES_WRITE_TIMEOUT` 30 s | a config write; `run_timed_with_stdin` feeds the body and closes stdin |
-| `systemctl start/stop/restart/reload`, `exportfs -ra` | `SHARES_SERVICE_TIMEOUT` 60 s | a real service start can wait on its dependencies |
+| `systemctl start/stop/restart/reload`, `exportfs -ra`, `nfsconf --set nfsd …` | `SHARES_SERVICE_TIMEOUT` 60 s | a real service start can wait on its dependencies |
 
 `run_command` keeps a non-zero exit as *data* (the callers either surface the
 stderr or only care that the reload ran). A source guard
@@ -400,6 +412,11 @@ stderr or only care that the reload ran). A source guard
   `get`/`put`, no dedicated api.ts method.
 - WebDAV access URL is assigned in a live code path (a past bug had it inside an
   `{#if false}` block).
+- The create dialog keeps missing name/path/protocol errors next to its fields
+  and sends no request. Quota capability reasons are data rather than API error
+  envelopes, so the card passes them through `localizeServerMessage`; the
+  ext4, plain-Btrfs-folder and missing-`prjquota` sentences are translated in
+  all four locales.
 
 ## Invariants
 
@@ -468,7 +485,12 @@ stderr or only care that the reload ran). A source guard
   **Since 2026-11-08 the recursive grant really walks the tree**:
   `set_acl_recursive` / `set_default_acl_recursive` / `remove_acl_recursive`
   replace the old root-only behaviour, still bounded by
-  `MAX_RECURSIVE_ENTRIES` and never following symlinks.
+  `MAX_RECURSIVE_ENTRIES` and never following symlinks. The private root
+  `.homevault-trash` repository is excluded: Samba creates it for the deleting
+  user with mode `0700`, so an unprivileged service cannot traverse it, and
+  copying another member's deleted files into a new ACL scope would be a
+  privacy leak. A user-created folder with that name below the root remains
+  ordinary share content.
 - `handle_user_delete` (`src/handlers/users.rs`) calls
   `SftpJailService::purge_user` directly rather than via `rebuild_jails`,
   because `rebuild_jails` only reconciles jails for users that still exist.
@@ -568,7 +590,7 @@ grant API.
 | Samba credential provisioning | `src/host_accounts.rs`, `src/auth/service.rs` | User creation provisions a bare Linux account, sets its Linux password and creates/updates the Samba passdb entry (`smbpasswd -a -s`). Password change, lock/unlock and delete keep the Samba side in step. Failures are logged, never silently treated as success. |
 | Per-share SMB access | `src/shares.rs` (`SmbShareAccess`, `smb_valid_users`) | Every `[share]` gets `valid users = @homevault_admin <users/groups>` generated from `share_permissions`, plus `read only` and an optional per-share `guest ok`. Grant/revoke rewrites just that section and reloads `smbd`. A share with no grants is admin-only, never open. The global `allow_guest` no longer silently opens every share: guest access is opt-in per share (and adds the Samba `nobody` guest account to `valid users`). |
 | `resource_shares` enforcement | `src/webdav/serve.rs`, `src/webdav/vfs.rs`, `src/handlers/explorer.rs` | WebDAV uses the effective level (direct ∪ group, `deny` wins) and distinguishes `Read` from `Write`; `deny`, `read`, `write` and `full` now mean what they say. A non-admin Explorer session is limited to its own home plus effective `folder`/`share` grants — `PathGuard` alone is no longer the boundary — and list/download require `read` while upload/mkdir/rename/copy/move require `write`/`full`. A legacy `share_permissions` row (the ACL mirror) is still honoured as a fallback when no `resource_shares` row exists, so an upgrade does not silently revoke an ACL-only user. |
-| FTP jails | `src/ftp.rs`, `src/config/paths.rs` | Each FTP grantee gets `/var/lib/homevault/ftp/jails/<user>/<share>` bind mounts of exactly the granted FTP shares and a vsftpd `user_config_dir` entry (`local_root`, `chroot_local_user=YES`, `write_enable`, `dirlist_enable`, `download_enable`). The old `ftp_shares.json` entries are no longer decorative. `chroot` is forced on: a `local_root` without it would expose the whole host. Because vsftpd has one boolean per user, a grantee with several shares gets the strictest value (`write_enable`/`dirlist_enable`/`download_enable` are enabled only when every mounted share allows it). |
+| FTP jails | `src/ftp.rs`, `src/config/paths.rs` | Each FTP grantee gets `{DATA_DIRECTORY}/ftp/jails/<user>/<share>` bind mounts of exactly the granted FTP shares and a vsftpd `user_config_dir` entry (`local_root`, `chroot_local_user=YES`, `write_enable`, `dirlist_enable`, `download_enable`). The old `ftp_shares.json` entries are no longer decorative. `chroot` is forced on: a `local_root` without it would expose the whole host. Because vsftpd has one boolean per user, a grantee with several shares gets the strictest value (`write_enable`/`dirlist_enable`/`download_enable` are enabled only when every mounted share allows it). Shell-less HomeVault accounts authenticate through `/etc/pam.d/homevault-ftp` (normal password/account/session checks plus `/etc/ftpusers`, without `pam_shells`), and reconciliation creates their missing private passwd home because vsftpd enters it before applying `local_root`. |
 | Guardrails | `src/setup.rs` | Sudoers grants for `smbpasswd`, `net ads join/leave`, the FTP jail/user-conf globs and the ACL paths; no unscoped binary. |
 
 ### P1 — logical shares, NFS rules, POSIX ACL editor, matrix
@@ -634,7 +656,17 @@ as `sec=…` and refused with `version=auto`/`3`.
   `.homevault-trash`.
 - A logical share has exactly one path. `POST /shares/definitions` refuses a
   name already used at a different path; use `bind` to add protocols.
-- `setfacl -R` is never used as a blanket; recursive walks are bounded and
-  never follow symlinks out of the share.
+- NFS protocol versions live in `/etc/nfs.conf`, never in `/etc/exports`; the
+  inline `# homevault-nfs-share:<name>` comment is the durable identity that
+  lets update/delete address a share whose folder basename differs.
+- Disabling SMB writes both `available = no` and `browseable = no`.
+  `browseable` alone only hides the share from discovery and does not revoke
+  direct access.
+- FTP's dedicated PAM service is the only supported authentication path for
+  shell-less share users. Do not add `nologin` to `/etc/shells` or weaken the
+  host SSH policy to make FTP work.
+- `setfacl -R` is never used as a blanket; recursive walks are bounded,
+  never follow symlinks out of the share, and skip the private root recycle
+  repository.
 - `shadow_copy2` is a per-share managed block; enabling it never deletes a
   hand-added `vfs objects` line.

@@ -39,6 +39,8 @@
 
   let loading = $state(true);
   let scanning = $state(false);
+  /** Why the last scan action was refused — shown on the card, not swallowed. */
+  let actionError = $state('');
   let scanProgress = $state(0);
   let scanMessage = $state('');
   let scanPath = $state('');
@@ -122,7 +124,12 @@
   }
 
   async function handleCancelScan() {
-    await api.cancelAntivirusScan();
+    const res = await api.cancelAntivirusScan();
+    if (res && res.success === false) {
+      actionError = res.message || res.error || $t('antivirus.cancel_failed');
+      return;
+    }
+    actionError = '';
     evtSource?.close();
     scanning = false;
   }
@@ -130,7 +137,10 @@
   async function handleResolveThreat(id: string, deleteFile: boolean) {
     const res = await api.resolveAntivirusThreat(id, deleteFile);
     if (res.success) {
+      actionError = '';
       threats = threats.filter((th) => th.id !== id);
+    } else {
+      actionError = res.message || res.error || $t('antivirus.resolve_failed');
     }
   }
 
@@ -157,6 +167,9 @@
   per-card Save button is gone. Scan/threat actions remain immediate.
 -->
 <SettingsCard title={$t('antivirus.title')} subtitle={$t('antivirus.subtitle')} class={klass}>
+  {#if actionError}
+    <div class="av-warning" role="alert" data-testid="antivirus-action-error">{actionError}</div>
+  {/if}
   {#if loading}
     <p class={settingsHint}>{$t('antivirus.loading')}</p>
   {:else}

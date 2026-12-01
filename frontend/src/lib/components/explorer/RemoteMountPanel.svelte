@@ -27,7 +27,6 @@
        See docs/guides/remote-mounts.md.
      ======================================================================== -->
 <script lang="ts">
-  import { onMount } from 'svelte';
   import { api } from '$lib/services/api';
   import { t } from '$lib/stores/i18n';
   import { Button, Modal } from '$lib/components/theme';
@@ -81,22 +80,37 @@
   let saving = $state(false);
   let dialogError = $state('');
 
-  onMount(() => {
-    if (isAdmin) void load();
+  // `isAdmin` arrives asynchronously (the Explorer fetches /auth/me after
+  // mounting), so a one-shot onMount check ran while it was still false and
+  // never loaded: the section sat on "Chargement..." forever. Watch the prop
+  // instead, and load exactly once when it becomes true.
+  let loadStarted = $state(false);
+  $effect(() => {
+    if (isAdmin && !loadStarted) {
+      loadStarted = true;
+      void load();
+    }
   });
 
   async function load() {
     loading = true;
-    const res = await api.listRemoteMounts();
-    if (res.success && res.data) {
-      available = !!res.data.available;
-      kinds = res.data.kinds ?? [];
-      mounts = res.data.mounts ?? [];
-    } else {
-      // A member hitting the 403 gets nothing rendered, not an error card.
-      notice = null;
+    try {
+      const res = await api.listRemoteMounts();
+      if (res.success && res.data) {
+        available = !!res.data.available;
+        kinds = res.data.kinds ?? [];
+        mounts = res.data.mounts ?? [];
+      } else {
+        // A member hitting the 403 gets nothing rendered, not an error card.
+        notice = null;
+      }
+    } catch {
+      // A failed probe must not leave the spinner up: say "nothing here".
+      mounts = [];
+      available = false;
+    } finally {
+      loading = false;
     }
-    loading = false;
   }
 
   function openAdd() {
@@ -245,9 +259,9 @@
   <div class="net-panel" data-testid="remote-mount-panel">
     <div class="net-head">
       <span class="net-title">{$t('remote_mounts.title')}</span>
-      <div class="flex items-center gap-1">
+      <div class="net-head-actions">
         <button
-          class="hv-ic"
+          class="hv-ic net-ic"
           type="button"
           onclick={load}
           aria-label={$t('common.refresh')}
@@ -257,7 +271,7 @@
         </button>
         {#if available}
           <button
-            class="hv-ic"
+            class="hv-ic net-ic"
             type="button"
             onclick={openAdd}
             aria-label={$t('remote_mounts.add')}
@@ -310,7 +324,7 @@
             {/if}
             <div class="net-actions">
               <button
-                class="hv-ic"
+                class="hv-ic net-ic"
                 type="button"
                 onclick={() => toggle(mount)}
                 disabled={busy === mount.name}
@@ -322,7 +336,7 @@
                 {#if mount.mounted}<IconPlugOff size={14} />{:else}<IconPlugConnected size={14} />{/if}
               </button>
               <button
-                class="hv-ic"
+                class="hv-ic net-ic net-ic-text"
                 type="button"
                 onclick={() => openEdit(mount)}
                 aria-label={$t('remote_mounts.edit_named', { name: mount.name })}
@@ -331,7 +345,7 @@
                 {$t('common.edit')}
               </button>
               <button
-                class="hv-ic is-danger"
+                class="hv-ic net-ic is-danger"
                 type="button"
                 onclick={() => remove(mount)}
                 disabled={busy === mount.name}
@@ -472,6 +486,59 @@
     gap: 8px;
   }
 
+  /* The head's refresh + add icons sit side by side. Each carries the shared
+     `.hv-ic` 44px hit square (components.css), so the buttons must themselves
+     be a real 36px box separated by an 8px gutter: two 0px-boxed buttons make
+     their 44px pads overlap completely and the later one (Add) steals the
+     earlier one's (Refresh) clicks — a real pointer-target bug, not a visual
+     one. A 36px box + 8px gap puts their centres 44px apart, so the two 44px
+     pads abut exactly and neither ever covers the other's target. */
+  .net-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .net-ic {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 36px;
+    height: 36px;
+    border: none;
+    background: transparent;
+    border-radius: var(--hv-radius-control);
+    color: var(--hv-shell-text-2);
+    cursor: pointer;
+    transition: background-color var(--hv-transition-base) var(--hv-ease-default),
+      color var(--hv-transition-base) var(--hv-ease-default);
+  }
+
+  .net-ic:hover {
+    background: var(--hv-subtle-hover);
+    color: var(--hv-shell-text-strong);
+  }
+
+  .net-ic:focus-visible {
+    outline: none;
+    box-shadow: var(--hv-focus-ring);
+  }
+
+  /* The Edit action is labelled; let it grow to fit the word instead of
+     squeezing it into the 36px square the icon-only actions use. */
+  .net-ic-text {
+    width: auto;
+    min-width: 36px;
+    padding: 0 10px;
+    font-size: 0.75rem;
+    font-weight: 600;
+  }
+
+  .net-ic.is-danger:hover {
+    background: var(--hv-error-bg);
+    color: var(--hv-error);
+  }
+
   .net-title {
     font-size: 0.75rem;
     font-weight: 600;
@@ -567,7 +634,7 @@
 
   .net-actions {
     display: flex;
-    gap: 4px;
+    gap: 8px;
     margin-top: 2px;
   }
 

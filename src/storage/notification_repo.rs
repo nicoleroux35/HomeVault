@@ -43,6 +43,8 @@ pub struct Notification {
     pub source: String,
     pub created_at: String,
     pub read_at: Option<String>,
+    /// In-app destination (`app:<id>`), when the event maps to a screen.
+    pub link: Option<String>,
 }
 
 pub struct NotificationRepository {
@@ -62,11 +64,25 @@ impl NotificationRepository {
         category: &str,
         source: &str,
     ) -> Result<Notification, sqlx::Error> {
+        self.create_linked(title, message, severity, category, source, None)
+            .await
+    }
+
+    /// [`create`] with an in-app destination (`app:backup`, …).
+    pub async fn create_linked(
+        &self,
+        title: &str,
+        message: &str,
+        severity: &str,
+        category: &str,
+        source: &str,
+        link: Option<&str>,
+    ) -> Result<Notification, sqlx::Error> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
 
         sqlx::query(
-            "INSERT INTO notifications (id, title, message, severity, category, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO notifications (id, title, message, severity, category, source, created_at, link) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(title)
@@ -75,6 +91,7 @@ impl NotificationRepository {
         .bind(category)
         .bind(source)
         .bind(&now)
+        .bind(link)
         .execute(self.pool.as_ref())
         .await?;
 
@@ -87,6 +104,7 @@ impl NotificationRepository {
             source: source.to_string(),
             created_at: now,
             read_at: None,
+            link: link.map(str::to_string),
         };
 
         // Fan out live to any connected `/api/events` client. Hooked in
@@ -106,7 +124,7 @@ impl NotificationRepository {
         offset: i64,
     ) -> Result<Vec<Notification>, sqlx::Error> {
         sqlx::query_as::<_, Notification>(
-            "SELECT n.id, n.title, n.message, n.severity, n.category, n.source, n.created_at, r.read_at
+            "SELECT n.id, n.title, n.message, n.severity, n.category, n.source, n.created_at, r.read_at, n.link
              FROM notifications n
              LEFT JOIN notification_reads r
                 ON r.notification_id = n.id AND r.username = ?

@@ -19,14 +19,13 @@
 //! - Profile execution requires explicit user configuration
 //! - All operations are journaled
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tokio::process::Command;
-use tokio::time::Duration;
 
 use chrono::{Datelike, Utc};
 
@@ -70,6 +69,47 @@ fn is_version_stamp(name: &str) -> bool {
 /// Default for `versions_to_keep` (FIAB-26).
 const fn default_versions_to_keep() -> u32 {
     DEFAULT_VERSIONS_TO_KEEP
+}
+
+fn serialize_last_run<S>(value: &Option<SystemTime>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match value {
+        Some(value) => {
+            let when: chrono::DateTime<Utc> = (*value).into();
+            serializer.serialize_str(&when.to_rfc3339())
+        }
+        None => serializer.serialize_none(),
+    }
+}
+
+fn deserialize_last_run<'de, D>(deserializer: D) -> Result<Option<SystemTime>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) => chrono::DateTime::parse_from_rfc3339(&value)
+            .map(|when| Some(when.with_timezone(&Utc).into()))
+            .map_err(serde::de::Error::custom),
+        // Serde's historical SystemTime shape: { secs_since_epoch, nanos_since_epoch }.
+        Some(serde_json::Value::Object(value)) => {
+            let secs = value
+                .get("secs_since_epoch")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| serde::de::Error::custom("last_run is missing secs_since_epoch"))?;
+            let nanos = value
+                .get("nanos_since_epoch")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32;
+            Ok(Some(SystemTime::UNIX_EPOCH + Duration::new(secs, nanos)))
+        }
+        Some(_) => Err(serde::de::Error::custom(
+            "last_run must be an RFC3339 string or a SystemTime object",
+        )),
+    }
 }
 
 /// USB copy profile
@@ -118,7 +158,14 @@ pub struct UsbCopyProfile {
     /// Whether profile is enabled
     pub enabled: bool,
 
-    /// Last execution timestamp
+    /// Last execution timestamp, exposed as RFC3339 to the UI. Legacy
+    /// `{secs_since_epoch,nanos_since_epoch}` documents still load.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_last_run",
+        deserialize_with = "deserialize_last_run"
+    )]
     pub last_run: Option<SystemTime>,
 
     /// Last run status
@@ -258,9 +305,25 @@ impl UsbCopyService {
         let mut devices = Vec::new();
 
         if let Some(blockdevices) = parsed["blockdevices"].as_array() {
-            for block in blockdevices {
-                // Only process removable devices
-                if block["rm"].as_str() != Some("1") {
+            // Real lsblk JSON nests partitions under their disk's `children`.
+            // Walk the whole tree; a top-level-only loop sees the removable
+            // disk but never its `/dev/sdX1` partition.
+            let mut stack: Vec<&serde_json::Value> = blockdevices.iter().collect();
+            while let Some(block) = stack.pop() {
+                if let Some(children) = block["children"].as_array() {
+                    stack.extend(children.iter().rev());
+                }
+
+                // `lsblk -J` emits booleans and numbers, not only strings:
+                // real payloads carry `"rm": true` and `"size": 267386880`.
+                // Older captured fixtures used "1"/"0" and a string size, so
+                // accept both shapes rather than silently dropping every USB.
+                let removable = match &block["rm"] {
+                    serde_json::Value::Bool(value) => *value,
+                    serde_json::Value::String(value) => value == "1",
+                    _ => false,
+                };
+                if !removable {
                     continue;
                 }
 
@@ -274,8 +337,8 @@ impl UsbCopyService {
                 let label = block["label"].as_str().map(|s| s.to_string());
                 let mount_point = block["mountpoint"].as_str().map(PathBuf::from);
                 let size = block["size"]
-                    .as_str()
-                    .and_then(|s| s.parse::<u64>().ok())
+                    .as_u64()
+                    .or_else(|| block["size"].as_str().and_then(|s| s.parse::<u64>().ok()))
                     .unwrap_or(0);
 
                 devices.push(RemovableDevice {
@@ -484,6 +547,19 @@ impl UsbCopyService {
         Ok(())
     }
 
+    /// Resolve the profile's device-relative source path. The UI and guide
+    /// use `/DCIM`, but `PathBuf::join` treats a leading slash as absolute and
+    /// would escape the mounted device. Strip leading slashes so `/` means the
+    /// device root and `/DCIM` means `<mount>/DCIM`.
+    pub fn resolve_source_path(mount_point: &Path, source_path: &str) -> PathBuf {
+        let relative = source_path.trim_start_matches('/');
+        if relative.is_empty() {
+            mount_point.to_path_buf()
+        } else {
+            mount_point.join(relative)
+        }
+    }
+
     /// Execute a copy operation
     pub async fn execute_copy(
         profile: &UsbCopyProfile,
@@ -492,8 +568,8 @@ impl UsbCopyService {
         // Ensure device is mounted
         let mount_point = Self::ensure_mounted(&device.device).await?;
 
-        // Build full source path
-        let source = mount_point.join(&profile.source_path);
+        // Build the full source path inside the mounted device.
+        let source = Self::resolve_source_path(&mount_point, &profile.source_path);
         if !source.exists() {
             return Err(format!("source path does not exist: {:?}", source));
         }
@@ -635,11 +711,10 @@ impl UsbCopyService {
                     let modified = metadata.modified().unwrap_or(SystemTime::now());
                     let when: chrono::DateTime<Utc> = modified.into();
                     let folder = PathBuf::from(format!("{:04}/{:02}", when.year(), when.month()));
-                    if relative.as_os_str().is_empty() {
-                        folder.join(own_name)
-                    } else {
-                        folder.join(&relative)
-                    }
+                    // Photo import ignores camera folder names (DCIM/100CANON)
+                    // and keeps only YYYY/MM/<file>. Duplicate names are handled
+                    // by the profile's conflict policy.
+                    folder.join(own_name)
                 } else if relative.as_os_str().is_empty() {
                     own_name
                 } else {
@@ -1524,6 +1599,61 @@ mod tests {
         assert_eq!(std::fs::read(dst.join("a (1).txt")).unwrap(), b"old");
     }
 
+    #[test]
+    fn source_paths_are_resolved_inside_the_mounted_device() {
+        let mount = Path::new("/media/HVUSB");
+        assert_eq!(
+            UsbCopyService::resolve_source_path(mount, "/DCIM"),
+            mount.join("DCIM")
+        );
+        assert_eq!(
+            UsbCopyService::resolve_source_path(mount, "DCIM/100CANON"),
+            mount.join("DCIM/100CANON")
+        );
+        assert_eq!(UsbCopyService::resolve_source_path(mount, "/"), mount);
+    }
+
+    #[test]
+    fn last_run_is_rfc3339_and_legacy_system_time_json_still_loads() {
+        let mut profile = UsbCopyProfile {
+            id: "test".to_string(),
+            name: "Test".to_string(),
+            device_uuid: "1234-5678".to_string(),
+            device_label: None,
+            source_path: "/".to_string(),
+            destination_path: "/mnt/test".to_string(),
+            verify_checksums: false,
+            strategy: CopyStrategy::Incremental,
+            conflict: ConflictPolicy::Overwrite,
+            versions_to_keep: DEFAULT_VERSIONS_TO_KEEP,
+            auto_eject: false,
+            enabled: true,
+            last_run: None,
+            last_status: None,
+        };
+        profile.last_run = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000));
+        let value = serde_json::to_value(&profile).unwrap();
+        assert_eq!(
+            value["last_run"].as_str(),
+            Some("2027-01-15T08:00:00+00:00")
+        );
+        let legacy: UsbCopyProfile = serde_json::from_value(serde_json::json!({
+            "id": "legacy",
+            "name": "Legacy",
+            "device_uuid": "1234-5678",
+            "device_label": null,
+            "source_path": "/",
+            "destination_path": "/mnt/usb-copy",
+            "verify_checksums": false,
+            "auto_eject": false,
+            "enabled": true,
+            "last_run": {"secs_since_epoch": 1800000000, "nanos_since_epoch": 0},
+            "last_status": null
+        }))
+        .unwrap();
+        assert_eq!(legacy.last_run, profile.last_run);
+    }
+
     #[tokio::test]
     async fn a_single_file_source_lands_under_its_own_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -1599,5 +1729,39 @@ mod tests {
             .join(format!("{:04}/{:02}", when.year(), when.month()))
             .join("IMG_0001.jpg");
         assert!(expected.exists(), "missing {}", expected.display());
+    }
+
+    #[tokio::test]
+    async fn photo_import_flattens_camera_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        let photo = src.join("DCIM").join("100CANON").join("IMG_0001.jpg");
+        std::fs::create_dir_all(photo.parent().unwrap()).unwrap();
+        std::fs::write(&photo, b"photo").unwrap();
+
+        UsbCopyService::copy_recursive(
+            &src,
+            &dst,
+            CopyStrategy::PhotoImport,
+            ConflictPolicy::Overwrite,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        let when: chrono::DateTime<Utc> = std::fs::metadata(&photo)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .into();
+        let expected = dst
+            .join(format!("{:04}/{:02}", when.year(), when.month()))
+            .join("IMG_0001.jpg");
+        assert!(expected.exists(), "missing {}", expected.display());
+        assert!(
+            !dst.join("DCIM").exists(),
+            "camera folders must be flattened"
+        );
     }
 }

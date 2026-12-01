@@ -57,6 +57,21 @@ async fn account_manager_group_denied(
     None
 }
 
+/// A privileged group command that the host refuses is a capability failure
+/// (`503`: the service account lacks the sudoers grant), not a bad request.
+fn group_failure(context: &str, e: &crate::groups::GroupError) -> axum::response::Response {
+    let raw = e.to_string();
+    let message = format!(
+        "{context}: {}",
+        crate::utils::process::describe_failure(&raw)
+    );
+    if crate::utils::process::is_privilege_failure(&raw) {
+        crate::utils::ResponseHelper::json_unavailable(message)
+    } else {
+        crate::utils::ResponseHelper::json_error(message)
+    }
+}
+
 #[axum_macros::debug_handler]
 pub async fn handle_groups_list_users(
     State(state): State<Arc<AppState>>,
@@ -122,7 +137,7 @@ pub async fn handle_group_get(
 
     match run_group_op("get group", move || GroupService::get_group(&name)).await {
         Ok(group) => ResponseHelper::json_success(group),
-        Err(e) => ResponseHelper::json_error(format!("Group not found: {}", e)),
+        Err(e) => ResponseHelper::json_error(e.to_string()),
     }
 }
 /// Creates a new system group with the given members.
@@ -182,7 +197,7 @@ pub async fn handle_group_create(
             ));
             ResponseHelper::json_success(group)
         }
-        Err(e) => ResponseHelper::json_error(format!("Failed to create group: {}", e)),
+        Err(e) => group_failure("Failed to create group", &e),
     }
 }
 /// Renames a group and/or sets its description (2026-10-20).
@@ -225,7 +240,7 @@ pub async fn handle_group_update(
     let lookup = old_display.clone();
     match run_group_op("get group", move || GroupService::get_group(&lookup)).await {
         Ok(_) => {}
-        Err(e) => return ResponseHelper::json_error(format!("Group not found: {}", e)),
+        Err(e) => return ResponseHelper::json_error(e.to_string()),
     }
 
     let mut current_display = old_display.clone();
@@ -248,9 +263,7 @@ pub async fn handle_group_update(
                         admin_username, old_display, current_display
                     ));
                 }
-                Err(e) => {
-                    return ResponseHelper::json_error(format!("Failed to rename group: {}", e))
-                }
+                Err(e) => return group_failure("Failed to rename group", &e),
             }
 
             // 2. Follow the display-name references. Each is best-effort and
@@ -345,7 +358,7 @@ pub async fn handle_group_update(
     let final_name = current_display.clone();
     match run_group_op("get group", move || GroupService::get_group(&final_name)).await {
         Ok(group) => ResponseHelper::json_success(group),
-        Err(e) => ResponseHelper::json_error(format!("Group not found: {}", e)),
+        Err(e) => ResponseHelper::json_error(e.to_string()),
     }
 }
 /// Deletes a group. The admin group is protected and cannot be removed.
@@ -399,7 +412,7 @@ pub async fn handle_group_delete(
             ));
             ResponseHelper::json_success("Group deleted successfully".to_string())
         }
-        Err(e) => ResponseHelper::json_error(format!("Failed to delete group: {}", e)),
+        Err(e) => group_failure("Failed to delete group", &e),
     }
 }
 
@@ -520,7 +533,7 @@ pub async fn handle_group_add_member(
             ));
             ResponseHelper::json_success("User added to group".to_string())
         }
-        Err(e) => ResponseHelper::json_error(format!("Failed to add user to group: {}", e)),
+        Err(e) => group_failure("Failed to add user to group", &e),
     }
 }
 /// Removes a user from a group (admin only).
@@ -579,7 +592,7 @@ pub async fn handle_group_remove_member(
             ));
             ResponseHelper::json_success("User removed from group".to_string())
         }
-        Err(e) => ResponseHelper::json_error(format!("Failed to remove user from group: {}", e)),
+        Err(e) => group_failure("Failed to remove user from group", &e),
     }
 }
 /// Returns the group names a given user belongs to.
@@ -612,6 +625,19 @@ pub async fn handle_user_groups(
     .await
     {
         Ok(groups) => ResponseHelper::json_success(groups),
+        // A HomeVault account with no Linux identity belongs to **no** OS
+        // group: `id -nG` fails for it, but the truthful answer is an empty
+        // list, not an error. This is a supported state — a bare dev/CI
+        // process runs with `HV_HOST_SYNC` off, so `POST /users` creates the
+        // database row only — and the Users pane printed the old
+        // `Failed to get user groups: User not found: <name>` verbatim in a
+        // French UI, on an account it had just created. An unknown HomeVault
+        // account is still a `400`.
+        Err(crate::groups::GroupError::UserNotFound(_))
+            if state.auth.user_exists(&username).await =>
+        {
+            ResponseHelper::json_success(Vec::<String>::new())
+        }
         Err(e) => ResponseHelper::json_error(format!("Failed to get user groups: {}", e)),
     }
 }

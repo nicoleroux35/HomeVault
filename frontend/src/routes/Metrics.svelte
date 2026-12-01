@@ -21,7 +21,9 @@
   import { get } from 'svelte/store';
   import { api, type MetricsPoint } from '$lib/services/api';
   import { onAppVisible } from '$lib/utils/autoRevalidate';
+  import { axisMax } from '$lib/utils/metricsChart';
   import { t, languageStore } from '$lib/stores/i18n';
+  import { isAdmin } from '$lib/stores/auth';
   import { PageLayout, EmptyState, SectionCard } from '$lib/components/app';
   import { IconChartLine } from '$lib/icons/lucide';
 
@@ -34,6 +36,14 @@
   let loadError = $state(false);
   /** Bumped by every `load()`; only the newest ticket may write the screen. */
   let loadTicket = 0;
+
+  // Chart ceilings: percentages and temperatures keep their familiar 0–100
+  // scale, but a load average above the 4.0 floor (or a thermal zone above
+  // 100 °C) raises the axis instead of being clipped at the top edge. The
+  // network chart uses ONE scale for rx and tx, so the two lines compare.
+  let loadMax = $derived(axisMax(points.map((p) => p.load1), 4));
+  let tempMax = $derived(axisMax(points.map((p) => p.temp), 100));
+  let netMax = $derived(axisMax(points.flatMap((p) => [p.net_rx, p.net_tx]), 1024));
 
   /** Retention is admin-editable; 8 is the server default (migration 080). */
   const RETENTION_OPTIONS = [8, 30, 90];
@@ -87,14 +97,17 @@
 
   async function loadRetention() {
     try {
+      // Any signed-in user may read the setting; only an admin may change it
+      // (PUT /metrics/settings answers 403 for everyone else).
       const res = await api.get('/metrics/settings');
       if (res.success && res.data) retentionDays = Number(res.data.retention_days ?? 8);
     } catch {
-      // A read failure keeps the default; the select still works.
+      // A read failure keeps the default.
     }
   }
 
   async function saveRetention() {
+    if (!$isAdmin || retentionBusy) return;
     retentionBusy = true;
     retentionNotice = '';
     try {
@@ -179,17 +192,18 @@
   interface ChartDef {
     id: 'cpu' | 'mem' | 'load1' | 'temp' | 'net';
     title: string;
-    max: number;
+    /** Axis ceiling; dynamic for load, temperature and network. */
+    max(): number;
     /** Formatted current value + unit. */
     current(): string;
   }
 
   const charts: ChartDef[] = [
-    { id: 'cpu', title: 'metrics.chart_cpu', max: 100, current: () => formatPercent(latest('cpu')) },
-    { id: 'mem', title: 'metrics.chart_mem', max: 100, current: () => formatPercent(latest('mem')) },
-    { id: 'load1', title: 'metrics.chart_load', max: 4, current: () => formatNumber(latest('load1')) },
-    { id: 'temp', title: 'metrics.chart_temp', max: 100, current: () => (latest('temp') == null ? '—' : `${latest('temp')!.toFixed(0)} °C`) },
-    { id: 'net', title: 'metrics.chart_net', max: 0, current: () => `↓ ${formatBytesRate(latest('net_rx'))} · ↑ ${formatBytesRate(latest('net_tx'))}` },
+    { id: 'cpu', title: 'metrics.chart_cpu', max: () => 100, current: () => formatPercent(latest('cpu')) },
+    { id: 'mem', title: 'metrics.chart_mem', max: () => 100, current: () => formatPercent(latest('mem')) },
+    { id: 'load1', title: 'metrics.chart_load', max: () => loadMax, current: () => formatNumber(latest('load1')) },
+    { id: 'temp', title: 'metrics.chart_temp', max: () => tempMax, current: () => (latest('temp') == null ? '—' : `${latest('temp')!.toFixed(0)} °C`) },
+    { id: 'net', title: 'metrics.chart_net', max: () => netMax, current: () => `↓ ${formatBytesRate(latest('net_rx'))} · ↑ ${formatBytesRate(latest('net_tx'))}` },
   ];
 </script>
 
@@ -216,7 +230,7 @@
           aria-pressed={range === r}
           onclick={() => selectRange(r)}
           class={range === r
-            ? 'inline-flex items-center h-9 px-4 border-none rounded-lg bg-[var(--hv-primary-selected-bg)] text-[var(--hv-primary)] text-c-base font-semibold cursor-pointer'
+            ? 'inline-flex items-center h-9 px-4 border-none rounded-lg bg-[var(--hv-primary-selected-bg)] text-[var(--hv-primary-700)] text-c-base font-semibold cursor-pointer'
             : 'inline-flex items-center h-9 px-4 border-none rounded-lg bg-transparent text-[var(--hv-shell-text-2)] text-c-base font-medium cursor-pointer hover:bg-[var(--hv-shell-border-soft)]'}
         >
           {$t(`metrics.range_${r}`)}
@@ -224,25 +238,35 @@
       {/each}
     </div>
     <div class="flex items-center gap-2">
-      <label for="metrics-retention" class="text-c-small text-[var(--hv-shell-text-2)]">
-        {$t('metrics.retention_label')}
-      </label>
-      <select
-        id="metrics-retention"
-        data-testid="metrics-retention"
-        class="h-9 rounded-lg border border-[var(--hv-shell-border)] bg-[var(--hv-shell-card)] px-2 text-c-base text-[var(--hv-shell-text-strong)]"
-        bind:value={retentionDays}
-        onchange={saveRetention}
-        disabled={retentionBusy}
-        aria-label={$t('metrics.retention_label')}
-      >
-        {#if !RETENTION_OPTIONS.includes(retentionDays)}
-          <option value={retentionDays}>{retentionDays}</option>
-        {/if}
-        {#each RETENTION_OPTIONS as days (days)}
-          <option value={days}>{$t('metrics.retention_days', { days: String(days) })}</option>
-        {/each}
-      </select>
+      {#if $isAdmin}
+        <label for="metrics-retention" class="text-c-small text-[var(--hv-shell-text-2)]">
+          {$t('metrics.retention_label')}
+        </label>
+        <select
+          id="metrics-retention"
+          data-testid="metrics-retention"
+          class="h-9 rounded-lg border border-[var(--hv-shell-border)] bg-[var(--hv-shell-card)] px-2 text-c-base text-[var(--hv-shell-text-strong)]"
+          bind:value={retentionDays}
+          onchange={saveRetention}
+          disabled={retentionBusy}
+          aria-label={$t('metrics.retention_label')}
+        >
+          {#if !RETENTION_OPTIONS.includes(retentionDays)}
+            <option value={retentionDays}>{retentionDays}</option>
+          {/if}
+          {#each RETENTION_OPTIONS as days (days)}
+            <option value={days}>{$t('metrics.retention_days', { days: String(days) })}</option>
+          {/each}
+        </select>
+      {:else}
+        <span class="text-c-small text-[var(--hv-shell-text-2)]">{$t('metrics.retention_label')}</span>
+        <span
+          data-testid="metrics-retention-readonly"
+          class="text-c-base text-[var(--hv-shell-text-strong)]"
+        >
+          {$t('metrics.retention_days', { days: String(retentionDays) })}
+        </span>
+      {/if}
       <span class="sr-only" role="status">{retentionNotice}</span>
     </div>
   {/snippet}
@@ -279,16 +303,11 @@
               role="img"
               aria-label={$t('metrics.chart_net')}
               data-testid="metrics-chart-net"
+              data-axis-max={chart.max()}
             >
               <line x1="0" y1="50" x2="100" y2="50" class="metrics-grid" />
-              <polyline
-                points={series(points, 'net_rx', Math.max(1024, Math.max(...points.map((p) => p.net_rx ?? 0))))}
-                class="metrics-line-rx"
-              />
-              <polyline
-                points={series(points, 'net_tx', Math.max(1024, Math.max(...points.map((p) => p.net_tx ?? 0))))}
-                class="metrics-line-tx"
-              />
+              <polyline points={series(points, 'net_rx', chart.max())} class="metrics-line-rx" />
+              <polyline points={series(points, 'net_tx', chart.max())} class="metrics-line-tx" />
             </svg>
             <div class="flex gap-4 mt-2 text-c-label text-[var(--hv-shell-text-2)]">
               <span class="flex items-center gap-1"><span class="metrics-dot metrics-dot-rx"></span>{$t('metrics.net_rx')}</span>
@@ -302,11 +321,12 @@
               role="img"
               aria-label={$t(chart.title)}
               data-testid={`metrics-chart-${chart.id}`}
+              data-axis-max={chart.max()}
             >
               <line x1="0" y1="25" x2="100" y2="25" class="metrics-grid" />
               <line x1="0" y1="50" x2="100" y2="50" class="metrics-grid" />
               <line x1="0" y1="75" x2="100" y2="75" class="metrics-grid" />
-              <polyline points={series(points, chart.id === 'temp' ? 'temp' : chart.id, chart.max)} class="metrics-line" />
+              <polyline points={series(points, chart.id === 'temp' ? 'temp' : chart.id, chart.max())} class="metrics-line" />
             </svg>
           {/if}
         </SectionCard>
@@ -338,7 +358,7 @@
   }
   .metrics-line-tx {
     fill: none;
-    stroke: var(--hv-success, #167A4D);
+    stroke: var(--hv-success);
     stroke-width: 1.6;
     stroke-linejoin: round;
     vector-effect: non-scaling-stroke;
@@ -350,5 +370,5 @@
     border-radius: 50%;
   }
   .metrics-dot-rx { background: var(--hv-primary); }
-  .metrics-dot-tx { background: var(--hv-success, #167A4D); }
+  .metrics-dot-tx { background: var(--hv-success); }
 </style>

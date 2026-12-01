@@ -820,6 +820,31 @@ test.describe('1 — Load and health', () => {
       'No local administrator can sign in while the directory is down',
     );
   });
+
+  test('1.6 — a failed load blocks Save instead of writing empty defaults', async ({ page }) => {
+    // The forms are always rendered, so a failed read used to leave a Save
+    // button pointing at empty defaults: one click replaced the stored
+    // directory connection with blanks. Playwright runs the most recently
+    // registered matching route first, so this override wins over `mockApi`.
+    await mockApi(page);
+    await page.route('**/api/directory', (route) =>
+      route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: false, message: 'directory store unavailable' }),
+      }),
+    );
+    await openDirectory(page);
+
+    await expect(win(page).locator('[data-testid="directory-error"]')).toContainText(
+      'directory store unavailable',
+    );
+    await expect(win(page).locator('[data-testid="directory-save-blocked"]')).toBeVisible();
+    await expect(win(page).locator('[data-testid="directory-save"]')).toBeDisabled();
+    // Only the provider that failed is blocked: the OIDC half loaded fine.
+    await win(page).locator('[data-testid="directory-tab-oidc"]').click();
+    await expect(win(page).locator('[data-testid="oidc-save"]')).toBeEnabled();
+  });
 });
 
 // ===========================================================================
@@ -899,6 +924,41 @@ test.describe('2 — Saving the connection', () => {
     await expect(win(page).locator('[data-testid="directory-server-url"]')).toHaveValue(
       'ldap://not a url',
     );
+  });
+
+  test('2.8 — a refusal is shown in the reader\'s language, not the API\'s English', async ({
+    page,
+  }) => {
+    // The API answers in English (it has no request-scoped locale); `api.ts`
+    // runs every envelope through `localizeServerMessage`, so a French UI must
+    // read the mapped sentence. Before 2026-11-22 the three provider forms
+    // printed the validator's English text verbatim.
+    //
+    // This file has its own `gotoDesktop` (no `lang` argument), so the choice
+    // is seeded the way `languageStore.savedChoice()` reads it.
+    const rec = await mockApi(page);
+    await page.addInitScript(() => {
+      try {
+        localStorage.setItem('hv-language', 'fr');
+      } catch {
+        /* storage unavailable — the assertion below surfaces it */
+      }
+    });
+    await gotoDesktop(page, tokens);
+    await dismissWhatsNew(page);
+    await page.locator('.hv-dock-item[aria-label="Applications"]').click();
+    const card = page.locator('.lp-card[data-app-id="directory"]');
+    await card.waitFor({ state: 'visible', timeout: 10_000 });
+    await card.click();
+    await page.waitForSelector('[data-testid="directory-page"]', { timeout: 15_000 });
+    await expect(win(page).locator('.hv-winhdr-title')).toHaveText('Connexion par annuaire');
+
+    rec.refuse = { status: 400, message: 'The client ID is required' };
+    await win(page).locator('[data-testid="directory-save"]').click();
+
+    const banner = win(page).locator('[data-testid="directory-error"]');
+    await expect(banner).toContainText("L'identifiant client est obligatoire");
+    await expect(banner).not.toContainText('The client ID is required');
   });
 
   test('2.4 — switching the directory type swaps the untouched defaults only', async ({ page }) => {

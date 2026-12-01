@@ -132,7 +132,7 @@
     <p data-testid="rescue-loading" class="m-0 text-c-label text-[var(--hv-shell-text-3)]">{$t('common.loading')}</p>
   {:else if configured}
     <div data-testid="rescue-verified" class="flex items-center gap-3 px-3 py-2.5 rounded-xl bg-[var(--hv-shell-border-soft)] border border-[var(--hv-shell-border)]">
-      <span class="flex-none grid place-items-center w-11 h-11 rounded-lg bg-[var(--hv-primary-light)] text-[var(--hv-primary)]">
+      <span class="flex-none grid place-items-center w-11 h-11 rounded-lg bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]">
         <IconCheck size={20} strokeWidth={2.2} />
       </span>
       <div class="flex-1 min-w-0">

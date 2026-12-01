@@ -376,10 +376,17 @@ async fn a_rescue_address_is_not_stored_until_the_code_comes_back() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body["message"]
-        .as_str()
-        .unwrap()
-        .contains("could not be sent"));
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("could not be sent"), "{message}");
+    // The transport's own sentence names a binary and a kernel errno; it must
+    // stay in the log so the person reads one actionable sentence (localised by
+    // the client), not `os error 2`.
+    assert!(!message.contains("os error"), "{message}");
+    assert!(!message.to_ascii_lowercase().contains("msmtp"), "{message}");
+    assert!(
+        message.contains("Notifications"),
+        "the sentence must point at the settings that fix it: {message}"
+    );
 
     let (_, body) = send(
         &mut r,

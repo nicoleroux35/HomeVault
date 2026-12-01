@@ -48,6 +48,20 @@ pub const ROOT_HANDLE: &str = "1:";
 /// The class unshaped traffic falls into (the HTB default class).
 pub const DEFAULT_CLASS_ID: u32 = 30;
 
+/// `ceil` of the default class, in kbit/s (1 Gbit/s).
+///
+/// The default class keeps a `rate` equal to the sum of the service limits, so
+/// the shaped budget stays what the admin asked for, but it can borrow up to
+/// this ceiling — which is what lets a packet that belongs to **no** service
+/// rule use almost the whole link. That class also carries the management
+/// traffic (SSH/SFTP, the web UI, the per-app proxy) precisely because no
+/// filter matches it: an admin who limits SMB at 2 Mbit/s must not lose their
+/// SSH session or the interface the UI is served from. With the ceiling equal
+/// to the sum, one 2000 kbit/s rule dragged an unlisted port down to 239 kB/s
+/// (measured). 1 Gbit/s covers every consumer link (2.5G and 10G included) at
+/// a speed no home NAS egress sustains; a slower wire bounds it further.
+pub const DEFAULT_CLASS_CEIL_KBPS: i64 = 1_000_000;
+
 /// The first class id handed to a limited service.
 const FIRST_SERVICE_CLASS_ID: u32 = 100;
 
@@ -294,12 +308,24 @@ pub fn build_commands(settings: &TrafficControlSettings) -> Vec<Command> {
         return Vec::new();
     }
     let mut commands = Vec::new();
-    // Replace, don't add: applying twice must not stack qdiscs.
+    // The root qdisc is DELETED then ADDED, never `replace`d.
+    //
+    // `tc qdisc replace` on an existing HTB root fails outright —
+    // `Error: Change operation not supported by specified qdisc` (verified on
+    // iproute2 6.1.0) — so a `replace` pipeline only ever worked on the very
+    // first apply. The second save therefore answered "The policy could not be
+    // applied" and kept the *previous* limits: an admin could not change a
+    // rate, add a service or pause. A delete of an absent qdisc exits non-zero
+    // (`Cannot delete qdisc with handle of zero` on a `noqueue` root); that is
+    // the desired end state, so `apply_sync` tolerates it.
+    commands.push(Command::new(&["tc", "qdisc", "del", "dev", iface, "root"]).with_sudo());
+    let limited = settings.limited_services();
+    let total: i64 = limited.iter().map(|s| s.rate_kbps).sum();
     commands.push(
         Command::new(&[
             "tc",
             "qdisc",
-            "replace",
+            "add",
             "dev",
             iface,
             "root",
@@ -307,13 +333,21 @@ pub fn build_commands(settings: &TrafficControlSettings) -> Vec<Command> {
             ROOT_HANDLE,
             "htb",
             "default",
-            "30",
+            &DEFAULT_CLASS_ID.to_string(),
         ])
         .with_sudo(),
     );
-    let limited = settings.limited_services();
-    let total: i64 = limited.iter().map(|s| s.rate_kbps).sum();
-    // The root class must be able to lend its full rate to the children.
+    // The tree is TRUNK → CHILDREN, and the trunk carries the ceiling.
+    //
+    // HTB lends tokens down a class hierarchy, not sideways: a child whose
+    // `ceil` is above its `rate` can only borrow what its *parent* has to
+    // spare. Attaching the classes to the root (`parent 1:`) and giving the
+    // trunk the sum of the limits is what turned one 2 Mbit/s SMB rule into a
+    // 2 Mbit/s cap on the whole interface — the default class and its
+    // management traffic included (measured: 239 kB/s on an unlisted port).
+    // With the trunk at `DEFAULT_CLASS_CEIL_KBPS`, the default class can
+    // borrow the whole link while a limited service stays inside its own
+    // `rate`.
     commands.push(
         Command::new(&[
             "tc",
@@ -327,15 +361,17 @@ pub fn build_commands(settings: &TrafficControlSettings) -> Vec<Command> {
             "1:1",
             "htb",
             "rate",
-            &format!("{total}kbit"),
+            &format!("{DEFAULT_CLASS_CEIL_KBPS}kbit"),
             "ceil",
-            &format!("{total}kbit"),
+            &format!("{DEFAULT_CLASS_CEIL_KBPS}kbit"),
         ])
         .with_sudo(),
     );
-    // The default class is deliberately generous: unlisted traffic, and every
-    // management port, must not be shaped by a service rule it does not belong
-    // to. It is still bounded by the parent's rate.
+    // The default class keeps a `rate` equal to the sum of the limits (the
+    // admin's shaped budget is not silently widened), and borrows up to the
+    // trunk's `ceil`. It carries unlisted traffic and, above all, the
+    // management ports (SSH/SFTP, the web UI, the per-app proxy) that no
+    // filter ever matches.
     commands.push(
         Command::new(&[
             "tc",
@@ -344,14 +380,14 @@ pub fn build_commands(settings: &TrafficControlSettings) -> Vec<Command> {
             "dev",
             iface,
             "parent",
-            "1:",
+            "1:1",
             "classid",
             &format!("1:{DEFAULT_CLASS_ID}"),
             "htb",
             "rate",
             &format!("{total}kbit"),
             "ceil",
-            &format!("{total}kbit"),
+            &format!("{DEFAULT_CLASS_CEIL_KBPS}kbit"),
         ])
         .with_sudo(),
     );
@@ -365,7 +401,7 @@ pub fn build_commands(settings: &TrafficControlSettings) -> Vec<Command> {
                 "dev",
                 iface,
                 "parent",
-                "1:",
+                "1:1",
                 "classid",
                 &format!("1:{class_id}"),
                 "htb",
@@ -480,6 +516,41 @@ fn run_command(command: &Command) -> Result<(), String> {
     }
 }
 
+/// Whether a `tc` failure is really "there is nothing to remove".
+///
+/// An interface that was never shaped has a `noqueue` root, and `tc qdisc del`
+/// answers `Cannot delete qdisc with handle of zero.` (exit 2) — the state we
+/// want is already there. `Cannot find qdisc` is the other spelling, seen when
+/// the root was removed between two commands.
+fn is_missing_qdisc_error(stderr: &str) -> bool {
+    stderr.contains("Cannot delete qdisc with handle of zero")
+        || stderr.contains("Cannot find qdisc")
+        || stderr.contains("No such file or directory")
+}
+
+/// Whether the kernel currently has HomeVault's HTB root on `interface`.
+///
+/// `tc qdisc show` is a read-only netlink dump that needs no privilege (no
+/// sudo grant), and it is the only way to answer the question the screen asks:
+/// *is traffic being shaped right now?* The policy alone cannot — an apply can
+/// have failed (an interface that disappeared), a reboot clears the queue, and
+/// an operator can remove it by hand. Reporting the intent as if it were the
+/// state is what made the status card read "shaping active" next to a red
+/// "The policy could not be applied" alert.
+pub fn queue_present(interface: &str) -> bool {
+    if !valid_interface_name(interface) {
+        return false;
+    }
+    let mut cmd = std::process::Command::new("tc");
+    cmd.args(["qdisc", "show", "dev", interface]);
+    match run_timed(&mut cmd, TC_TIMEOUT) {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).contains(&format!("htb {ROOT_HANDLE}"))
+        }
+        _ => false,
+    }
+}
+
 /// Apply the policy to the host. Blocking; call it on the blocking pool.
 ///
 /// On a host without `tc`, or with the feature off, the teardown still runs so
@@ -521,13 +592,18 @@ pub fn apply_sync(settings: &TrafficControlSettings, now: DateTime<Utc>) -> Appl
     let mut executed = Vec::new();
     for command in build_commands(settings) {
         executed.push(command.describe());
-        if let Err(e) = run_command(&command) {
-            return ApplyReport {
-                applied: false,
-                reason: Some("The policy could not be applied".to_string()),
-                commands: executed,
-                failed: Some(e),
-            };
+        match run_command(&command) {
+            Ok(()) => {}
+            // The cleanup `del` is a success when there was nothing to delete.
+            Err(e) if command.argv.iter().any(|a| a == "del") && is_missing_qdisc_error(&e) => {}
+            Err(e) => {
+                return ApplyReport {
+                    applied: false,
+                    reason: Some("The policy could not be applied".to_string()),
+                    commands: executed,
+                    failed: Some(e),
+                };
+            }
         }
     }
     ApplyReport {
@@ -837,12 +913,26 @@ mod tests {
         let settings = settings();
         let commands = build_commands(&settings);
         let rendered: Vec<String> = commands.iter().map(Command::describe).collect();
+        // The root qdisc is removed then created. It is never `replace`d: on
+        // an existing HTB root `tc qdisc replace` answers "Change operation not
+        // supported by specified qdisc" (verified on iproute2 6.1.0), so a
+        // replace pipeline could only ever shape once — every later save kept
+        // the previous limits and reported a failure.
+        assert_eq!(rendered[0], "sudo tc qdisc del dev eth0 root");
         assert_eq!(
-            rendered[0],
-            "sudo tc qdisc replace dev eth0 root handle 1: htb default 30"
+            rendered[1],
+            "sudo tc qdisc add dev eth0 root handle 1: htb default 30"
+        );
+        // Trunk at the ceiling, children below it: HTB lends down the
+        // hierarchy, never sideways from the root.
+        assert_eq!(
+            rendered[2],
+            format!(
+                "sudo tc class replace dev eth0 parent 1: classid 1:1 htb rate {DEFAULT_CLASS_CEIL_KBPS}kbit ceil {DEFAULT_CLASS_CEIL_KBPS}kbit"
+            )
         );
         assert!(rendered.contains(
-            &"sudo tc class replace dev eth0 parent 1: classid 1:100 htb rate 10000kbit ceil 10000kbit".to_string()
+            &"sudo tc class replace dev eth0 parent 1:1 classid 1:100 htb rate 10000kbit ceil 10000kbit".to_string()
         ));
         assert!(rendered.contains(
             &"sudo tc filter replace dev eth0 protocol ip parent 1: prio 1 u32 match ip sport 445 0xffff flowid 1:100".to_string()
@@ -850,6 +940,54 @@ mod tests {
         assert!(rendered.contains(
             &"sudo tc filter replace dev eth0 protocol ip parent 1: prio 1 u32 match ip sport 139 0xffff flowid 1:100".to_string()
         ));
+    }
+
+    /// The class unlisted traffic falls into must not be bounded by the sum of
+    /// the service limits. Its `rate` stays that sum (the shaped budget is the
+    /// admin's), but its `ceil` is the generous ceiling: measured on a real
+    /// interface, a single 2000 kbit/s SMB rule with a `ceil` equal to the sum
+    /// dragged an unlisted port — the path SSH and the web UI use, since no
+    /// filter matches them — down to 239 kB/s.
+    #[test]
+    fn test_default_class_ceiling_is_generous_and_covers_management_traffic() {
+        let mut s = settings();
+        s.services[0].rate_kbps = 2000;
+        let rendered: Vec<String> = build_commands(&s).iter().map(Command::describe).collect();
+        let default_class = rendered
+            .iter()
+            .find(|c| c.contains("classid 1:30"))
+            .expect("the default class is always emitted");
+        assert!(
+            default_class.contains("parent 1:1"),
+            "{default_class} must hang under the trunk, not off the root"
+        );
+        assert!(
+            default_class.contains(&format!("ceil {DEFAULT_CLASS_CEIL_KBPS}kbit")),
+            "{default_class} must carry the generous ceiling"
+        );
+        assert!(
+            default_class.contains("rate 2000kbit"),
+            "{default_class} keeps a rate equal to the sum of the limits"
+        );
+
+        // And the ceiling must stay above the sum for any rate an admin is
+        // likely to set. It cannot exceed `MAX_RATE_KBPS` by construction: at
+        // 10 Gbit/s the sum of the limits is itself the whole allowance, so
+        // there the default class is genuinely bounded — which is the honest
+        // reading of a policy that shapes every byte of the link.
+        let mut widest = settings();
+        widest.services = SERVICES
+            .iter()
+            .map(|(service, _)| ServiceRate {
+                service: (*service).to_string(),
+                rate_kbps: 50_000,
+            })
+            .collect();
+        let total: i64 = widest.limited_services().iter().map(|s| s.rate_kbps).sum();
+        assert!(
+            DEFAULT_CLASS_CEIL_KBPS > total,
+            "the default ceiling must stay above a realistic shaped budget ({total} kbit/s)"
+        );
     }
 
     #[test]
@@ -892,6 +1030,27 @@ mod tests {
     fn test_teardown_refuses_an_invalid_interface() {
         assert!(teardown_command("lo; rm -rf /").is_none());
         assert!(teardown_command("lo").is_some());
+    }
+
+    /// An interface that was never shaped has a `noqueue` root, and the
+    /// cleanup `del` at the head of the pipeline answers "Cannot delete qdisc
+    /// with handle of zero" (exit 2). Treating that as a failure made the very
+    /// first save on a fresh interface report "The policy could not be
+    /// applied" while nothing was shaped at all.
+    #[test]
+    fn test_missing_qdisc_errors_are_recognised_as_already_torn_down() {
+        assert!(is_missing_qdisc_error(
+            "`sudo tc qdisc del dev eth0 root` failed: Error: Cannot delete qdisc with handle of zero."
+        ));
+        assert!(is_missing_qdisc_error("Error: Cannot find qdisc"));
+        assert!(is_missing_qdisc_error(
+            "RTNETLINK answers: No such file or directory"
+        ));
+        // A genuine refusal must still fail the apply.
+        assert!(!is_missing_qdisc_error(
+            "Error: Change operation not supported by specified qdisc."
+        ));
+        assert!(!is_missing_qdisc_error("Operation not permitted"));
     }
 
     #[test]

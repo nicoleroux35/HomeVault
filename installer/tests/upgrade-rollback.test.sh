@@ -78,6 +78,25 @@ if [[ -f "$DATA/data/backups/pre-update.db-wal" ]]; then
 else
     bad "snapshot: WAL missing (committed transactions would be lost)"
 fi
+if compgen -G "$DATA/data/backups/pre-update.db*.tmp" >/dev/null; then
+    bad "snapshot: temporary files left behind"
+else
+    ok "snapshot: no temporary files left behind"
+fi
+
+# A power cut or a failed copy must never replace a good snapshot with a torn
+# one: the main file is renamed last, and a failure before that keeps the
+# previous set intact.
+cp() { return 1; }
+rc "snapshot: a failed copy is reported" 1 hv_snapshot_database "$DATA"
+unset -f cp
+eq "snapshot: a failed copy keeps the previous database" "schema=v1" \
+    "$(head -n 1 "$DATA/data/backups/pre-update.db")"
+if compgen -G "$DATA/data/backups/pre-update.db*.tmp" >/dev/null; then
+    bad "snapshot: a failed copy left a temporary file"
+else
+    ok "snapshot: a failed copy leaves no partial file"
+fi
 
 # --- 2. Swap the new build in --------------------------------------------
 make_binary "$WORK/v2.staged" "v2"

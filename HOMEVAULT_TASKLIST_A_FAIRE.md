@@ -891,7 +891,9 @@ Fichiers : `sqlx/migrations/079_password_policy.sql`,
 `080`, défaut 8), lue à chaque tick du collecteur (changement sans restart),
 bornée `1..=365` par `retention_secs`. Endpoints `GET /api/metrics/settings`
 (auth) et `PUT` (admin), sélecteur 8/30/90 dans l'en-tête Metrics (une valeur
-hors liste reste affichée), i18n ×4.
+hors liste reste affichée), i18n ×4. Depuis le 2026-11-28, un compte non-admin
+voit la valeur stockée en lecture seule (texte, pas de `<select>`), ce qui
+reflète le `403` du `PUT` ; l'administrateur garde le sélecteur.
 Tests : `retention_seconds_are_clamped` + `tests/metrics_integration.rs`
 (matrice auth, aller-retour, `0`/`366` refusés) + E2E 2.2.
 Fichiers : `sqlx/migrations/080_metrics_retention.sql`, `src/metrics.rs`,
@@ -1992,6 +1994,8 @@ tapée, audit. Complète les snapshots immuables.
 
 ### [~] P2-7 — Isolation d'exécution · L
 
+**Complété 2026-11-19 (observabilité).** `src/isolation.rs` expose l’UID effectif, le mode AppArmor et `NoNewPrivileges`/`ProtectSystem` ; le Security Advisor rend un constat `process-isolation` et le bundle de diagnostic l’inclut. Reste la passe terrain `aa-logprof`/enforce et l’étude d’un utilisateur par sous-système.
+
 **Décision 2026‑11‑06 : priorité.** Gain sécurité réel ; à faire avec des tests
 de non-régression car HomeVault utilise `sudo`.
 
@@ -2068,6 +2072,15 @@ publish‑then‑replace et la révocation hors ligne des deux chaînes —
 production (clés privées hors dépôt) et rejouer la matrice de signature sur un
 artefact réel.
 
+**Livré 2026‑11‑19 (génération des clés).** `scripts/generate-signing-keys.sh`
+génère les deux paires hors dépôt (refus si le chemin est dans le dépôt ou si
+une clé privée existe déjà), écrit les privées en `0600`, imprime les
+empreintes SHA‑256, et produit `catalog-key.ed25519` en base64 brut (32 octets,
+le format que `catalog_signature` attend) en plus des `.pub.pem`. `--rsa` ne
+change que la chaîne release (le catalogue est Ed25519 uniquement) ; `--dry-run`
+n'écrit rien. Vérifié : signature + vérification OpenSSL sur un manifeste
+d'exemple. **Reste** : la publication et le rejeu sur l'artefact réel.
+
 ### [~] P2-9 — Réparation / restauration bare‑metal · L
 
 **Décision 2026‑11‑06 : priorité, runbook d’abord.** Une restauration testée
@@ -2097,6 +2110,14 @@ run VM daté — `COMPARAISON_DSM_VS_HOMEVAULT.md` §19. **Reste** : le test de
 reconstruction complète sur VM (boot d'une VM jetable, installation,
 restauration DB + config + données, vérification) et, si la cible le justifie,
 une image système équivalente à `md0`.
+
+**Livré 2026‑11‑19 (drill hors ligne).** `homevault --restore-drill
+[--data-dir PATH]` exécute le même drill sur une installation fraîche sans
+session admin, ouvre la base **en lecture seule** et sort `0` seulement si le
+rapport dit `ready`. `scripts/bare-metal-restore.sh` l'enveloppe, mesure la
+durée (la case « mesuré » de la grille RTO) et imprime la checklist du
+scénario 4. Test unitaire : `test_run_offline_reads_the_database_read_only`.
+**Reste** : la VM jetable elle‑même et l'image système éventuelle.
 
 ### [x] P2-10 — Prédiction de panne disque par régression SMART · M
 

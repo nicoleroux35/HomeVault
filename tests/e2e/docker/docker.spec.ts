@@ -177,6 +177,38 @@ async function openCreateContainerModal(page: Page) {
   return modal;
 }
 
+/** Wait for the containers tab to finish its first `/docker/containers`
+ *  fetch: a real card, or the tab's own empty state.
+ *
+ *  Counting straight after the tab switch read 0 rows every time — the list
+ *  only lands once `docker ps` has answered — so the search, chip, Edit,
+ *  more-actions, logs and exec tests skipped themselves with "no containers
+ *  on this host" on a host running ten of them. `docker-empty` on this tab is
+ *  rendered only when the fetch completed with zero rows, never as a
+ *  placeholder. Returns the card count for the caller's own skip check. */
+async function settleContainers(page: Page): Promise<number> {
+  await switchTab(page, 'containers');
+  // The tab renders a skeleton until the first `docker ps` answers; only then
+  // does it show cards or the real empty state.
+  await expect(win(page).locator('[data-testid="docker-loading"]')).toHaveCount(0, { timeout: 25_000 });
+  const cards = win(page).locator('[data-testid="docker-ctr-card"]');
+  const empty = win(page).locator('[data-testid="docker-empty"]');
+  await expect
+    .poll(async () => (await cards.count()) + (await empty.count()), { timeout: 25_000 })
+    .toBeGreaterThan(0);
+  return cards.count();
+}
+
+/** Wait for the app catalog to render its first manifest card. The built-in
+ *  store always offers apps, so a card is the signal that the manifests (and
+ *  the community stores) have loaded. */
+async function settleCatalog(page: Page) {
+  await switchTab(page, 'catalog');
+  await expect(win(page).locator('[data-testid="docker-app-card"]').first()).toBeVisible({
+    timeout: 25_000,
+  });
+}
+
 let sharedCtx: APIRequestContext;
 let adminHeaders: Record<string, string>;
 let adminTokens: Tokens;
@@ -261,6 +293,33 @@ test.describe('1 — Page load', () => {
     await gotoDocker(page, adminTokens);
     await expect(win(page).locator('[data-testid="docker-nav-item"]').first()).toHaveAttribute('aria-selected', 'true');
   });
+
+  test('1.7 — the first container fetch shows a loading state, never a false "no containers"', async ({ page }) => {
+    // A slow `docker ps` used to render the empty state ("Aucun conteneur",
+    // with its Create button) over an appliance that runs a dozen containers,
+    // then flip to the real list. Holding the response proves the tab now
+    // says "loading" instead of lying, and that it settles afterwards.
+    await seedBrowser(page, adminTokens);
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    await page.route('**/api/docker/containers?stats=false', async (route) => {
+      await gate;
+      await route.continue();
+    });
+    await gotoDesktop(page, adminTokens);
+    await page.locator('.hv-dock-item[aria-label="Docker"]').click();
+    await page.waitForSelector('[data-testid="docker-page"]', { timeout: 10_000 });
+    await switchTab(page, 'containers');
+
+    await expect(win(page).locator('[data-testid="docker-loading"]')).toBeVisible({ timeout: 10_000 });
+    await expect(win(page).locator('[data-testid="docker-empty"]')).toHaveCount(0);
+
+    release();
+    await expect(win(page).locator('[data-testid="docker-loading"]')).toHaveCount(0, { timeout: 25_000 });
+    await expect(
+      win(page).locator('[data-testid="docker-ctr-card"], [data-testid="docker-empty"]').first(),
+    ).toBeVisible({ timeout: 25_000 });
+  });
 });
 
 // ===========================================================================
@@ -290,6 +349,21 @@ test.describe('2 — Form fields', () => {
     await switchTab(page, 'compose');
     await expect(win(page).locator('[data-testid="docker-code-area"]')).toBeVisible();
     await expect(win(page).locator('#composeName')).toBeVisible();
+  });
+
+  test('2.4 — the Compose tab says when there is no stack instead of showing a blank area', async ({ page }) => {
+    // The project list was guarded by `{#if projects.length}` with no `else`,
+    // so a host with no HomeVault-managed stack rendered only the deploy form:
+    // no way to tell "nothing deployed" from "the list failed to load".
+    await gotoDocker(page, adminTokens);
+    await switchTab(page, 'compose');
+    const rows = win(page).locator('[data-testid="docker-panel"] [data-testid="docker-row"]');
+    const empty = win(page).locator('[data-testid="docker-empty"]');
+    await expect
+      .poll(async () => (await rows.count()) + (await empty.count()), { timeout: 20_000 })
+      .toBeGreaterThan(0);
+    // The loading placeholder must be gone once either state is on screen.
+    await expect(win(page).locator('[data-testid="docker-loading"]')).toHaveCount(0);
   });
 });
 
@@ -377,7 +451,7 @@ test.describe('4 — All user interactions', () => {
 
   test('4.2 — the container search field filters the list', async ({ page }) => {
     await gotoDocker(page, adminTokens);
-    await switchTab(page, 'containers');
+    await settleContainers(page);
     const search = win(page).locator('[data-testid="docker-search"] input');
     if ((await search.count()) === 0) test.skip(true, 'no containers to search — search box only renders when containers exist');
     const before = await win(page).locator('[data-testid="docker-ctr-card"]').count();
@@ -390,7 +464,7 @@ test.describe('4 — All user interactions', () => {
 
   test('4.3 — the All/Active/Stopped filter chips toggle active state', async ({ page }) => {
     await gotoDocker(page, adminTokens);
-    await switchTab(page, 'containers');
+    await settleContainers(page);
     const chips = win(page).locator('[data-testid="docker-chip"]');
     if ((await chips.count()) === 0) test.skip(true, 'no filter chips visible (no containers)');
     await chips.nth(1).click();
@@ -446,9 +520,8 @@ test.describe('4 — All user interactions', () => {
 
   test('4.8 — the "Edit" button only shows on compose-managed containers and opens the compose editor', async ({ page }) => {
     await gotoDocker(page, adminTokens);
-    await switchTab(page, 'containers');
+    if ((await settleContainers(page)) === 0) test.skip(true, 'no containers on this host');
     const cards = win(page).locator('[data-testid="docker-ctr-card"]');
-    if ((await cards.count()) === 0) test.skip(true, 'no containers on this host');
 
     // The Edit button is rendered iff the card also shows a compose-project
     // meta chip — find the first such card.
@@ -737,6 +810,42 @@ test.describe('11 — Keyboard', () => {
 // 12. Console & network
 // ===========================================================================
 
+test.describe('11b — Image pull dialog', () => {
+  test('11b.1 — the Images tab opens its pull dialog and refuses a malformed reference in plain language', async ({
+    page,
+  }) => {
+    // The dialog used to be nested inside the create-network modal's `{#if}`,
+    // so the Images tab's primary action set its flag and rendered nothing:
+    // pulling an image was dead. And the refusal came back as raw Docker
+    // English (`Failed to pull image: the image reference must not contain
+    // spaces`), which a French UI must not print.
+    await gotoDocker(page, adminTokens);
+    await switchTab(page, 'images');
+    await win(page)
+      .locator('[data-testid="docker-top-btn"]')
+      .first()
+      .click();
+
+    const modal = page.locator('[data-slot="dialog-content"][role="dialog"]');
+    await expect(modal).toBeVisible({ timeout: 10_000 });
+    const name = modal.locator('#pullImageName');
+    await expect(name).toBeVisible();
+    await expect(name).toHaveAttribute('type', 'text');
+
+    // A reference the server rejects before any pull is attempted.
+    await name.fill('not a valid image!!');
+    await modal.getByRole('button', { name: /Pull|Tirer/i }).click();
+
+    const alert = win(page).locator('[role="alert"]');
+    await expect(alert).toBeVisible({ timeout: 10_000 });
+    await expect(alert).toContainText(/image/i);
+    // Never the raw daemon/validator sentence, never a raw i18n key.
+    await expect(alert).not.toContainText(/must not contain spaces/i);
+    await expect(alert).not.toContainText(/server\./);
+    await expect(modal).toHaveCount(0);
+  });
+});
+
 test.describe('12 — Console & network', () => {
   test('12.1 — no uncaught JS errors while browsing tabs', async ({ page }) => {
     const errors: string[] = [];
@@ -950,7 +1059,7 @@ test.describe('15 — Catalog phase B', () => {
     page,
   }) => {
     await gotoDocker(page, adminTokens);
-    await switchTab(page, 'catalog');
+    await settleCatalog(page);
     const jellyfin = win(page).locator('[data-testid="docker-app-card"]', { hasText: 'Jellyfin' });
     if ((await jellyfin.count()) === 0) test.skip(true, 'jellyfin not in catalog');
     const installBtn = jellyfin.getByRole('button', { name: /^Install/ });
@@ -968,9 +1077,22 @@ test.describe('15 — Catalog phase B', () => {
     await expect(modal).toHaveCount(0);
   });
 
+  test('15.7 — the catalog card describes the app in the interface language', async ({ page }) => {
+    // The server has no request-scoped locale, so every card used to show the
+    // manifest's English `description` in a French UI even though the package
+    // ships `description_fr/_de/_es`. The screen now sends its language.
+    await gotoDocker(page, adminTokens, 'fr');
+    await settleCatalog(page);
+    const card = win(page).locator('[data-testid="docker-app-card"]', { hasText: 'Jellyfin' });
+    if ((await card.count()) === 0) test.skip(true, 'jellyfin not in catalog');
+    const text = await card.first().innerText();
+    // A French description carries accents/diacritics the English one lacks.
+    expect(text).toMatch(/[àâçéèêëîïôûùüÿœ]/i);
+  });
+
   test('15.3b — the Install dialog offers a library share and a GPU opt-in', async ({ page }) => {
     await gotoDocker(page, adminTokens);
-    await switchTab(page, 'catalog');
+    await settleCatalog(page);
     const jellyfin = win(page).locator('[data-testid="docker-app-card"]', { hasText: 'Jellyfin' });
     if ((await jellyfin.count()) === 0) test.skip(true, 'jellyfin not in catalog');
     const installBtn = jellyfin.getByRole('button', { name: /^Install/ });
@@ -1212,9 +1334,8 @@ test.describe('16 — Production surface', () => {
 
   test('16.6 — the per-container "more actions" menu opens, lists its items and closes on Escape', async ({ page }) => {
     await gotoDocker(page, adminTokens);
-    await switchTab(page, 'containers');
+    if ((await settleContainers(page)) === 0) test.skip(true, 'no containers on this host');
     const cards = win(page).locator('[data-testid="docker-ctr-card"]');
-    if ((await cards.count()) === 0) test.skip(true, 'no containers on this host');
 
     const more = cards.first().locator('button[aria-haspopup="menu"]').last();
     await expect(more).toHaveAttribute('aria-expanded', 'false');
@@ -1233,14 +1354,18 @@ test.describe('16 — Production surface', () => {
 
   test('16.7 — the live logs modal streams at least one line and offers the tail controls', async ({ page }) => {
     await gotoDocker(page, adminTokens);
-    await switchTab(page, 'containers');
+    if ((await settleContainers(page)) === 0) test.skip(true, 'no containers on this host');
     const cards = win(page).locator('[data-testid="docker-ctr-card"]');
-    if ((await cards.count()) === 0) test.skip(true, 'no containers on this host');
 
     const logsBtn = cards.first().locator('[data-testid="docker-ctr-actions"] button', {
       hasText: /Logs|Journaux|Protokolle|Registros/,
     });
     if ((await logsBtn.count()) === 0) test.skip(true, 'no logs button on this host');
+    /** `/logs/stream` answers of this test's click. */
+    const streamStatuses: number[] = [];
+    page.on('response', (r) => {
+      if (r.url().includes('/logs/stream')) streamStatuses.push(r.status());
+    });
     await logsBtn.click();
 
     const modal = page.locator('[data-slot="dialog-content"][role="dialog"]');
@@ -1248,10 +1373,17 @@ test.describe('16 — Production surface', () => {
     // The tail size is a real select, the two options are checkboxes.
     await expect(modal.locator('#logTail')).toBeVisible();
     await expect(modal.locator('input[type="checkbox"]')).toHaveCount(2);
-    // The status pill resolves out of "connecting" once the ticket is redeemed.
-    await expect(modal.locator('[role="status"]')).not.toContainText(/Connecting|Connexion|Verbinden|Conectando/, {
-      timeout: 15_000,
+    // The status pill resolves out of "connecting" once the ticket is redeemed
+    // — and it must land on live/ended, never on "disconnected": the stream is
+    // an `EventSource`, so it carries its single-use ticket in the query and
+    // must not be gated on the session header (it was, and every live log
+    // silently showed "Disconnected").
+    const pill = modal.locator('[role="status"]');
+    await expect(pill).toContainText(/Live|En direct|Aktiv|En vivo|Stream ended|Flux terminé|Stream beendet|Transmisión finalizada/, {
+      timeout: 20_000,
     });
+    await expect(pill).not.toContainText(/Disconnected|Déconnecté|Getrennt|Desconectado/);
+    await expect.poll(() => streamStatuses[0], { timeout: 10_000 }).toBe(200);
     // Either a line arrived or the container legitimately has no output — but
     // the box must exist and never stay on the raw error text.
     await expect(modal.locator('[data-testid="docker-logs"]')).toBeVisible();
@@ -1259,21 +1391,50 @@ test.describe('16 — Production surface', () => {
     await expect(modal).toHaveCount(0);
   });
 
+  test('16.9 — the details dialog translates what the daemon reports', async ({ page }) => {
+    // `docker inspect` answers in its own vocabulary (`running`,
+    // `unless-stopped`, `healthy`); the dialog printed it verbatim inside a
+    // French interface.
+    await gotoDocker(page, adminTokens);
+    if ((await settleContainers(page)) === 0) test.skip(true, 'no containers on this host');
+    const card = win(page).locator('[data-testid="docker-ctr-card"]').first();
+    await card.locator('button[aria-haspopup="menu"]').last().click();
+    await win(page).locator('[role="menuitem"]', { hasText: /Details|Détails|Details/ }).first().click();
+    const modal = page.locator('[data-slot="dialog-content"][role="dialog"]');
+    await expect(modal).toBeVisible();
+    const text = await modal.innerText();
+    // The English UI keeps its own words; the point is that the raw enum and
+    // the raw policy id never appear as a value.
+    expect(text).not.toMatch(/\brunning\b(?![a-z])/);
+    expect(text).not.toMatch(/\bunless-stopped\b/);
+    await expect(modal).toContainText(/Running|En marche|Läuft|En marcha|Stopped|Arrêté|Gestoppt|Detenido|Paused|En pause/i);
+    await page.keyboard.press('Escape');
+    await expect(modal).toHaveCount(0);
+  });
+
   test('16.8 — a command can be run inside a running container', async ({ page }) => {
     await gotoDocker(page, adminTokens);
-    await switchTab(page, 'containers');
-    const cards = win(page).locator('[data-testid="docker-ctr-card"]');
-    if ((await cards.count()) === 0) test.skip(true, 'no containers on this host');
+    if ((await settleContainers(page)) === 0) test.skip(true, 'no containers on this host');
 
-    // Open the menu of the first card and pick "Run a command" if present
-    // (it is only offered for a running container).
-    const card = cards.first();
+    // The list is alphabetical, so the first card is often a *stopped* one —
+    // and "Run a command" is only offered for a running container. The card
+    // exposes the daemon's own state (`data-ctr-state`), so pick a running one
+    // instead of probing menus (a probe re-renders the list under the click).
+    const card = win(page).locator('[data-testid="docker-ctr-card"][data-ctr-state="Running"]').first();
+    if ((await card.count()) === 0) test.skip(true, 'no running container on this host');
     await card.locator('button[aria-haspopup="menu"]').last().click();
     const execItem = card.locator('[role="menuitem"]', {
       hasText: /Run a command|Exécuter une commande|Befehl ausführen|Ejecutar un comando/,
     });
-    if ((await execItem.count()) === 0) test.skip(true, 'no running container on this host');
-    await execItem.click();
+    await expect(execItem.first()).toBeVisible({ timeout: 10_000 });
+    // Keyboard activation on purpose: the menu is `position: fixed` and
+    // anchored to a trigger that sits at the far right of the card, so during
+    // the window's entrance animation the body can still be clipping it and
+    // Playwright's hit-test reports the root element instead. Enter on the
+    // focused item is the real user path (and the a11y one) and exercises the
+    // same `onclick`.
+    await execItem.first().focus();
+    await page.keyboard.press('Enter');
 
     const modal = page.locator('[data-slot="dialog-content"][role="dialog"]');
     await expect(modal).toBeVisible();
@@ -1307,6 +1468,84 @@ test.describe('16 — Production surface', () => {
 //     could have changed behaviour).
 //
 // These need no docker daemon: they watch traffic and serve stubbed answers.
+
+test.describe('18 — Compose stack lifecycle', () => {
+  /** Containers of a compose project, as the daemon reports them. */
+  async function projectContainers(stack: string): Promise<string[]> {
+    const res = await sharedCtx.get('/api/docker/containers', { headers: adminHeaders });
+    const body = await res.json().catch(() => ({}));
+    const rows: any[] = body?.data ?? [];
+    return rows
+      .filter((c) => String(c.name).startsWith(`${stack}-`))
+      .map((c) => `${c.name}:${c.state}`);
+  }
+
+  test('18.1 — Deploy starts the stack, Stop keeps its container, Restart and Delete tear it down', async ({
+    page,
+  }) => {
+    // "Arrêter" ran `docker compose down`: it removed the containers, their
+    // anonymous volumes and the network, and "Redémarrer" recreated the whole
+    // stack. Deleting a stack dropped the files while its containers kept
+    // running with nothing left to manage them.
+    // Deploy pulls an image, and both the stop and the delete wait out the
+    // container's 10 s SIGTERM grace period: the default 60 s budget cannot
+    // hold a real stack lifecycle.
+    test.setTimeout(240_000);
+    const stack = `e2estack${Date.now().toString(36)}`;
+    await gotoDocker(page, adminTokens);
+    await switchTab(page, 'compose');
+    await expect(win(page).locator('#composeName')).toBeEnabled({ timeout: 20_000 });
+    await win(page).locator('#composeName').fill(stack);
+    await win(page)
+      .locator('[data-testid="docker-code-area"]')
+      .fill(`services:\n  app:\n    image: alpine:3.20\n    command: sleep 300\n`);
+    await win(page).getByRole('button', { name: /^(Deploy|Déployer)$/ }).click();
+
+    // Deploy must actually start it (the box above promises "created and
+    // started"). A host without the image and without network cannot, and
+    // says so — that is an environment limit, not a pass.
+    const status = win(page).locator('[data-testid="docker-compose-status"]');
+    await expect(status).toContainText(/started|deployed|created|démarrée|créée/i, { timeout: 90_000 });
+    if (/did not start|n'a pas démarré|created but/i.test(await status.innerText())) {
+      test.skip(true, 'compose could not start the stack on this host (image/network)');
+    }
+
+    const row = win(page).locator('[data-testid="docker-panel"] [data-testid="docker-row"]', {
+      hasText: stack,
+    });
+    await expect(row).toBeVisible({ timeout: 30_000 });
+    await expect(row).toContainText(/Running|En marche|Läuft|En marcha/);
+    await expect.poll(() => projectContainers(stack), { timeout: 20_000 }).not.toEqual([]);
+
+    // Stop keeps the container (Exited), it does not remove it.
+    await row.getByRole('button', { name: /^(Stop|Arrêter)$/ }).click();
+    // `docker compose stop` waits out the container's 10 s SIGTERM grace
+    // period before SIGKILL, so the row legitimately stays "Running" a while.
+    await expect(row).toContainText(/Stopped|Arrêtée|Gestoppt|Detenida/, { timeout: 60_000 });
+    await expect.poll(() => projectContainers(stack), { timeout: 20_000 }).toEqual([
+      `${stack}-app-1:Exited`,
+    ]);
+
+    // Start brings the same container back.
+    await row.getByRole('button', { name: /^(Start|Démarrer)$/ }).click();
+    await expect(row).toContainText(/Running|En marche|Läuft|En marcha/, { timeout: 60_000 });
+
+    // Restart is in place: same container name, still running.
+    await row.getByRole('button', { name: /^(Restart|Redémarrer)$/ }).click();
+    await expect(row).toContainText(/Running|En marche|Läuft|En marcha/, { timeout: 60_000 });
+    await expect.poll(() => projectContainers(stack), { timeout: 20_000 }).toEqual([
+      `${stack}-app-1:Running`,
+    ]);
+
+    // Delete removes the containers *and* the project.
+    await row.getByRole('button', { name: /^(Delete|Supprimer)$/ }).click();
+    const confirm = page.locator('[data-testid="confirm-dialog-message"]');
+    await expect(confirm).toContainText(stack);
+    await page.getByRole('button', { name: /^(Confirm|Confirmer)$/ }).click();
+    await expect(row).toHaveCount(0, { timeout: 30_000 });
+    await expect.poll(() => projectContainers(stack), { timeout: 20_000 }).toEqual([]);
+  });
+});
 
 test.describe('17 — API client consolidation (ROADMAP 31.1)', () => {
   test('17.1 — every Docker request carries the session, CSRF and contract headers', async ({ page }) => {

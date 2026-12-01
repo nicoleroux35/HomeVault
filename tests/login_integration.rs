@@ -931,6 +931,19 @@ async fn test_2fa_verify_accepts_a_previous_window_code() {
     // previous 30 s window must still verify (before 2026-10-18 the login
     // check only looked forward and rejected it — a code typed at the edge
     // of a period failed the moment the window rolled).
+    //
+    // The previous window is step −1, so the request has to finish before the
+    // verification's own clock crosses into step +1 — otherwise the code
+    // legitimately sits two steps back and is refused. The password hash runs
+    // first and is deliberately slow, so on a loaded machine the last seconds
+    // of a step are a race (this test failed once during a full parallel
+    // `cargo test --tests`, and passed alone). Wait for a fresh step, then ask
+    // for the previous window's code: the assertion is untouched, only the
+    // arrangement is made deterministic.
+    let into_step = now_secs() % 30;
+    if into_step > 20 {
+        tokio::time::sleep(std::time::Duration::from_secs(30 - into_step + 1)).await;
+    }
     let code = totp_at("JBSWY3DPEHPK3PXP", now_secs().saturating_sub(30));
     let (status, body) = post_json(
         &mut app,

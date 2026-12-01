@@ -1265,6 +1265,95 @@ test.describe('7 — Notifications', () => {
     await set(page).locator('#webhookUrl').fill('https://example.com/hook');
     await expect(set(page).locator('#webhookUrl')).toHaveValue('https://example.com/hook');
   });
+
+  test('7.5 — a stored SMS channel is shown, and a save of another field keeps it', async ({
+    page,
+  }) => {
+    // The SMS channel is not part of the aggregate `GET /settings`; until
+    // 2026-11 the screen seeded it from defaults, so a configured channel read
+    // as empty AND the next save of any notification field replaced the
+    // stored endpoint/recipient with blanks (the token survived, the channel
+    // did not). This test seeds a real channel through the API, then proves
+    // both halves: it is displayed, and it survives an unrelated save.
+    const stored = {
+      enabled: true,
+      endpoint: 'https://sms.example.com/send',
+      body_template: '{"to":"%to%","text":"%text%","api":"k"}',
+      recipient: '+33612345678',
+      extra_headers: [['X-Api-Key', 'seeded']] as Array<[string, string]>,
+      token_sealed: 'seeded-token',
+    };
+    const seeded = await sharedCtx.put('/api/settings/notifications', {
+      headers: adminHeaders,
+      data: { sms: stored },
+    });
+    expect(seeded.ok(), await seeded.text()).toBeTruthy();
+
+    try {
+      await openSettings(page, admin);
+      await openCategory(page, 'notifications');
+      await expect(set(page).locator('[data-testid="sms-recipient"]')).toHaveValue(stored.recipient);
+      await expect(set(page).locator('[data-testid="sms-endpoint"]')).toHaveValue(stored.endpoint);
+      await expect(set(page).locator('[data-testid="sms-body"]')).toHaveValue(stored.body_template);
+      // The credential itself is never echoed back — only its presence is.
+      await expect(set(page).locator('[data-testid="sms-token"]')).toHaveValue('');
+
+      // Dirty the group with a field that has nothing to do with SMS, then
+      // save: the whole notifications group is PUT, SMS half included.
+      await set(page).locator('#webhookUrl').fill('https://example.com/hooks/kept');
+      await saveSettings(page);
+
+      const after = await sharedCtx.get('/api/settings/notifications', { headers: adminHeaders });
+      const body = await after.json();
+      expect(body.data.sms.recipient).toBe(stored.recipient);
+      expect(body.data.sms.endpoint).toBe(stored.endpoint);
+      expect(body.data.sms.body_template).toBe(stored.body_template);
+      expect(body.data.sms.extra_headers).toEqual(stored.extra_headers);
+      expect(body.data.sms.token_set).toBe(true);
+    } finally {
+      // Leave the instance as it was: the afterAll snapshot restore also runs,
+      // but a failed assertion above must not leave an SMS channel behind.
+      await sharedCtx
+        .put('/api/settings/notifications', {
+          headers: adminHeaders,
+          data: {
+            sms: {
+              enabled: false,
+              endpoint: '',
+              body_template: '{"to":"%to%","text":"%text%"}',
+              recipient: '',
+              extra_headers: [],
+              token_sealed: '',
+            },
+          },
+        })
+        .catch(() => {});
+    }
+  });
+
+  test('7.6 — a refused save names the reason instead of only turning the button red', async ({
+    page,
+  }) => {
+    // Until 2026-11 `saveAll()` counted the failed group and threw the server's
+    // sentence away: the button read "Not saved" and nothing anywhere said
+    // which field the server refused. The reason now reaches the notification
+    // centre, localised (`serverMessages`), next to the button that failed.
+    await openSettings(page, admin);
+    await openCategory(page, 'notifications');
+    await set(page).locator('#webhookUrl').fill('not a url');
+    await set(page).locator('[data-testid="settings-save"]').click();
+    await expect(set(page).locator('[data-testid="settings-save"]')).toHaveAttribute(
+      'data-state',
+      'error',
+      { timeout: 15_000 },
+    );
+
+    await page.locator('.hv-notif-btn').click();
+    await expect(
+      page.locator('.notifications-panel .notification-message', { hasText: /webhook/i }),
+    ).toBeVisible({ timeout: 10_000 });
+    await page.locator('.hv-notif-btn').click().catch(() => {});
+  });
 });
 
 // ===========================================================================
@@ -1642,6 +1731,40 @@ test.describe('12 — Security', () => {
 
     await expect.poll(() => payload).not.toBeNull();
     expect(payload!['expiry_days']).toBe(30);
+  });
+
+  test('12.8 — the reachability advice is translated, never the API\'s English', async ({
+    page,
+  }) => {
+    // The advisor answers English `detail`/`fix` sentences (the API has no
+    // request-scoped locale). It names each one with a stable `code` plus the
+    // values it interpolates, and the card renders the reader's language from
+    // that — a French admin used to read "HTTPS is off, so the login form
+    // travels in clear text over the network".
+    await openSettings(page, admin, 'fr');
+    // `openCategory` matches the *English* rail label; this test runs the
+    // French UI on purpose, so the rail entry is selected by its own label.
+    await set(page)
+      .locator('[data-testid="settings-nav-item"]')
+      .filter({ hasText: /Sécurité/ })
+      .first()
+      .click();
+    const list = set(page).locator('[data-testid="reachability-list"]');
+    await list.scrollIntoViewIfNeeded();
+    await expect(list).toBeVisible();
+
+    const details = await set(page)
+      .locator('[data-testid="reachability-check"] .settings-hint')
+      .allTextContents();
+    expect(details.length).toBeGreaterThan(0);
+    for (const text of details) {
+      expect(text, text).not.toMatch(/HTTPS is off|is self-signed|no dynamic DNS name/i);
+    }
+    // The first check is always TLS: on a fresh appliance it is off, and its
+    // sentence must be the French one.
+    const first = set(page).locator('[data-testid="reachability-check"]').first();
+    await expect(first).toHaveAttribute('data-check-id', 'tls.enabled');
+    await expect(first.locator('.settings-hint')).toContainText(/HTTPS (est désactivé|est actif)/);
   });
 });
 
@@ -3128,6 +3251,39 @@ test.describe('30 — Signed update', () => {
       return r.status;
     });
     expect(anonymous).toBe(401);
+  });
+
+  test('30.3 — a stored release channel survives a reload and an unrelated save', async ({
+    page,
+  }) => {
+    // `release_manifest` is not in the aggregate `GET /settings` either. The
+    // screen always PUTs the field back, so a draft seeded blank cleared a
+    // configured signed-release channel on the first update save.
+    const channel = 'https://releases.example.com/hv/manifest.json';
+    const seeded = await sharedCtx.put('/api/settings/update', {
+      headers: adminHeaders,
+      data: { release_manifest: channel },
+    });
+    expect(seeded.ok(), await seeded.text()).toBeTruthy();
+
+    try {
+      await openSettings(page, admin);
+      await openCategory(page, 'system');
+      const field = set(page).locator('[data-testid="settings-release-manifest"]');
+      await expect(field).toHaveValue(channel, { timeout: 10_000 });
+
+      // Dirty the update group through the frequency select only, then save.
+      await set(page).locator('#updateFrequency').selectOption('daily');
+      await saveSettings(page);
+
+      const after = await sharedCtx.get('/api/settings/update', { headers: adminHeaders });
+      const body = await after.json();
+      expect(body.data.release_manifest).toBe(channel);
+    } finally {
+      await sharedCtx
+        .put('/api/settings/update', { headers: adminHeaders, data: { release_manifest: '' } })
+        .catch(() => {});
+    }
   });
 });
 

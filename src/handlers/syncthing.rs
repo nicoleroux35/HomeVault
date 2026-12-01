@@ -25,6 +25,7 @@
 
 //! Syncthing integration endpoints (proxying the local REST API) — admin-only.
 
+use axum::response::IntoResponse;
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, HeaderValue},
@@ -101,7 +102,14 @@ pub struct SyncthingStatus {
 pub struct SyncthingSystemStatus {
     #[serde(alias = "myID")]
     pub my_id: String,
-    #[serde(alias = "uptimeSeconds")]
+    /// Uptime in seconds.
+    ///
+    /// The daemon's key is `uptime`, **not** `uptimeSeconds` — verified against
+    /// a real Syncthing 1.27.2 (`GET /rest/system/status` → `"uptime": 44`).
+    /// The old alias made this field always `None`, so the screen's "Uptime"
+    /// card read "N/A" for a healthy daemon. The legacy spelling stays an alias
+    /// so an older daemon still fills the card.
+    #[serde(rename = "uptime", alias = "uptimeSeconds")]
     pub uptime_seconds: Option<u64>,
     #[serde(alias = "lastSeen")]
     pub last_seen: Option<String>,
@@ -428,6 +436,18 @@ async fn syncthing_send(
 
 async fn syncthing_request(method: reqwest::Method, endpoint: &str) -> Result<String, String> {
     syncthing_send(method, endpoint, None).await
+}
+
+/// True when a Syncthing failure means "the daemon is not installed/running"
+/// rather than "this request was wrong". Those answer `503` (capability), not
+/// `200 success:false`.
+fn is_unavailable_error(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("failed to connect")
+        || m.contains("connection refused")
+        || m.contains("error sending request")
+        || m.contains("not running")
+        || m.contains("timed out")
 }
 
 async fn syncthing_get(endpoint: &str) -> Result<String, String> {
@@ -826,21 +846,24 @@ pub async fn handle_syncthing_status(
 pub async fn handle_syncthing_config(
     State(state): State<AppStateArc>,
     headers: HeaderMap,
-) -> Json<ApiResponse<SyncthingConfig>> {
+) -> axum::response::Response {
+    use crate::utils::ResponseHelper;
     if let Err(resp) = crate::handlers::admin_guard::check_admin(&state, &headers).await {
-        return Json(ApiResponse::error(&denial(resp)));
+        return Json(ApiResponse::<SyncthingConfig>::error(&denial(resp))).into_response();
     }
     let raw = match syncthing_get("system/config").await {
         Ok(r) => r,
-        Err(e) => return Json(ApiResponse::error(&e)),
+        Err(e) if is_unavailable_error(&e) => {
+            return ResponseHelper::json_unavailable(
+                "Syncthing is not installed or not running on this server".to_string(),
+            )
+        }
+        Err(e) => return ResponseHelper::json_error(e),
     };
 
     match serde_json::from_str::<SyncthingConfig>(&raw) {
-        Ok(config) => Json(ApiResponse::success(config)),
-        Err(e) => Json(ApiResponse::error(&format!(
-            "Failed to parse config: {}",
-            e
-        ))),
+        Ok(config) => ResponseHelper::json_success(config),
+        Err(e) => ResponseHelper::json_error(format!("Failed to parse config: {}", e)),
     }
 }
 
@@ -1026,10 +1049,11 @@ pub async fn folder_backlogs() -> Vec<crate::activity_poller::SyncthingFolderNee
 pub async fn handle_syncthing_restart(
     State(state): State<AppStateArc>,
     headers: HeaderMap,
-) -> Json<ApiResponse<String>> {
+) -> axum::response::Response {
+    use crate::utils::ResponseHelper;
     let admin_username = match crate::handlers::admin_guard::check_admin(&state, &headers).await {
         Ok(u) => u,
-        Err(resp) => return Json(ApiResponse::error(&denial(resp))),
+        Err(resp) => return Json(ApiResponse::<String>::error(&denial(resp))).into_response(),
     };
     match syncthing_post("system/restart").await {
         Ok(_) => {
@@ -1037,9 +1061,12 @@ pub async fn handle_syncthing_restart(
                 "Admin '{}' restarted the Syncthing daemon",
                 admin_username
             ));
-            Json(ApiResponse::success("Syncthing restarting...".to_string()))
+            ResponseHelper::json_success("Syncthing restarting...".to_string())
         }
-        Err(e) => Json(ApiResponse::error(&e)),
+        Err(e) if is_unavailable_error(&e) => ResponseHelper::json_unavailable(
+            "Syncthing is not installed or not running on this server".to_string(),
+        ),
+        Err(e) => ResponseHelper::json_error(e),
     }
 }
 
@@ -1053,10 +1080,11 @@ pub async fn handle_syncthing_pause_device(
     State(state): State<AppStateArc>,
     headers: HeaderMap,
     Json(req): Json<PauseDeviceRequest>,
-) -> Json<ApiResponse<String>> {
+) -> axum::response::Response {
+    use crate::utils::ResponseHelper;
     let admin_username = match crate::handlers::admin_guard::check_admin(&state, &headers).await {
         Ok(u) => u,
-        Err(resp) => return Json(ApiResponse::error(&denial(resp))),
+        Err(resp) => return Json(ApiResponse::<String>::error(&denial(resp))).into_response(),
     };
     let device: String = url::form_urlencoded::byte_serialize(req.device.as_bytes()).collect();
     match syncthing_post(&format!("system/pause?device={}", device)).await {
@@ -1065,9 +1093,15 @@ pub async fn handle_syncthing_pause_device(
                 "Admin '{}' paused Syncthing device '{}'",
                 admin_username, req.device
             ));
-            Json(ApiResponse::success("Device paused".to_string()))
+            ResponseHelper::json_success("Device paused".to_string())
         }
-        Err(e) => Json(ApiResponse::error(&e)),
+        // A missing daemon is a capability refusal (`503`), the same answer
+        // `scan` and `config` give — a caller must be able to tell "install
+        // Syncthing" from "this request was wrong".
+        Err(e) if is_unavailable_error(&e) => ResponseHelper::json_unavailable(
+            "Syncthing is not installed or not running on this server".to_string(),
+        ),
+        Err(e) => ResponseHelper::json_error(e),
     }
 }
 
@@ -1076,10 +1110,11 @@ pub async fn handle_syncthing_resume_device(
     State(state): State<AppStateArc>,
     headers: HeaderMap,
     Json(req): Json<PauseDeviceRequest>,
-) -> Json<ApiResponse<String>> {
+) -> axum::response::Response {
+    use crate::utils::ResponseHelper;
     let admin_username = match crate::handlers::admin_guard::check_admin(&state, &headers).await {
         Ok(u) => u,
-        Err(resp) => return Json(ApiResponse::error(&denial(resp))),
+        Err(resp) => return Json(ApiResponse::<String>::error(&denial(resp))).into_response(),
     };
     let device: String = url::form_urlencoded::byte_serialize(req.device.as_bytes()).collect();
     match syncthing_post(&format!("system/resume?device={}", device)).await {
@@ -1088,9 +1123,12 @@ pub async fn handle_syncthing_resume_device(
                 "Admin '{}' resumed Syncthing device '{}'",
                 admin_username, req.device
             ));
-            Json(ApiResponse::success("Device resumed".to_string()))
+            ResponseHelper::json_success("Device resumed".to_string())
         }
-        Err(e) => Json(ApiResponse::error(&e)),
+        Err(e) if is_unavailable_error(&e) => ResponseHelper::json_unavailable(
+            "Syncthing is not installed or not running on this server".to_string(),
+        ),
+        Err(e) => ResponseHelper::json_error(e),
     }
 }
 
@@ -1104,14 +1142,18 @@ pub async fn handle_syncthing_scan_folder(
     State(state): State<AppStateArc>,
     headers: HeaderMap,
     Json(req): Json<ScanFolderRequest>,
-) -> Json<ApiResponse<String>> {
+) -> axum::response::Response {
+    use crate::utils::ResponseHelper;
     if let Err(resp) = crate::handlers::admin_guard::check_admin(&state, &headers).await {
-        return Json(ApiResponse::error(&denial(resp)));
+        return Json(ApiResponse::<String>::error(&denial(resp))).into_response();
     }
     let folder: String = url::form_urlencoded::byte_serialize(req.folder.as_bytes()).collect();
     match syncthing_post(&format!("db/scan?folder={}", folder)).await {
-        Ok(_) => Json(ApiResponse::success("Scan triggered".to_string())),
-        Err(e) => Json(ApiResponse::error(&e)),
+        Ok(_) => ResponseHelper::json_success("Scan triggered".to_string()),
+        Err(e) if is_unavailable_error(&e) => ResponseHelper::json_unavailable(
+            "Syncthing is not installed or not running on this server".to_string(),
+        ),
+        Err(e) => ResponseHelper::json_error(e),
     }
 }
 
@@ -1830,11 +1872,28 @@ mod tests {
 
     // -- system/status parsing -----------------------------------
 
+    /// The key is `uptime`, verified against a real Syncthing 1.27.2:
+    /// `GET /rest/system/status` answers `{"myID":"…","uptime":44}`. The test
+    /// used to feed an invented `uptimeSeconds`, so the struct's wrong alias
+    /// stayed green while the screen showed "N/A" for a healthy daemon.
     #[test]
-    fn test_system_status_parses_myid_alias() {
-        let raw = r#"{"myID":"AAAA-BBBB-CCCC","uptimeSeconds":3600,"cpuPercent":0.5}"#;
+    fn test_system_status_parses_the_real_uptime_key() {
+        let raw = r#"{"myID":"AAAA-BBBB-CCCC","uptime":44,"cpuPercent":0.5}"#;
         let s: SyncthingSystemStatus = serde_json::from_str(raw).expect("must parse");
         assert_eq!(s.my_id, "AAAA-BBBB-CCCC");
+        assert_eq!(
+            s.uptime_seconds,
+            Some(44),
+            "the daemon's real key is `uptime`; a wrong alias silently blanks the Uptime card"
+        );
+        assert_eq!(s.last_seen, None);
+    }
+
+    /// The older spelling stays readable so an upgrade does not blank the card.
+    #[test]
+    fn test_system_status_still_accepts_the_legacy_uptime_key() {
+        let raw = r#"{"myID":"AAAA-BBBB-CCCC","uptimeSeconds":3600}"#;
+        let s: SyncthingSystemStatus = serde_json::from_str(raw).expect("must parse");
         assert_eq!(s.uptime_seconds, Some(3600));
     }
 
@@ -2179,5 +2238,47 @@ mod tests {
         assert_eq!(device.device_id, "AAAA");
         assert_eq!(device.name, "");
         assert!(serde_json::from_str::<CreateDeviceRequest>("{}").is_err());
+    }
+
+    /// The 503-vs-400 line is the whole point of `is_unavailable_error`: it is
+    /// what lets a caller tell "install Syncthing" from "this request was
+    /// wrong". The integration test that drove it needs a host with **no**
+    /// daemon and skips itself otherwise, so this unit test is the only
+    /// coverage that runs everywhere.
+    #[test]
+    fn test_is_unavailable_error_only_matches_a_missing_daemon() {
+        // A daemon that is not there: every shape reqwest produces for a
+        // refused/timed-out loopback connection, plus our own wrapper text.
+        for unavailable in [
+            "Failed to connect to Syncthing: error sending request for url \
+             (http://127.0.0.1:8384/rest/system/ping)",
+            "Failed to connect to Syncthing: error trying to connect: \
+             tcp connect error: Connection refused (os error 111)",
+            "Failed to connect to Syncthing: operation timed out",
+            "Syncthing is not running",
+        ] {
+            assert!(
+                is_unavailable_error(unavailable),
+                "{unavailable:?} must map to 503"
+            );
+        }
+
+        // A daemon that *is* there and refused this request: wrong API key
+        // (403), CSRF (403), unknown endpoint (404), bad body (400). Those are
+        // the caller's fault and must stay a named 400, never a 503 that tells
+        // the user to install software they already have.
+        for present in [
+            "Syncthing API error (403 Forbidden): CSRF Error",
+            "Syncthing API error (403 Forbidden): Forbidden",
+            "Syncthing API error (404 Not Found): not found",
+            "Syncthing API error (400 Bad Request): bad folder id",
+            "Failed to parse config: expected value at line 1",
+            "Failed to read response: connection reset by peer",
+        ] {
+            assert!(
+                !is_unavailable_error(present),
+                "{present:?} must map to 400, not 503"
+            );
+        }
     }
 }

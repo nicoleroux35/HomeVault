@@ -22,26 +22,41 @@ destination.
    a week sends **one increment**, not the whole dataset.
 2. **Create this run's source snapshot**, named `hv-repl-<job id>-<UTC
    timestamp>`. The job never sends a snapshot an admin made; the prefix is what
-   makes ownership unambiguous on both sides.
+   makes ownership unambiguous on both sides. ZFS snapshots the named dataset.
+   Btrfs has no dataset names: the job's source label (`hvpool`, optionally
+   `hvpool/subvolume`) is resolved to the mounted subvolume path, and
+   `btrfs subvolume snapshot -r` creates a **read-only** snapshot under
+   `<mount>/.snapshots/` because `btrfs send` refuses a read-write subvolume.
 3. **Send and receive in one pipeline**, under a twelve-hour ceiling:
 
    - ZFS local: `sudo zfs send -s [-i base] pool@snap | sudo zfs receive -s dest`
    - ZFS over SSH: the same send piped into
      `ssh -p <port> -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new <user>@<host> zfs receive -s dest`
    - Btrfs local: `sudo btrfs send [-p <parent>] <snap path> | sudo btrfs receive <dest path>`
+   - Btrfs over SSH: the same local send piped into
+     `ssh -p <port> … <user>@<host> sudo btrfs receive <dest path>`
 
-   `-s` on both ends is what makes an interrupted transfer **resumable**: the
-   partially received stream is resumed instead of restarted.
+   `-s` on both ZFS ends is what makes an interrupted transfer **resumable**:
+   the partially received stream is resumed instead of restarted. For Btrfs,
+   `-p <parent>` names the previous read-only source snapshot for an increment.
 
    A bandwidth cap inserts `pv -L <kB/s>` into the pipe. When `pv` is not
    installed the job runs uncapped and **says so** (`bandwidth_note`) instead
    of pretending the limit applied.
 
-4. **Prune the destination**, deleting only snapshots whose name carries this
+4. **Verify the exact destination snapshot** — `zfs list <dest>@<snap>` or
+   `btrfs subvolume show <dest>/<snap>`, locally or over SSH. A readable
+   destination root alone is not proof that the receive succeeded.
+5. **Prune the destination**, deleting only snapshots whose name carries this
    job's own `hv-repl-<id>-` prefix. A source snapshot is never deleted, and a
-   snapshot another job or an admin made is never touched.
-5. **Record the outcome** — `last_snapshot`, `last_status`, `last_error`,
-   `last_run_at`, `next_run_at` — so the screen and the next run agree.
+   snapshot another job or an admin made is never touched. Btrfs lists
+   **read-only subvolumes** (`-r`): a received stream is read-only but has no
+   parent, so `-s` (snapshots) never returns it and retention would never run.
+6. **Record the outcome** — `last_snapshot`, `last_status`, `last_error`,
+   `last_run_at`, `next_run_at` — so the screen and the next run agree. After a
+   failure, `next_run_at` advances by the normal interval: the 60-second
+   schedule poll must not turn a persistent failure into a retry and
+   notification storm.
 
 ## Settings and their limits
 
@@ -107,6 +122,15 @@ filesystem snapshots, the other receives `restic` repositories.
   dry-run modal, run-now's confirmation, and the delete warning. All mutations
   are mocked — no `zfs`/`btrfs` command is ever executed.
 
+### Real Btrfs verification (2026-11-25)
+
+The scheduler was exercised against two loop-backed Btrfs filesystems in the
+HomeVault `@`/`@snapshots` layout: a full receive with file-content read-back,
+an incremental `-p` receive, `keep_last=2` pruning that preserved a foreign
+read-only subvolume, and a scheduler-triggered run. The real API and desktop
+screen were used for create, preview, run, edit and delete. This complements the
+mocked E2E spec above; no ZFS host was available on that workstation.
+
 ## Btrfs over SSH and destination proof (P1-26, 2026-11-05)
 
 - **Btrfs over SSH is supported.** The send runs locally and the receive runs
@@ -118,13 +142,14 @@ filesystem snapshots, the other receives `restic` repositories.
   backoff (2 s, 4 s, 8 s). A dropped link is the common failure; a fresh
   attempt is safe because the destination snapshot is created once.
 - **Destination proof.** After the last stage, the scheduler runs
-  `destination_verify_command`: for ZFS it reads the destination dataset's
-  `checksum` property (locally or over SSH), for Btrfs it runs
-  `btrfs subvolume show` on the destination. A destination that cannot be
-  read back fails the run — the copy is not recorded as a success. This proves
-  the destination exists and is readable; it is **not** a byte-for-byte
-  comparison of the snapshot (the send stream itself is the integrity
-  guarantee, and ZFS/Btrfs checksums cover the blocks).
+  `destination_verify_command` for the **exact snapshot it just sent**: ZFS
+  lists `<dest>@<snapshot>`, Btrfs shows `<dest>/<snapshot>` (locally or over
+  SSH). A destination root that cannot be read back fails the run, and a root
+  that merely exists is no longer accepted as proof — the earlier command
+  checked the ZFS dataset's `checksum` property or the Btrfs destination root,
+  both of which can succeed even when the receive silently failed. This is
+  **not** a byte-for-byte comparison of the snapshot (the send stream itself is
+  the integrity guarantee, and ZFS/Btrfs checksums cover the blocks).
 
 ## Witness leases (P2-15, 2026-11-05)
 

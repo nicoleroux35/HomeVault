@@ -156,6 +156,75 @@ fn set_resolv_nameservers(servers: &[String], append: bool) -> Result<(), String
 }
 
 // ---------------------------------------------------------------------------
+// dhclient — a client that only daemonises *after* it succeeds
+//
+// `dhclient <iface>` stays in the foreground while it retries, configures the
+// interface, and only then re-execs itself into the background. Both of those
+// shapes broke the first implementation (found live, 2026-11-26):
+//
+//   1. Started through `run_timed`, it either never exited (no server: the
+//      deadline killed it, so no lease was ever possible) or exited while the
+//      daemon kept the inherited pipes (the drain threads never saw EOF and the
+//      call blocked for minutes — a DHCP config PUT answered *nothing at all*).
+//   2. Its exit code says nothing: 0 means "a lease was configured", and the
+//      old code treated a deadline kill as a plain failure without saying which.
+//
+// So it is started fire-and-forget with both streams detached (`spawn_detached`
+// — no pipe for the daemon to inherit) and the *result* is decided from the
+// wire: an address must appear within `DHCP_VERIFY_GRACE`, otherwise the client
+// is stopped again and the operator gets a sentence naming what to check. The
+// verification is the same shape the OpenVPN/WireGuard starts use, and it is
+// what makes "success" honest on a segment with no DHCP server.
+// ---------------------------------------------------------------------------
+
+/// Grace for the lease/address to appear after `dhclient` was started.
+const DHCP_VERIFY_GRACE: Duration = Duration::from_secs(10);
+
+/// Poll `predicate` until it holds or `grace` expires.
+fn wait_until(grace: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    loop {
+        if predicate() {
+            return true;
+        }
+        if start.elapsed() >= grace {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Start `dhclient <args>`, poll `configured` for a lease, and stop the client
+/// again when the wire never converged.
+///
+/// `failure` is the operator-facing sentence for the give-up branch, phrased
+/// per family by the caller (a v4 lease and a DHCPv6 lease are two different
+/// things to go and check).
+fn dhcp_acquire(
+    args: &[&str],
+    configured: impl FnMut() -> bool,
+    failure: &str,
+) -> Result<(), String> {
+    let mut cmd = ip_sudo("dhclient");
+    cmd.args(args);
+    let mut child = crate::utils::process::spawn_detached(&mut cmd)?;
+
+    if wait_until(DHCP_VERIFY_GRACE, configured) {
+        // `dhclient` has already forked into the background by now; the handle
+        // is the reaped parent, so a `wait` here is a no-op that keeps it from
+        // becoming a zombie.
+        let _ = child.try_wait();
+        return Ok(());
+    }
+
+    // The change did not take effect: do not leave a client retrying forever
+    // behind the operator's back (and holding the interface's config). The whole
+    // group goes, because the retrying child is a grandchild of the spawn.
+    crate::utils::process::stop_detached_tree(&mut child);
+    Err(failure.to_string())
+}
+
+// ---------------------------------------------------------------------------
 // Data structures
 // ---------------------------------------------------------------------------
 
@@ -276,6 +345,42 @@ pub fn list_interfaces() -> Vec<NetworkInterface> {
     interfaces
 }
 
+/// The interface carrying the IPv4 default route, from `/proc/net/route`.
+///
+/// It is the one a NAS's own traffic leaves through, so it is what a traffic
+/// picker should offer first. Read from procfs (no subprocess, no privilege):
+/// the row whose destination and mask are both `00000000`, lowest metric wins.
+pub fn default_route_interface() -> Option<String> {
+    let content = std::fs::read_to_string("/proc/net/route").ok()?;
+    parse_default_route_interface(&content)
+}
+
+/// Pure half of [`default_route_interface`], so the parser is testable.
+pub(crate) fn parse_default_route_interface(content: &str) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+    for line in content.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // iface destination gateway flags refcnt use metric mask ...
+        if fields.len() < 8 {
+            continue;
+        }
+        if fields[1] != "00000000" || fields[7] != "00000000" {
+            continue;
+        }
+        let up = u32::from_str_radix(fields[3], 16)
+            .map(|f| f & 0x1 == 1)
+            .unwrap_or(false);
+        if !up {
+            continue;
+        }
+        let metric = fields[6].parse::<u32>().unwrap_or(u32::MAX);
+        if best.as_ref().is_none_or(|(m, _)| metric < *m) {
+            best = Some((metric, fields[0].to_string()));
+        }
+    }
+    best.map(|(_, iface)| iface)
+}
+
 /// Get detailed information for a specific interface.
 pub fn get_interface_details(name: &str) -> NetworkInterface {
     let iface_type = detect_interface_type(name);
@@ -380,12 +485,28 @@ pub fn get_wifi_status() -> Option<WifiConnection> {
 }
 
 /// Scan for available WiFi networks.
-pub fn scan_wifi_networks() -> Vec<WifiNetwork> {
+///
+/// Also answers *why* it produced nothing, because "empty list" and "the control
+/// socket refused us" look identical in the UI and only one of them is
+/// actionable. The old version logged the `wpa_cli` refusal and then returned an
+/// empty vector, so the screen said "no network found" for a host whose Wi-Fi
+/// scan simply could not run (found live, 2026-11-26, on the unprivileged E2E
+/// instance).
+///
+/// The reason is a stable code, never a sentence: the API has no request locale,
+/// and the screen translates the code.
+pub fn scan_wifi_networks() -> (Vec<WifiNetwork>, Option<WifiScanUnavailable>) {
     let wifi_iface = match get_wifi_interface() {
         Some(iface) => iface,
         None => {
             tracing::warn!("scan_wifi_networks: no WiFi interface found");
-            return Vec::new();
+            return (
+                Vec::new(),
+                Some(WifiScanUnavailable {
+                    code: "no_interface",
+                    detail: "no wireless interface was found on this server".to_string(),
+                }),
+            );
         }
     };
 
@@ -393,19 +514,25 @@ pub fn scan_wifi_networks() -> Vec<WifiNetwork> {
     // control socket is root-owned and the homevault service is unprivileged.
     let mut scan_cmd = wpa_cli(&wifi_iface, &["scan"]);
     let scan_trigger = run_command(&mut scan_cmd, NET_PROBE_TIMEOUT);
-    if let Err(e) = &scan_trigger {
-        tracing::error!(
-            "scan_wifi_networks: failed to trigger scan on {}: {}",
-            wifi_iface,
-            e
-        );
-    } else if let Ok(out) = &scan_trigger {
-        if !out.status.success() {
+    let mut reason: Option<WifiScanUnavailable> = None;
+    match &scan_trigger {
+        Err(e) => {
+            tracing::error!(
+                "scan_wifi_networks: failed to trigger scan on {}: {}",
+                wifi_iface,
+                e
+            );
+            reason = Some(wifi_unavailable_from(e));
+        }
+        Ok(out) if !out.status.success() => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
             tracing::warn!(
                 "scan_wifi_networks: wpa_cli scan returned non-zero (stderr: {})",
-                String::from_utf8_lossy(&out.stderr)
+                stderr
             );
+            reason = Some(wifi_unavailable_from(&stderr));
         }
+        Ok(_) => {}
     }
 
     // Wait for scan results — a full scan can take 2-5 seconds; 500ms was
@@ -416,11 +543,47 @@ pub fn scan_wifi_networks() -> Vec<WifiNetwork> {
     let output = run_command(&mut results_cmd, NET_PROBE_TIMEOUT);
 
     match output {
-        Ok(out) if out.status.success() => parse_wifi_scan_results(
-            &String::from_utf8_lossy(&out.stdout),
-            get_current_wifi_ssid().as_deref(),
+        Ok(out) if out.status.success() => {
+            let networks = parse_wifi_scan_results(
+                &String::from_utf8_lossy(&out.stdout),
+                get_current_wifi_ssid().as_deref(),
+            );
+            // A successful read with no rows is a genuine "none in range".
+            (networks, None)
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            (
+                Vec::new(),
+                reason.or_else(|| Some(wifi_unavailable_from(&stderr))),
+            )
+        }
+        Err(e) => (
+            Vec::new(),
+            reason.or_else(|| Some(wifi_unavailable_from(&e))),
         ),
-        _ => Vec::new(),
+    }
+}
+
+/// Why a Wi-Fi scan could not run: a stable code for the UI plus the server's
+/// own detail for the log.
+#[derive(Debug, Clone)]
+pub struct WifiScanUnavailable {
+    pub code: &'static str,
+    pub detail: String,
+}
+
+/// Map a tool failure onto one of the stable codes, reusing the same privilege
+/// detection the rest of the app uses (`utils::process::is_privilege_failure`).
+fn wifi_unavailable_from(detail: &str) -> WifiScanUnavailable {
+    let code = if crate::utils::process::is_privilege_failure(detail) {
+        "privilege_denied"
+    } else {
+        "tool_failed"
+    };
+    WifiScanUnavailable {
+        code,
+        detail: crate::utils::process::describe_failure(detail),
     }
 }
 
@@ -601,14 +764,23 @@ pub fn apply_interface_config(name: &str, config: &InterfaceConfig) -> Result<()
     // Apply IPv4 configuration
     match config.method {
         IpMethod::Dhcp => {
-            // Use dhclient for DHCP
+            // Start from a clean slate: release any lease `dhclient` still
+            // holds (a `-r` returns once the lease is dropped), then flush the
+            // addresses the previous configuration installed.
             let _ = ip_sudo_run("dhclient", &["-r", name]);
             let _ = ip_sudo_run("ip", &["addr", "flush", "dev", name]);
-            let output = ip_sudo_run("dhclient", &[name])?;
 
-            if !output.status.success() {
-                return Err("Failed to obtain DHCP lease".to_string());
-            }
+            // The exit code only means "a lease was configured" — the lease is
+            // what the operator asked for, so the wire is the verdict.
+            dhcp_acquire(
+                &[name],
+                || read_interface_ip(name).0.is_some(),
+                &format!(
+                    "No DHCP lease arrived on {} within {} s — check the cable, the switch port and that a DHCP server is reachable on that segment.",
+                    name,
+                    DHCP_VERIFY_GRACE.as_secs()
+                ),
+            )?;
         }
         IpMethod::Static => {
             let ip = config.ip.as_deref().ok_or("IP address required")?;
@@ -697,12 +869,18 @@ fn apply_ipv6_config(
             sysctl("disable_ipv6", "0");
             sysctl("accept_ra", "2");
 
-            // Use dhclient for DHCPv6
-            let output = ip_sudo_run("dhclient", &["-6", name])?;
-
-            if !output.status.success() {
-                return Err("Failed to obtain DHCPv6 lease".to_string());
-            }
+            // Same start-then-verify shape as IPv4: the exit code only means a
+            // lease was configured, so a global IPv6 address on the wire is
+            // the verdict.
+            dhcp_acquire(
+                &["-6", name],
+                || !read_all_ipv6_addresses(name).is_empty(),
+                &format!(
+                    "No DHCPv6 lease arrived on {} within {} s — check that the router advertises DHCPv6 on that segment.",
+                    name,
+                    DHCP_VERIFY_GRACE.as_secs()
+                ),
+            )?;
         }
         Ipv6Method::Static => {
             let ipv6 = config.ipv6.as_deref().ok_or("IPv6 address required")?;
@@ -1845,6 +2023,30 @@ pub fn is_physical_nic(name: &str) -> bool {
     }
 }
 
+/// The interfaces a static route can actually leave through, for the Routes
+/// card's picker.
+///
+/// A route needs a next hop that is reachable on the link it is attached to.
+/// A Docker bridge, a `veth` pair, a dummy or `lo` has no such neighbour, so
+/// `ip route … via …` answers `Nexthop has invalid gateway` — the kernel is
+/// right, and offering it was the screen's mistake (found live, 2026-11-26).
+/// Bonds and VLAN devices *do* carry traffic and are therefore kept, which is
+/// why this is not `is_physical_nic`.
+pub fn routable_interfaces() -> Vec<String> {
+    list_interfaces()
+        .into_iter()
+        .filter(|iface| {
+            iface.name != "lo"
+                && !iface.name.starts_with("veth")
+                && !iface.name.starts_with("docker")
+                && !iface.name.starts_with("br-")
+                && !iface.name.starts_with("virbr")
+                && !iface.name.starts_with("vmnet")
+        })
+        .map(|iface| iface.name)
+        .collect()
+}
+
 /// Read the members a bond currently has, from the kernel's own view.
 fn read_bond_members(name: &str) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(format!("/sys/class/net/{}/bonding/slaves", name))
@@ -1988,6 +2190,54 @@ pub fn refuse_if_carries_session_address(
         ));
     }
     Ok(())
+}
+
+/// Refuse a configuration change that would move the address the caller's own
+/// session is talking over.
+///
+/// `refuse_if_carries_session_address` only compares interface *names*, which
+/// is the right rule for a bond/VLAN mutation (the interface always changes
+/// role) but far too blunt for a plain config change: re-applying the current
+/// configuration on the very card carrying the session is harmless and is a
+/// normal thing to do.
+///
+/// This is the narrower, address-shaped rule. It refuses **only** when the
+/// interface hosting the peer is about to lose the address the peer is using —
+/// the exact case where no verify/rollback step can report the outcome, because
+/// the reply path is gone before the answer is written. Found live on
+/// 2026-11-26: a static change to the Wi-Fi card the operator was connected
+/// through ran `netplan apply`, took the link down, rolled the wire back — and
+/// then had nowhere to send that answer. The operator's session simply dropped.
+pub fn refuse_if_moves_session_address(
+    peer: Option<std::net::IpAddr>,
+    name: &str,
+    config: &InterfaceConfig,
+) -> Result<(), String> {
+    let Some(peer) = peer else {
+        return Ok(());
+    };
+    let Some(hosting) = interface_carrying(peer) else {
+        return Ok(());
+    };
+    if hosting != name {
+        return Ok(());
+    }
+
+    // A static configuration that keeps the very address the session is using
+    // on this card does not move the reply path — re-applying it is a normal,
+    // harmless action. Anything else on this card (a different address, DHCP
+    // which may return another lease, IPv6 churn) can drop the session before
+    // the answer is written, so it is refused up front.
+    let keeps_the_same_address = config.method == IpMethod::Static
+        && config.ip.as_deref() == Some(peer.to_string().as_str());
+
+    if keeps_the_same_address {
+        return Ok(());
+    }
+    Err(format!(
+        "Refused: this session reaches the appliance through '{}' on {}, and the change would replace that address. Apply it from another interface or from the appliance's console.",
+        hosting, peer
+    ))
 }
 
 /// Create (or extend) a bond.
@@ -2552,6 +2802,17 @@ impl PublicIpCache {
     }
 }
 
+/// The public IP when it is already cached — never fetches.
+///
+/// `GET /network/summary` is polled with the rest of the screen, so it must not
+/// add a third-party HTTP request per view. The cache is filled by the
+/// dedicated `/public-ip` call (and the VPN screens' polls), which is where the
+/// deliberate outbound lookup belongs; a cold cache simply answers `None` and
+/// the next `/public-ip` call fills it.
+pub fn cached_public_ip() -> Option<Ipv4Addr> {
+    PUBLIC_IP_CACHE.get(Instant::now()).flatten()
+}
+
 /// The uncached HTTP loop: the first echo endpoint that answers with a
 /// parseable IPv4 address wins.
 async fn fetch_public_ip_from_endpoints() -> Option<Ipv4Addr> {
@@ -2994,41 +3255,141 @@ fn read_resolv_conf() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Does a DHCP lease actually exist **for this interface**?
+///
+/// The old version answered "true" as soon as any of the well-known lease
+/// files existed. `/var/lib/dhcp/dhclient.leases` is a *global* file shared by
+/// every interface, so on any host that had ever run a DHCP client every card
+/// was reported as `method: dhcp` — including one holding a static address.
+/// That is not cosmetic: `get_interface_config` is the rollback target of a
+/// configuration change, so a wrong method made the rollback restore the wrong
+/// configuration (found live, 2026-11-26: a failed DHCP apply on a static
+/// interface left the card with no address at all).
+///
+/// So the global files are now *parsed* for a lease block naming this
+/// interface, and the `ps` fallback matches the real command line
+/// (`dhclient <name>` / `dhclient -6 <name>`) instead of the literal
+/// `dhclient.*<name>` needle that could never appear in `ps` output.
 fn has_dhcp_lease(name: &str) -> bool {
     let lease_paths = [
         "/var/lib/dhcp/dhclient.leases".to_string(),
         "/var/lib/dhclient/dhclient.leases".to_string(),
         format!("/var/lib/NetworkManager/dhclient-{}.lease", name),
-        format!("/var/lib/NetworkManager/dhclient-{}.lease", name),
     ];
 
     for path in &lease_paths {
-        if std::path::Path::new(path).exists() {
-            return true;
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if lease_interfaces(&text).iter().any(|leased| leased == name) {
+                return true;
+            }
         }
     }
 
-    // Also check if dhclient is running on this interface
-    // NOTE (2026-09-05, found while adding unit test coverage): the pattern
-    // "dhclient.*{name}" below is only ever matched with plain `str::contains`,
-    // never a regex engine — a literal ".*" essentially never appears in real
-    // `ps aux` output, so this fallback branch cannot practically match
-    // anything. It only ever affects the DHCP-vs-static badge shown in the
-    // UI (informational), and the two lease-file checks above already cover
-    // the common case, so left as-is pending a real regex dependency or a
-    // proper `ps`-output split — flagging here as a known gap.
+    // `dhclient` keeps running while the lease is held, so a live client is a
+    // lease too. Matched on the real command line, not a glob.
     let mut cmd = Command::new("ps");
-    cmd.args(["aux"]);
-    let output = run_command(&mut cmd, NET_PROBE_TIMEOUT).ok();
-
-    if let Some(out) = output {
+    cmd.args(["-eo", "args"]);
+    if let Ok(out) = run_command(&mut cmd, NET_PROBE_TIMEOUT) {
         let text = String::from_utf8_lossy(&out.stdout);
-        if text.contains(&format!("dhclient.*{}", name)) {
-            return true;
-        }
+        return line_names_interface(&text, name);
     }
 
     false
+}
+
+/// The interfaces a dhclient lease file records, from its `interface "…";`
+/// blocks. Pure, so the file formats are unit-tested rather than assumed.
+fn lease_interfaces(lease_file: &str) -> Vec<String> {
+    lease_file
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let rest = line.strip_prefix("interface ")?;
+            // dhclient writes `interface "eth0";` — quoting is optional in the
+            // grammar, the trailing semicolon is not.
+            let name = rest
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .trim_matches('"')
+                .trim();
+            if name.is_empty() {
+                None
+            } else {
+                Some(name.to_string())
+            }
+        })
+        .collect()
+}
+
+/// Does any `dhclient` command line in `ps` output name `name` as its target?
+///
+/// An argv split (rather than a substring) so `dhclient hvcli0` never matches
+/// `hvcli01`, and the `-6` DHCPv6 form is covered too.
+fn line_names_interface(ps_output: &str, name: &str) -> bool {
+    ps_output.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        let Some(program) = words.next() else {
+            return false;
+        };
+        if !program.ends_with("dhclient") {
+            return false;
+        }
+        words.any(|word| word == name)
+    })
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::{lease_interfaces, line_names_interface};
+
+    #[test]
+    fn test_lease_interfaces_reads_every_interface_block() {
+        let leases = r#"
+lease {
+  interface "eth0";
+  fixed-address 192.168.1.20;
+}
+lease {
+  interface "hvcli0";
+  fixed-address 10.78.0.58;
+}
+"#;
+        assert_eq!(
+            lease_interfaces(leases),
+            vec!["eth0".to_string(), "hvcli0".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_lease_interfaces_ignores_the_comment_lines_and_is_empty_when_no_block() {
+        assert!(lease_interfaces("").is_empty());
+        assert!(lease_interfaces("# a comment\ndatabase {}\n").is_empty());
+    }
+
+    /// The bug this pins: the global `dhclient.leases` names *every* interface
+    /// that ever took a lease, so a card the file does not mention must not be
+    /// reported as DHCP. `hvcli01` proves the match is on the whole name.
+    #[test]
+    fn test_lease_interfaces_is_per_interface() {
+        let leases = "lease {\n  interface \"eth0\";\n}\n";
+        assert!(lease_interfaces(leases).contains(&"eth0".to_string()));
+        assert!(!lease_interfaces(leases).contains(&"hvcli01".to_string()));
+        assert!(!lease_interfaces(leases).contains(&"hvcli0".to_string()));
+    }
+
+    #[test]
+    fn test_line_names_interface_matches_the_real_argv_only() {
+        let ps = "/sbin/dhclient -4 hvcli0\n";
+        assert!(line_names_interface(ps, "hvcli0"));
+        // `-6` (DHCPv6) is the same client, different family.
+        assert!(line_names_interface("/sbin/dhclient -6 hvcli0\n", "hvcli0"));
+        // Never a prefix match.
+        assert!(!line_names_interface("/sbin/dhclient hvcli01\n", "hvcli0"));
+        // An unrelated process that merely mentions the name.
+        assert!(!line_names_interface("grep dhclient hvcli0\n", "hvcli0"));
+        assert!(!line_names_interface("/sbin/dhclient -4 eth0\n", "hvcli0"));
+    }
 }
 
 #[cfg(test)]
@@ -3526,6 +3887,38 @@ mod tests {
         assert!(err.contains("no IPv4 address"), "{}", err);
     }
 
+    /// `/proc/net/route` is the picker's ordering input: the interface on the
+    /// default route is the one a NAS actually sends through.
+    #[test]
+    fn test_parse_default_route_interface_picks_the_lowest_metric_default() {
+        let table =
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+wlp0s20f3\t00000000\t0180A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n\
+eno1\t00000000\t0180A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+wlp0s20f3\t0080A8C0\t00000000\t0001\t0\t0\t600\t00FEFFFF\t0\t0\t0\n";
+        // The real shape of a Docker host: one default route per uplink, plus
+        // a subnet row for each bridge (destination not 0.0.0.0, which must not
+        // be mistaken for a default route).
+        assert_eq!(
+            parse_default_route_interface(table).as_deref(),
+            Some("eno1"),
+            "the lowest-metric default route wins, and a subnet row is not one"
+        );
+
+        // A table with no default route at all, and one whose only default
+        // route is down.
+        let none =
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+wlp0s20f3\t0000A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n";
+        assert_eq!(parse_default_route_interface(none), None);
+
+        let down =
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+eno1\t00000000\t0180A8C0\t0000\t0\t0\t100\t00000000\t0\t0\t0\n";
+        assert_eq!(parse_default_route_interface(down), None);
+    }
+
     #[test]
     fn test_check_live_state_matches_missing_default_route_fails() {
         // Both v4 route outputs empty (`ip` failed) — the gateway check must
@@ -3712,6 +4105,56 @@ mod tests {
         )
         .expect_err("a missing tool is an error");
         assert!(error.contains("Failed to run"), "{error}");
+    }
+
+    // -- dhcp_acquire -------------------------------------------------------
+    //
+    // `dhclient` stays in the foreground while it retries and only daemonises
+    // once it has a lease, so neither its exit code nor a deadline tells the
+    // truth. These pin the contract the DHCP branch relies on: a lease on the
+    // wire is success, and a segment with no DHCP server ends with the client
+    // stopped and a sentence naming what to check.
+
+    #[test]
+    fn test_dhcp_acquire_succeeds_as_soon_as_the_wire_reports_a_lease() {
+        // A short-lived stand-in for `dhclient`, so this stays a pure logic
+        // test (no `sudo`, no real interface).
+        let started = Instant::now();
+        let acquired = dhcp_acquire(&["-4", "lo"], || true, "no lease was expected to be needed");
+        assert!(acquired.is_ok(), "{acquired:?}");
+        assert!(
+            started.elapsed() < DHCP_VERIFY_GRACE,
+            "a converged wire must not wait out the grace"
+        );
+    }
+
+    #[test]
+    fn test_dhcp_acquire_stops_a_client_whose_lease_never_arrives() {
+        // The failure branch has to (a) give up within the grace and (b) name
+        // the interface and the grace, so the operator knows what to check.
+        // The second half is the one the old code lost: `dhclient` never exits
+        // without a lease, so a missing verdict read as a bare deadline kill.
+        let started = Instant::now();
+        let error = dhcp_acquire(
+            &["-4", "lo"],
+            || false,
+            &format!(
+                "No DHCP lease arrived on {} within {} s",
+                "eno1",
+                DHCP_VERIFY_GRACE.as_secs()
+            ),
+        )
+        .expect_err("a wire that never converges is a failure");
+        assert!(error.contains("No DHCP lease arrived on eno1"), "{error}");
+        assert!(error.contains(&DHCP_VERIFY_GRACE.as_secs().to_string()));
+        assert!(
+            started.elapsed() >= DHCP_VERIFY_GRACE,
+            "the verdict must come from a full grace, not an early give-up"
+        );
+        assert!(
+            started.elapsed() < DHCP_VERIFY_GRACE + Duration::from_secs(5),
+            "the grace must be bounded"
+        );
     }
 
     #[test]
@@ -3956,6 +4399,64 @@ mod tests {
         // An address no local interface holds (a remote client) is fine too.
         let remote: std::net::IpAddr = "203.0.113.9".parse().unwrap();
         assert!(refuse_if_carries_session_address(Some(remote), &["eth0".to_string()]).is_ok());
+    }
+
+    // -- refuse_if_moves_session_address ------------------------------------
+    //
+    // Found live (2026-11-26): a static change on the Wi-Fi card the operator
+    // was connected through ran `netplan apply`, dropped the link, rolled the
+    // wire back — and then had nowhere to send the answer. The session dropped
+    // mid-request. The name-based rule above is the right one for a bond/VLAN
+    // (the card always changes role) but far too blunt for a plain config
+    // change: re-applying the current address must keep working.
+
+    fn static_cfg_with_ip(ip: &str) -> InterfaceConfig {
+        let mut c = cfg(IpMethod::Static);
+        c.ip = Some(ip.to_string());
+        c.netmask = Some("255.255.255.0".to_string());
+        c
+    }
+
+    #[test]
+    fn test_session_address_move_refused_when_the_change_replaces_it() {
+        let peer = interface_carrying_address_probe();
+        let Some((name, addr)) = peer else {
+            // Hosts with no routable interface cannot exercise the rule.
+            return;
+        };
+        let mut cfg = static_cfg_with_ip("10.0.0.250");
+        // A different address on the card carrying the session: refused.
+        let refused = refuse_if_moves_session_address(Some(addr), &name, &cfg);
+        assert!(refused.is_err(), "{name} carries the session address");
+        // DHCP may hand back a different lease: also refused.
+        cfg.method = IpMethod::Dhcp;
+        cfg.ip = None;
+        assert!(refuse_if_moves_session_address(Some(addr), &name, &cfg).is_err());
+    }
+
+    #[test]
+    fn test_session_address_move_allowed_when_the_address_is_kept() {
+        let Some((name, addr)) = interface_carrying_address_probe() else {
+            return;
+        };
+        // Re-applying the very address the session uses is a normal action.
+        let cfg = static_cfg_with_ip(&addr.to_string());
+        assert!(refuse_if_moves_session_address(Some(addr), &name, &cfg).is_ok());
+        // A change on a *different* card never touches the reply path.
+        let cfg = static_cfg_with_ip("10.0.0.250");
+        assert!(refuse_if_moves_session_address(Some(addr), "hv-nonexistent0", &cfg).is_ok());
+        // A peer on no local interface (a remote admin) is not blocked.
+        let remote: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+        assert!(refuse_if_moves_session_address(Some(remote), &name, &cfg).is_ok());
+    }
+
+    /// The interface and address the running host would use to answer a local
+    /// client, or `None` on a host without one (CI containers).
+    fn interface_carrying_address_probe() -> Option<(String, std::net::IpAddr)> {
+        let udp = UdpSocket::bind("0.0.0.0:0").ok()?;
+        udp.connect("192.0.2.1:9").ok()?;
+        let local = udp.local_addr().ok()?.ip();
+        interface_carrying(local).map(|name| (name, local))
     }
 
     #[test]

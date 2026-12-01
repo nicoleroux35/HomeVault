@@ -53,7 +53,9 @@
  * E2E_ADMIN_PASS).
  */
 
-import { test, expect, type Page, type APIRequestContext } from '@playwright/test';
+import { test, expect, request, type Page, type APIRequestContext } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
+import { promises as fs } from 'node:fs';
 
 const BASE = process.env.BASE_URL || 'http://localhost:8080';
 const ADMIN_USER = process.env.E2E_ADMIN_USER || 'e2eadmin';
@@ -605,6 +607,54 @@ test.describe('3 — Validation', () => {
     expect(r.success).toBe(false);
   });
 
+  test('3.3b — a folder name containing "/" is refused, not turned into a tree', async ({
+    page,
+  }) => {
+    // Found live 2026-11-22: typing "mauvais/nom" in "New folder" silently
+    // created `/…/mauvais/nom` (two levels from one dialog) because the name
+    // was joined into a path. A file manager's New folder takes a *name*.
+    await gotoExplorer(page, adminTokens);
+    await navigateTo(page, WORK);
+    const before = (await apiGet(page, adminTokens, `/api/explorer/list?path=${q(WORK)}`)).data
+      ?.entries?.length ?? 0;
+
+    await openNewFolder(page);
+    const dlg = page.locator('[data-slot="dialog-content"]');
+    await dlg.locator('[data-testid="explorer-new-folder-input"]').fill('nested/escape');
+    // The rule is stated in the dialog and the primary action is disabled.
+    await expect(dlg.locator('[data-testid="explorer-name-error"]')).toBeVisible();
+    await expect(dlg.getByRole('button', { name: /^create$|^créer$/i })).toBeDisabled();
+    // Enter cannot sneak past the disabled button either.
+    await dlg.locator('[data-testid="explorer-new-folder-input"]').press('Enter');
+    await page.waitForTimeout(500);
+
+    const after = (await apiGet(page, adminTokens, `/api/explorer/list?path=${q(WORK)}`)).data
+      ?.entries?.length ?? 0;
+    expect(after).toBe(before);
+    const nested = await apiGet(
+      page,
+      adminTokens,
+      `/api/explorer/list?path=${q(`${WORK}/nested`)}`,
+    );
+    expect(nested.success, 'no "nested" folder may be created').toBe(false);
+
+    // ".." is refused for the same reason, and a legal name still works.
+    await dlg.locator('[data-testid="explorer-new-folder-input"]').fill('..');
+    await expect(dlg.locator('[data-testid="explorer-name-error"]')).toBeVisible();
+    await dlg.locator('[data-testid="explorer-new-folder-input"]').fill(uniq('ok_'));
+    await expect(dlg.locator('[data-testid="explorer-name-error"]')).toHaveCount(0);
+    await expect(dlg.getByRole('button', { name: /^create$|^créer$/i })).toBeEnabled();
+    await dlg.getByRole('button', { name: /^create$|^créer$/i }).click();
+    await expect
+      .poll(
+        async () =>
+          (await apiGet(page, adminTokens, `/api/explorer/list?path=${q(WORK)}`)).data
+            ?.entries?.length ?? 0,
+        { timeout: 10_000 },
+      )
+      .toBe(before + 1);
+  });
+
   test('3.3 — New folder modal with a blank name creates nothing', async ({ page }) => {
     await gotoExplorer(page, adminTokens);
     await navigateTo(page, WORK);
@@ -613,11 +663,60 @@ test.describe('3 — Validation', () => {
     await openNewFolder(page);
     const dlg = page.locator('[data-slot="dialog-content"]');
     await dlg.locator('[data-testid="explorer-new-folder-input"]').fill('   ');
-    await dlg.getByRole('button', { name: /^create$|^créer$/i }).click();
+    // 2026-11-22: a blank name now disables the action instead of merely
+    // submitting a no-op — the dialog states the rule, so the stricter
+    // behaviour is what this test pins. Enter cannot sneak past it either.
+    const create = dlg.getByRole('button', { name: /^create$|^créer$/i });
+    await expect(create).toBeDisabled();
+    await dlg.locator('[data-testid="explorer-new-folder-input"]').press('Enter');
     await page.waitForTimeout(500);
+    await expect(dlg).toBeVisible();
     const after = (await apiGet(page, adminTokens, `/api/explorer/list?path=${q(WORK)}`)).data
       ?.entries?.length ?? 0;
     expect(after).toBe(before);
+  });
+
+  test('3.4 — a refused action explains itself above the open dialog, and stays closable', async ({
+    page,
+  }) => {
+    // Found live 2026-11-24: the refusal alert (ConfirmDialog) was mounted
+    // inside the PageLayout, i.e. *before* the action modals in the DOM.
+    // Every dialog shares `z-index: 50`, so the DOM order decided the paint
+    // order: the alert ended up UNDER the still-open "New folder" dialog and
+    // its "Close" button could not be clicked at all. The user was stuck
+    // between two dialogs, with the reason hidden behind the one they had
+    // just opened.
+    //
+    // The host refuses a folder creation at the filesystem root, so the
+    // refusal is real and reproducible without any privilege.
+    await gotoExplorer(page, adminTokens);
+    await openNewFolder(page);
+    const action = page.locator('[data-slot="dialog-content"]').filter({ hasText: /new folder|nouveau dossier/i });
+    await action.locator('[data-testid="explorer-new-folder-input"]').fill(uniq('refused_'));
+    await action.getByRole('button', { name: /^create$|^créer$/i }).click();
+
+    // The refusal is shown, and it is the *last* dialog in the DOM, so it is
+    // the one painted on top.
+    const alert = page.locator('[data-slot="dialog-content"]').filter({ hasText: /permission|autorisation/i });
+    await expect(alert).toBeVisible({ timeout: 10_000 });
+    const order = await page.evaluate(() => {
+      const dialogs = Array.from(document.querySelectorAll('[data-slot="dialog-content"]'));
+      const actionIdx = dialogs.findIndex((d) => /new folder|nouveau dossier/i.test(d.textContent || ''));
+      const alertIdx = dialogs.findIndex((d) => /permission|autorisation/i.test(d.textContent || ''));
+      return { actionIdx, alertIdx };
+    });
+    expect(order.alertIdx, 'the refusal alert must be painted above the action dialog').toBeGreaterThan(
+      order.actionIdx,
+    );
+
+    // And it is really reachable: the click lands on the alert's own button.
+    const close = alert.getByRole('button', { name: /close|fermer/i }).first();
+    await expect(close).toBeVisible();
+    await close.click({ timeout: 5_000 });
+    await expect(alert).toHaveCount(0, { timeout: 5_000 });
+    // The action dialog is still there — the refusal did not silently close
+    // the form the user was filling in.
+    await expect(action).toBeVisible();
   });
 });
 
@@ -1007,15 +1106,19 @@ test.describe('12 — Console & network', () => {
 
   test('12.2 — opening the app issues a bounded number of explorer API calls', async ({ page }) => {
     const calls: string[] = [];
-    page.on('request', (r) => {
+    const listener = (r: any) => {
       if (r.url().includes('/api/explorer/')) calls.push(r.url());
-    });
+    };
+    page.on('request', listener);
     await gotoExplorer(page, adminTokens);
+    // Stop listening once the window is open: the transfers/active polling
+    // adds 1 request every 5s, which would bloat the count during the await.
+    page.off('request', listener);
     // The budget is "one bounded batch per open", not "as few as possible":
     // 16 leaves exactly the historic one-request margin over the measured
     // baseline. The batch grew by one when the sidebar gained its File tags
     // list (`GET /api/explorer/tags`, one request, no per-directory refetch).
-    expect(calls.length).toBeLessThan(16);
+    expect(calls.length, `Explorer API requests during one open:\n${calls.join('\n')}`).toBeLessThan(16);
   });
 });
 
@@ -1173,15 +1276,40 @@ test.describe('14 — Edge cases', () => {
     await gotoExplorer(page, adminTokens);
     const dir = `${WORK}/${uniq('vanish_')}`;
     await apiPost(page, adminTokens, `/api/explorer/mkdir?path=${q(dir)}`);
+    const watcherReady = page.waitForResponse(
+      (response) => {
+        const url = new URL(response.url());
+        return (
+          url.pathname.endsWith('/api/explorer/watch') &&
+          url.searchParams.get('path') === dir &&
+          response.status() === 200
+        );
+      },
+      { timeout: 10_000 },
+    );
     await navigateTo(page, dir);
-    // Pull the rug: delete the directory we are viewing, then force a re-list
-    // the way the app now does it (visibilitychange -> loadDirectory).
+    // Breadcrumb navigation updates before the listing and EventSource are
+    // necessarily ready. Wait for the successful SSE response for this exact
+    // path so the delete cannot race ahead of the watcher subscription.
+    await watcherReady;
+    // Pull the rug while the directory's live watcher is attached. Do not
+    // synthesize a visibility event: the regression was that refreshCurrentDir
+    // swallowed this exact failure and left the stale listing on screen.
     await apiPost(page, adminTokens, `/api/explorer/delete?path=${q(dir)}`);
-    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-    await expect(
-      win(page).locator('[data-testid="explorer-state-error"], [data-testid="explorer-state-message"]'),
-    ).toBeVisible({ timeout: 10_000 });
-    // The window itself must still be alive (no crash / white screen).
+
+    // 2026-11-22: the error banner specifically. The old assertion accepted
+    // `explorer-state-message` too — i.e. "This folder is empty" — which is
+    // exactly what a background refresh produced when the folder vanished, so
+    // the test could never fail on the defect it was meant to catch.
+    const banner = win(page).locator('[data-testid="explorer-state-error"]');
+    await expect(banner).toBeVisible({ timeout: 15_000 });
+    // It names the reason (translated), and it is not the empty-folder text.
+    await expect(banner).toContainText(
+      /could not be opened|n'a pas pu être ouvert|konnte nicht geöffnet|no se pudo abrir|not found|introuvable|nicht gefunden|no encontrada/i,
+    );
+    await expect(win(page).locator('[data-testid="explorer-state-message"]')).toHaveCount(0);
+    // Retry is offered, and the window is still alive (no crash / white screen).
+    await expect(banner.getByRole('button', { name: /retry|réessayer|erneut|reintentar/i })).toBeVisible();
     await expect(win(page)).toBeVisible();
   });
 });
@@ -1331,6 +1459,56 @@ test.describe('15 — Explorer extras', () => {
     await expect(editor).toBeVisible({ timeout: 10_000 });
     await expect(editor).toHaveValue(body);
     await expect(modal.getByRole('button', { name: /^save$|^enregistrer$/i })).toBeVisible();
+  });
+
+  test('15.1b — the Permissions dialog offers the file\'s real octal mode', async ({ page }) => {
+    // Found live 2026-11-22: the dialog rebuilt the mode from the list's
+    // owner-triad summary, so a 0664 file was pre-filled as "006" — and
+    // applying it would have removed the owner's own read/write.
+    await openWork(page);
+    const name = uniq('perm_') + '.txt';
+    expect((await apiUpload(page, adminTokens, WORK, name, 'x')).success).toBe(true);
+    // The listing was loaded before the upload (which went through the API):
+    // force a refresh, or the row simply is not there yet.
+    await revalidateListing(page);
+    const target = `${WORK}/${name}`;
+    const before = await apiGet(
+      page,
+      adminTokens,
+      `/api/explorer/permissions?path=${q(target)}`,
+    );
+    expect(before.success).toBe(true);
+    // Whatever the umask produced, the dialog must show *that* mode.
+    expect(typeof before.data?.mode).toBe('string');
+    expect(before.data.mode).toMatch(/^[0-7]{3}$/);
+
+    const row = page
+      .locator('[data-testid="explorer-file-row"]')
+      .filter({ hasText: name })
+      .first();
+    await expect(row).toBeVisible({ timeout: 15_000 });
+    await row.locator('[data-testid="explorer-row-permissions"]').click();
+    const dlg = page.locator('[data-slot="dialog-content"]');
+    const input = dlg.locator('[data-testid="explorer-chmod-input"]');
+    await expect(input).toHaveValue(before.data.mode, { timeout: 10_000 });
+    await expect(dlg.locator('[data-testid="explorer-chmod-error"]')).toHaveCount(0);
+
+    // Apply 600 and prove it landed, then restore the original mode.
+    await input.fill('600');
+    await dlg.getByRole('button', { name: /^apply|^appliquer/i }).click();
+    await expect
+      .poll(
+        async () =>
+          (await apiGet(page, adminTokens, `/api/explorer/permissions?path=${q(target)}`)).data
+            ?.mode,
+        { timeout: 10_000 },
+      )
+      .toBe('600');
+    await apiPost(
+      page,
+      adminTokens,
+      `/api/explorer/permissions?path=${q(target)}&mode=${before.data.mode}`,
+    );
   });
 
   test('15.2 — POST /api/explorer/save writes the file and rejects an oversized payload', async ({ page }) => {
@@ -1959,15 +2137,31 @@ test.describe('17 — Instant copy (reflink)', () => {
       await expect(modal.locator('[data-testid="explorer-instant-copy-mounts"]')).toBeVisible();
 
       // Choosing "always make a full copy" persists it on the server.
-      await modal.locator('[data-testid="explorer-instant-copy-off"]').check({ force: true });
+      const off = modal.locator('[data-testid="explorer-instant-copy-off"]');
+      await expect(off).toBeEnabled();
+      await off.check({ force: true });
       await expect
         .poll(async () => (await apiGet(page, adminTokens, '/api/explorer/instant-copy')).data?.mode, {
           timeout: 10_000,
         })
         .toBe('off');
+      // Success feedback is non-blocking: a toast is visible and the policy
+      // panel remains the only dialog, so the user can immediately compare
+      // the other choice without dismissing a modal first.
+      await expect(
+        page.locator('[data-sonner-toast]').filter({
+          hasText: /copy setting saved|réglage de copie enregistré|kopiereinstellung gespeichert|ajuste de copia guardado/i,
+        }),
+      ).toBeVisible();
+      await expect(page.locator('[data-slot="dialog-content"]')).toHaveCount(1);
 
-      // And switching back to auto persists that too.
-      await modal.locator('[data-testid="explorer-instant-copy-auto"]').check({ force: true });
+      // And switching back to auto persists that too. `saveInstantCopy()`
+      // disables the radio group while the PUT is in flight; the API can
+      // already answer `off` before Svelte has cleared `instantCopySaving`,
+      // so wait for the control itself rather than racing its re-enable.
+      const auto = modal.locator('[data-testid="explorer-instant-copy-auto"]');
+      await expect(auto).toBeEnabled();
+      await auto.check({ force: true });
       await expect
         .poll(async () => (await apiGet(page, adminTokens, '/api/explorer/instant-copy')).data?.mode, {
           timeout: 10_000,
@@ -2251,11 +2445,15 @@ test.describe('18 — Transfers', () => {
 // ===========================================================================
 // 19 — Network locations (CIFS/NFS remote mounts)
 //
-// The panel is admin-only and the server refuses `mount` without cifs-utils /
-// nfs-common, so the suite never creates a location and never mounts: it
-// opens the dialog, proves the refusal is shown verbatim, and closes it. A
-// host without either helper shows the reason instead of an Add button, and
-// the tests skip cleanly.
+// The panel is admin-only. Creating, mounting and unmounting a location are
+// driven for real here (name validation, the dialog, the API), and a create
+// that cannot connect must still be *saved* with the tool's own error kept in
+// `last_error` — a user configures a NAS that is currently off and connects it
+// later. `19.6` exercises a real mount round trip when the operator points the
+// suite at a share (`HV_E2E_NFS_SERVER` + `HV_E2E_NFS_EXPORT`, or the CIFS
+// pair); without one it skips, because a CI runner has no second NAS.
+// Nothing is ever left mounted: every created location is deleted in a
+// `finally`, and deleting one unmounts it.
 // ===========================================================================
 
 test.describe('19 — Network locations (CIFS/NFS)', () => {
@@ -2332,5 +2530,295 @@ test.describe('19 — Network locations (CIFS/NFS)', () => {
       expect(typeof mount.has_credentials).toBe('boolean');
       expect(String(mount.target)).toContain('/mnt/homevault-remote/');
     }
+  });
+
+  test('19.4 — a location that cannot connect is still saved with the reason kept', async ({ page }) => {
+    await gotoExplorer(page, adminTokens);
+    const panel = win(page).locator('[data-testid="remote-mount-panel"]');
+    await expect(panel).toBeVisible({ timeout: 10_000 });
+    if ((await panel.locator('[data-testid="remote-mount-unavailable"]').count()) > 0) {
+      test.skip(true, 'no mount.cifs / mount.nfs on this host');
+    }
+    const name = `off-${uniq('nas')}`.slice(0, 32).replace(/[^a-z0-9-]/g, '-');
+    let created = false;
+    try {
+      // RFC 5737 TEST-NET-1 (192.0.2.0/24) is guaranteed unroutable, so this
+      // never reaches a real host; `soft` keeps the attempt bounded.
+      const res = await apiPost(page, adminTokens, '/api/remote-mounts', {
+        name,
+        kind: 'nfs',
+        server: '192.0.2.222',
+        source: '/export/void',
+        options: ['soft', 'timeo=30', 'retrans=1'],
+        read_only: true,
+        enabled: false,
+        mount_now: true,
+      });
+      // Save-without-connect semantics: the definition is persisted even when
+      // the connection attempt fails, and the failure is attached to it.
+      const list = await apiGet(page, adminTokens, '/api/remote-mounts');
+      const row = (list.data?.mounts ?? []).find((m: any) => m.name === name);
+      expect(row, `the location was not saved: ${JSON.stringify(list.data)}`).toBeTruthy();
+      created = true;
+      expect(row.mounted).toBe(false);
+      if (res.success === false) {
+        // A failed connect can surface either on the create call (error
+        // message) or in `last_error` on the saved row; both are acceptable,
+        // what matters is that nothing was silently dropped.
+        expect(String(res.message).length).toBeGreaterThan(0);
+      } else {
+        expect(String(row.last_error || '').length).toBeGreaterThan(0);
+      }
+    } finally {
+      if (created) {
+        await apiDelete(page, adminTokens, `/api/remote-mounts/${name}`);
+      }
+    }
+    // Gone after the delete: the panel has no stale entry.
+    const after = await apiGet(page, adminTokens, '/api/remote-mounts');
+    expect((after.data?.mounts ?? []).some((m: any) => m.name === name)).toBe(false);
+  });
+
+  test('19.5 — a mounted location appears in the sidebar as a network root', async ({ page }) => {
+    await gotoExplorer(page, adminTokens);
+    const panel = win(page).locator('[data-testid="remote-mount-panel"]');
+    await expect(panel).toBeVisible({ timeout: 10_000 });
+    if ((await panel.locator('[data-testid="remote-mount-unavailable"]').count()) > 0) {
+      test.skip(true, 'no mount.cifs / mount.nfs on this host');
+    }
+    const server = process.env.HV_E2E_NFS_SERVER;
+    const exportPath = process.env.HV_E2E_NFS_EXPORT;
+    if (!server || !exportPath) {
+      test.skip(true, 'set HV_E2E_NFS_SERVER + HV_E2E_NFS_EXPORT to run the real round trip');
+    }
+    const name = `nfs-${uniq('rt')}`.slice(0, 32).replace(/[^a-z0-9-]/g, '-');
+    try {
+      const created = await apiPost(page, adminTokens, '/api/remote-mounts', {
+        name,
+        kind: 'nfs',
+        server,
+        source: exportPath,
+        read_only: true,
+        enabled: true,
+        mount_now: true,
+      });
+      expect(created.success, `mount refused: ${created.message}`).toBe(true);
+      expect(created.data?.mounted).toBe(true);
+      const target = String(created.data?.target || '');
+      expect(target).toBe(`/mnt/homevault-remote/${name}`);
+
+      // It is a network root in the sidebar, and it browses through the API.
+      const roots = await apiGet(page, adminTokens, '/api/explorer/roots');
+      const root = (roots.data ?? []).find((r: any) => r.path === target);
+      expect(root, `not listed as a sidebar root: ${JSON.stringify(roots.data)}`).toBeTruthy();
+      expect(root.kind).toBe('network');
+      const listing = await apiGet(page, adminTokens, `/api/explorer/list?path=${q(target)}`);
+      expect(listing.success, `listing refused: ${listing.message}`).toBe(true);
+
+      // The panel shows it connected.
+      await panel.locator('[data-testid="remote-mount-refresh"]').click();
+      await expect(panel.locator(`[data-testid="remote-mount-state-${name}"]`)).toBeVisible({
+        timeout: 10_000,
+      });
+
+      // Disconnect, then reconnect: both are the same idempotent endpoints.
+      const down = await apiPost(page, adminTokens, `/api/remote-mounts/${name}/unmount`);
+      expect(down.success, `unmount refused: ${down.message}`).toBe(true);
+      const afterDown = await apiGet(page, adminTokens, '/api/explorer/roots');
+      expect((afterDown.data ?? []).some((r: any) => r.path === target)).toBe(false);
+      const up = await apiPost(page, adminTokens, `/api/remote-mounts/${name}/mount`);
+      expect(up.success, `mount refused: ${up.message}`).toBe(true);
+    } finally {
+      // Deleting unmounts first, then forgets the location.
+      await apiDelete(page, adminTokens, `/api/remote-mounts/${name}`);
+    }
+  });
+});
+
+// ===========================================================================
+// 20 — Disc images (read-only ISO/IMG mounting)
+//
+// The panel is in the Explorer sidebar and mounting is admin-only. The server
+// needs `losetup`/`mount`; when they are absent it answers `503` and the panel
+// says so instead of offering a button that always fails. This suite drives
+// the panel for real with a genuine ISO9660 image built by `genisoimage` in
+// `beforeAll` (the suite skips when the tool is absent), mounts it through the
+// same endpoint the button calls, proves the mounted folder is browsable
+// through the Explorer itself, and unmounts it — the round trip the Rust unit
+// tests deliberately cannot cover because they refuse to leave a loop device
+// attached.
+// ===========================================================================
+
+let discRoot = '';
+let discImage = '';
+
+test.describe('20 — Disc images (ISO/IMG)', () => {
+  test.beforeAll(async () => {
+    // The image has to live inside a real sidebar root (the mount endpoint is
+    // bounded to the same roots the sidebar shows) and be writable by the test
+    // process. Discover one exactly like the tag suite does; `HV_E2E_ISO_ROOT`
+    // is the operator override for a host whose roots are all root-owned.
+    const ctx = await request.newContext({ baseURL: BASE });
+    try {
+      const rootsRes = await ctx.get('/api/explorer/roots', {
+        headers: { 'x-session-token': adminTokens.token },
+      });
+      const roots: string[] = ((await rootsRes.json())?.data ?? [])
+        .map((root: any) => String(root.path || ''))
+        .filter(Boolean);
+      const candidates = process.env.HV_E2E_ISO_ROOT ? [process.env.HV_E2E_ISO_ROOT] : roots;
+      for (const root of candidates) {
+        const candidate = `${root}/hv-e2e-iso-${Date.now().toString(36)}`;
+        // Create it with this process's own credentials: the API's mkdir runs
+        // as the service account (root), which would leave a root-owned 0755
+        // directory the test process cannot write the fixture into.
+        try {
+          await fs.mkdir(`${candidate}/src`, { recursive: true });
+          await fs.writeFile(`${candidate}/src/hello.txt`, 'hello from the disc\n');
+        } catch {
+          continue;
+        }
+        discRoot = candidate;
+        break;
+      }
+      if (!discRoot) return;
+      discImage = `${discRoot}/e2e-disc.iso`;
+      try {
+        execFileSync('genisoimage', ['-quiet', '-o', discImage, `${discRoot}/src`], {
+          stdio: 'ignore',
+        });
+      } catch {
+        discRoot = '';
+        discImage = '';
+      }
+    } finally {
+      await ctx.dispose();
+    }
+  });
+
+  test.afterAll(async () => {
+    // Never leave a loop device behind, whatever the test did.
+    if (!discImage) return;
+    try {
+      const list = await fetch(`${BASE}/api/explorer/iso`, {
+        headers: { 'x-session-token': adminTokens.token },
+      }).then((r) => r.json());
+      for (const m of list?.data?.mounts ?? []) {
+        if (m.image_path === discImage) {
+          await fetch(`${BASE}/api/explorer/iso/${encodeURIComponent(m.id)}`, {
+            method: 'DELETE',
+            headers: { 'x-session-token': adminTokens.token, 'x-csrf-token': adminTokens.csrf },
+          });
+        }
+      }
+    } catch {
+      /* best effort */
+    }
+    await fs.rm(`${discRoot}/src`, { recursive: true, force: true }).catch(() => undefined);
+    await fs.rm(discImage, { force: true }).catch(() => undefined);
+  });
+
+  test('20.1 — the panel is in the sidebar and reports the disc-image capability', async ({ page }) => {
+    await gotoExplorer(page, adminTokens);
+    const panel = win(page).locator('[data-testid="iso-panel"]');
+    await expect(panel).toBeVisible({ timeout: 10_000 });
+    // Available on this host (losetup/mount ship with util-linux) or, when it
+    // is not, a sentence naming the missing tools — never a dead button.
+    await expect
+      .poll(
+        async () =>
+          (await panel
+            .locator('[data-testid="iso-unavailable"], [data-testid="iso-mount"], [data-testid="iso-none"], [data-testid="iso-list"]')
+            .count()) > 0,
+        { timeout: 10_000 },
+      )
+      .toBe(true);
+  });
+
+  test('20.2 — mounting a real image makes it browsable, then unmounting removes it', async ({ page }) => {
+    await gotoExplorer(page, adminTokens);
+    const panel = win(page).locator('[data-testid="iso-panel"]');
+    await expect(panel).toBeVisible({ timeout: 10_000 });
+    if ((await panel.locator('[data-testid="iso-unavailable"]').count()) > 0) {
+      test.skip(true, 'losetup/mount are not installed on this host');
+    }
+    if (!discImage) test.skip(true, 'no writable sidebar root / genisoimage unavailable');
+
+    // Mount it through the same endpoint the button calls.
+    const mounted = await apiPost(page, adminTokens, '/api/explorer/iso', { path: discImage });
+    expect(mounted.success, `mount refused: ${mounted.message}`).toBe(true);
+    const mountPoint = String(mounted.data?.mount_point || '');
+    expect(mountPoint).toContain('/iso/');
+    const mountId = String(mounted.data?.id || '');
+    expect(mountId).not.toBe('');
+
+    try {
+      // It is browsable through the Explorer itself, not just the OS.
+      const listing = await apiGet(page, adminTokens, `/api/explorer/list?path=${q(mountPoint)}`);
+      expect(listing.success, `listing refused: ${listing.message}`).toBe(true);
+      const names = (listing.data?.entries ?? []).map((e: any) => e.name);
+      expect(names).toContain('hello.txt');
+
+      // The sidebar panel lists it, and its row points at the image we mounted.
+      await panel.locator('[data-testid="iso-refresh"]').click();
+      await expect(panel.locator('[data-testid="iso-list"]')).toBeVisible({ timeout: 10_000 });
+      const devices = await page.evaluate(async (token) => {
+        const r = await fetch('/api/explorer/iso', { headers: { 'x-session-token': token } });
+        const b = await r.json();
+        return (b?.data?.mounts ?? []) as Array<{ id: string; mount_point: string; image_path: string }>;
+      }, adminTokens.token);
+      const row = devices.find((m) => m.id === mountId);
+      expect(row, `mounted image missing from the list: ${JSON.stringify(devices)}`).toBeTruthy();
+      expect(String(row!.image_path)).toBe(discImage);
+    } finally {
+      const unmounted = await apiDelete(page, adminTokens, `/api/explorer/iso/${encodeURIComponent(mountId)}`);
+      expect(unmounted.success, `unmount refused: ${unmounted.message}`).toBe(true);
+    }
+
+    // Gone: no longer listed, and the mount point no longer browses.
+    const after = await apiGet(page, adminTokens, '/api/explorer/iso');
+    expect((after.data?.mounts ?? []).some((m: any) => m.id === mountId)).toBe(false);
+    const gone = await apiGet(page, adminTokens, `/api/explorer/list?path=${q(mountPoint)}`);
+    expect(gone.success).toBe(false);
+  });
+
+  test('20.3 — a non-image file is refused with the accepted set named', async ({ page }) => {
+    await gotoExplorer(page, adminTokens);
+    if ((await win(page).locator('[data-testid="iso-unavailable"]').count()) > 0) {
+      test.skip(true, 'losetup/mount are not installed on this host');
+    }
+    if (!discRoot) test.skip(true, 'no writable sidebar root for the fixture');
+    // A `.zip` is not a disc image: the refusal names what is accepted. It is
+    // created inside a real sidebar root so the extension check is what
+    // refuses it, not the root-boundary check.
+    const zip = `${discRoot}/not-a-disc.zip`;
+    await fs.writeFile(zip, 'not an iso').catch(() => undefined);
+    const res = await apiPost(page, adminTokens, '/api/explorer/iso', { path: zip });
+    expect(res.success).toBe(false);
+    expect(String(res.message)).toMatch(/\.iso/);
+    expect(String(res.message)).toMatch(/\.img/);
+    await fs.rm(zip, { force: true }).catch(() => undefined);
+  });
+
+  test('20.4 — a non-admin session cannot mount or unmount', async ({ page }) => {
+    await gotoDesktop(page, plainUser);
+    const res = await page.evaluate(
+      async ({ token, csrf }) => {
+        const mount = await fetch('/api/explorer/iso', {
+          method: 'POST',
+          headers: { 'x-session-token': token, 'x-csrf-token': csrf, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: '/tmp/x.iso' }),
+        });
+        const del = await fetch('/api/explorer/iso/anything', {
+          method: 'DELETE',
+          headers: { 'x-session-token': token, 'x-csrf-token': csrf },
+        });
+        return { mount: mount.status, del: del.status };
+      },
+      { token: plainUser.token, csrf: plainUser.csrf },
+    );
+    // A member token is a valid session but not an admin: 403 on both.
+    expect([403, 401]).toContain(res.mount);
+    expect([403, 401]).toContain(res.del);
   });
 });

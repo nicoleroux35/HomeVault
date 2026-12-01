@@ -247,6 +247,88 @@ test.describe('1 — Page load', () => {
     expect(box!.width).toBeGreaterThan(30);
     expect(box!.height).toBeGreaterThan(30);
   });
+
+  test('1.5 — brand header uses the standard title/subtitle roles and spacing tokens', async ({
+    page,
+  }) => {
+    await gotoLogin(page);
+    if ((await detectState(page)) !== 'login') return;
+
+    const m = await page.evaluate(() => {
+      const logo = document.querySelector('[data-testid="login-icon-box"]') as HTMLElement;
+      const title = document.querySelector('[data-testid="login-brand-title"]') as HTMLElement;
+      const subtitle = document.querySelector('[data-testid="login-secure-signin"]') as HTMLElement;
+      const header = title.parentElement as HTMLElement;
+      const headerStyle = getComputedStyle(header);
+      return {
+        subtitleTag: subtitle.tagName,
+        paddingX: parseFloat(headerStyle.paddingLeft),
+        paddingTop: parseFloat(headerStyle.paddingTop),
+        logoGap: parseFloat(getComputedStyle(logo).marginBottom),
+        titleSize: parseFloat(getComputedStyle(title).fontSize),
+        subtitleSize: parseFloat(getComputedStyle(subtitle).fontSize),
+        pairGap: parseFloat(getComputedStyle(subtitle).marginTop),
+        headerBorderBottom: parseFloat(headerStyle.borderBottomWidth),
+        subtitleTransform: getComputedStyle(subtitle).textTransform,
+        logoBottom: logo.getBoundingClientRect().bottom,
+        titleTop: title.getBoundingClientRect().top,
+        titleBottom: title.getBoundingClientRect().bottom,
+        subtitleTop: subtitle.getBoundingClientRect().top,
+      };
+    });
+
+    // One scale, not ad-hoc values: card padding 32px (--hv-card-padding),
+    // logo → title 16px (--hv-space-4), title → subtitle 4px (--hv-space-1).
+    expect(m.subtitleTag).toBe('P');
+    expect(m.paddingX).toBe(32);
+    expect(m.paddingTop).toBe(32);
+    expect(m.logoGap).toBe(16);
+    expect(m.titleSize).toBe(22); // text-t-title-1
+    expect(m.subtitleSize).toBe(13); // text-t-body
+    expect(m.pairGap).toBe(4);
+    expect(m.subtitleTransform).toBe('none'); // sentence case, not an eyebrow
+    // The card is one box: the header is separated from the form by padding
+    // alone, with no hairline rule under the brand (2026-11-27).
+    expect(m.headerBorderBottom, 'no hairline under the brand header').toBe(0);
+    expect(m.titleTop - m.logoBottom).toBeCloseTo(16, 0);
+    expect(m.subtitleTop - m.titleBottom).toBeCloseTo(4, 0);
+  });
+
+  test('1.6 — gateway clock and date use the appliance type voice', async ({ page }) => {
+    await gotoLogin(page);
+    if ((await detectState(page)) !== 'login') return;
+
+    const m = await page.evaluate(() => {
+      const clock = document.querySelector('.text-t-clock') as HTMLElement;
+      const date = clock.nextElementSibling as HTMLElement;
+      const cs = getComputedStyle(clock);
+      const ds = getComputedStyle(date);
+      return {
+        family: cs.fontFamily.toLowerCase(),
+        weight: cs.fontWeight,
+        tracking: parseFloat(cs.letterSpacing) / parseFloat(cs.fontSize),
+        numeric: cs.fontVariantNumeric,
+        dateSize: parseFloat(ds.fontSize),
+        dateTransform: ds.textTransform,
+        dateGap: parseFloat(ds.marginTop),
+        cardTop: document.querySelector('[data-testid="login-container"]')!.getBoundingClientRect().top,
+        dateBottom: date.getBoundingClientRect().bottom,
+      };
+    });
+
+    // Same voice as the desktop topbar clock: mono, tabular, semibold, tight.
+    expect(m.family).toContain('mono');
+    expect(m.weight).toBe('600');
+    expect(m.tracking).toBeCloseTo(-0.02, 3);
+    expect(m.numeric).toContain('tabular-nums');
+    // Date is a sentence-case callout on the standard 4px rhythm, not an
+    // uppercase eyebrow with an off-scale 0.12em tracking.
+    expect(m.dateSize).toBe(12);
+    expect(m.dateTransform).toBe('none');
+    expect(m.dateGap).toBe(4);
+    // The taller clock must not tuck the date under the card.
+    expect(m.cardTop - m.dateBottom).toBeGreaterThanOrEqual(4);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -456,55 +538,131 @@ test.describe('4 — Password toggle', () => {
 // ---------------------------------------------------------------------------
 
 test.describe('5 — Remember me', () => {
-  // The "remember me" control is the shared <Toggle> → a `role="switch"`
-  // button inside `[data-testid="login-remember"]`. Playwright has no
-  // checkbox semantics for it, so tests click the switch and read its
-  // `aria-checked` / `data-state`.
-  const rememberSwitch = (page: Page) => page.locator('[data-testid="login-remember"] [role="switch"]');
+  // The "remember me" control is the shared checkbox primitive → a real
+  // `role="checkbox"` button inside a `<label>` (44px hit area). Tests click
+  // the box and read its `aria-checked` state.
+  const rememberCheckbox = (page: Page) =>
+    page.locator('[data-testid="login-remember"] [role="checkbox"]');
 
   async function isChecked(page: Page): Promise<boolean> {
-    return (await rememberSwitch(page).getAttribute('aria-checked')) === 'true';
+    return (await rememberCheckbox(page).getAttribute('aria-checked')) === 'true';
   }
 
-  test('5.1 — switch is present, starts unchecked', async ({ page }) => {
+  test('5.1 — checkbox is present, starts unchecked', async ({ page }) => {
     await gotoLogin(page);
     if ((await detectState(page)) !== 'login') return;
 
-    const sw = rememberSwitch(page);
-    await expect(sw).toBeVisible();
+    const box = rememberCheckbox(page);
+    await expect(box).toBeVisible();
     expect(await isChecked(page)).toBe(false);
   });
 
-  test('5.2 — switch toggles on and off', async ({ page }) => {
+  test('5.2 — checkbox toggles on and off', async ({ page }) => {
     await gotoLogin(page);
     if ((await detectState(page)) !== 'login') return;
 
-    const sw = rememberSwitch(page);
-    await sw.click();
+    const box = rememberCheckbox(page);
+    await box.click();
     expect(await isChecked(page)).toBe(true);
-    await sw.click();
+    await box.click();
     expect(await isChecked(page)).toBe(false);
   });
 
-  test('5.3 — switch has a visible accessible label', async ({ page }) => {
+  test('5.3 — checkbox has a visible accessible label', async ({ page }) => {
     await gotoLogin(page);
     if ((await detectState(page)) !== 'login') return;
 
-    const sw = rememberSwitch(page);
-    await expect(sw).toBeVisible();
-    const label = await sw.getAttribute('aria-label');
-    expect(label && label.trim().length > 0).toBe(true);
+    const box = rememberCheckbox(page);
+    await expect(box).toBeVisible();
+    expect(await box.getAttribute('aria-label')).toBeTruthy();
   });
 
-  test('5.4 — clicking the switch toggles it', async ({ page }) => {
+  test('5.4 — clicking the label toggles the checkbox', async ({ page }) => {
     await gotoLogin(page);
     if ((await detectState(page)) !== 'login') return;
 
-    const sw = rememberSwitch(page);
-    await sw.click();
+    // The whole `<label>` is the 44px hit target, not just the 16px box.
+    await page.locator('[data-testid="login-remember"]').click();
     expect(await isChecked(page)).toBe(true);
-    await sw.click();
+    await page.locator('[data-testid="login-remember"]').click();
     expect(await isChecked(page)).toBe(false);
+  });
+
+  test('5.5 — checking plays the design-system confirmation gesture', async ({ page }) => {
+    await gotoLogin(page);
+    if ((await detectState(page)) !== 'login') return;
+
+    const box = rememberCheckbox(page);
+    // The gesture is driven by the checked state (so every checkbox in the
+    // product behaves the same) and is only ever transform/opacity/box-shadow.
+    await box.click();
+
+    const anim = await box.evaluate(async (el) => {
+      // Let both keyframe animations land before reading their resting state:
+      // fill-mode `both` keeps the current value, so the halo must be gone and
+      // the tick at scale(1)/opacity(1) once they finish.
+      const anims = el.getAnimations({ subtree: true });
+      await Promise.all(anims.map((a) => a.finished.catch(() => {})));
+      const mark = el.querySelector('[data-slot="checkbox-indicator"] svg') as SVGElement | null;
+      const b = getComputedStyle(el);
+      const m = mark ? getComputedStyle(mark) : null;
+      return {
+        state: el.getAttribute('data-state'),
+        animCount: anims.length,
+        boxAnim: b.animationName,
+        // Computed durations are in seconds ("0.2s").
+        boxDuration: parseFloat(b.animationDuration),
+        boxShadow: b.boxShadow,
+        boxTransition: b.transitionProperty,
+        markAnim: m?.animationName ?? null,
+        markDuration: m ? parseFloat(m.animationDuration) : null,
+        markFill: m?.animationFillMode ?? null,
+        markOpacity: m ? parseFloat(m.opacity) : null,
+        markTransform: m?.transform ?? null,
+      };
+    });
+
+    // The tick springs into place and stays (fill-mode both: no flicker back
+    // to the start keyframe), inside a box that breathes one brand halo.
+    expect(anim.state).toBe('checked');
+    expect(anim.animCount, 'box + tick both animate').toBe(2);
+    expect(anim.markAnim, 'tick animation').toBe('hv-check-mark');
+    expect(anim.markDuration, 'tick follows --hv-transition-base').toBeCloseTo(0.2, 3);
+    expect(anim.markFill, 'tick keeps its resting size').toBe('both');
+    expect(anim.markOpacity, 'tick is fully painted').toBe(1);
+    expect(anim.markTransform, 'tick rests at scale 1').toBe('matrix(1, 0, 0, 1, 0, 0)');
+    expect(anim.boxAnim, 'box halo animation').toBe('hv-check-ring');
+    expect(anim.boxDuration, 'halo follows --hv-transition-base').toBeCloseTo(0.2, 3);
+    expect(anim.boxShadow, 'halo clears once it has breathed out').toContain('rgba(0, 0, 0, 0)');
+    // Colours ease together instead of snapping, still on the fast stop.
+    expect(anim.boxTransition).toContain('background-color');
+    expect(anim.boxTransition).toContain('border-color');
+  });
+
+  test('5.6 — the gesture respects prefers-reduced-motion', async ({ browser }) => {
+    const context = await browser.newContext({ reducedMotion: 'reduce' });
+    const page = await context.newPage();
+    try {
+      await page.goto('/');
+      await page.waitForSelector('#username', { timeout: 20_000 });
+      const box = page.locator('[data-testid="login-remember"] [role="checkbox"]');
+      await box.click();
+      const d = await box.evaluate((el) => {
+        const mark = el.querySelector('[data-slot="checkbox-indicator"] svg') as SVGElement | null;
+        return {
+          box: parseFloat(getComputedStyle(el).animationDuration),
+          mark: mark ? parseFloat(getComputedStyle(mark).animationDuration) : null,
+          transition: parseFloat(getComputedStyle(el).transitionDuration),
+        };
+      });
+      // base.css zeroes every duration under the media query — the state
+      // change still happens, it just lands instantly.
+      expect(d.box).toBeLessThan(0.01);
+      expect(d.mark).toBeLessThan(0.01);
+      expect(d.transition).toBeLessThan(0.01);
+    } finally {
+      await context.close();
+    }
   });
 });
 
@@ -993,7 +1151,7 @@ test.describe('12 — Responsive', () => {
       // All critical fields visible.
       await expect(page.locator('#username')).toBeVisible();
       await expect(page.locator('#password')).toBeVisible();
-      await expect(page.locator('[data-testid="login-remember"] [role="switch"]')).toBeVisible();
+      await expect(page.locator('[data-testid="login-remember"] [role="checkbox"]')).toBeVisible();
     });
   }
 
@@ -1045,11 +1203,10 @@ test.describe('13 — Accessibility', () => {
         await expect(label).toBeVisible();
       }
     }
-    // The "remember me" control is a switch with an accessible name.
-    const sw = page.locator('[data-testid="login-remember"] [role="switch"]');
-    if (await sw.isVisible().catch(() => false)) {
-      const name = await sw.getAttribute('aria-label');
-      expect(name && name.trim().length > 0).toBe(true);
+    // The "remember me" control is a checkbox with an accessible name.
+    const box = page.locator('[data-testid="login-remember"] [role="checkbox"]');
+    if (await box.isVisible().catch(() => false)) {
+      expect(await box.getAttribute('aria-label')).toBeTruthy();
     }
   });
 
@@ -1739,7 +1896,7 @@ test.describe('20 — i18n', () => {
     );
     await expect(page.locator('button[type="submit"]')).toContainText('Se connecter');
     await expect(
-      page.locator('[data-testid="login-remember"] [role="switch"]'),
+      page.locator('[data-testid="login-remember"] [role="checkbox"]'),
     ).toHaveAttribute('aria-label', 'Se souvenir de moi');
   });
 
@@ -2179,7 +2336,14 @@ test.describe('26 — Plain-HTTP warning', () => {
       const page = await ctx.newPage();
       const port = new URL(baseURL || 'http://127.0.0.1:8080').port || '8080';
       await page.goto(`http://homevault.test:${port}/login`);
-      if (!(await page.locator('#username').isVisible().catch(() => false))) {
+      // The SPA hydrates after the static shell, so the reachability probe has
+      // to wait for the form: an instant isVisible() sample skips every run.
+      const formReady = await page
+        .locator('#username')
+        .waitFor({ state: 'visible', timeout: 10_000 })
+        .then(() => true)
+        .catch(() => false);
+      if (!formReady) {
         test.skip(true, 'homevault.test is not reachable in this environment');
       }
 
@@ -2298,5 +2462,26 @@ test.describe('27 — Passkey sign-in', () => {
     await page.goto('/login');
     await page.waitForSelector('#username', { timeout: 15_000 });
     expect(page.url()).not.toMatch(/passkey|credential|challenge/);
+  });
+
+  test('27.6 — the passkey option spans the same width as the sign-in button', async ({
+    page,
+  }) => {
+    await gotoLogin(page);
+    if ((await detectState(page)) !== 'login') return;
+    const passkey = page.locator('[data-testid="login-passkey"]');
+    if ((await passkey.count()) === 0) {
+      // No WebAuthn in this browser — 27.2 covers that path; nothing to compare.
+      expect(page.locator('button[type="submit"]').first()).toBeVisible();
+      return;
+    }
+    const primary = await page.locator('button[type="submit"]').first().boundingBox();
+    const secondary = await passkey.boundingBox();
+    expect(primary).not.toBeNull();
+    expect(secondary).not.toBeNull();
+    expect(Math.round(secondary!.width), 'same full width as the primary CTA').toBe(
+      Math.round(primary!.width),
+    );
+    expect(Math.abs(secondary!.x - primary!.x), 'left edges aligned').toBeLessThanOrEqual(1);
   });
 });

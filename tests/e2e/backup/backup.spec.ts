@@ -47,6 +47,9 @@
  */
 
 import { test, expect, type Page, type APIRequestContext } from '@playwright/test';
+import { rm, mkdir, readFile, writeFile, chmod } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { join } from 'node:path';
 
 const BASE = process.env.BASE_URL || 'http://localhost:8080';
 const ADMIN_USER = process.env.E2E_ADMIN_USER || 'e2eadmin';
@@ -71,6 +74,73 @@ async function apiLogin(
   const res = await ctx.post('/api/auth/login', { data: { username, password } });
   const body = await res.json().catch(() => ({}));
   return { token: body?.data?.token || '', csrf: body?.data?.csrf_token || '' };
+}
+
+/**
+ * Remove a throwaway directory this suite created, whatever user the server
+ * runs as.
+ *
+ * In CI the scratch server runs as the same user as Playwright, so `rm` is
+ * enough. A real instance runs as the unprivileged `homevault` service
+ * account (the production posture the installer sets up), and the restic
+ * repository it initialises inside `/tmp/hv-backup-e2e-*` is then
+ * `homevault:homevault 0700` — a plain `rm` fails with EACCES and turns a
+ * correct product into a red test. `sudo -n` is only tried when the plain
+ * removal is refused, so the CI path never shells out.
+ */
+async function removeDir(dir: string): Promise<void> {
+  try {
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+    return;
+  } catch {
+    /* fall through to the privileged path */
+  }
+  await new Promise<void>((resolve) => {
+    // `-n`: never prompt; a host without the grant leaves the directory
+    // behind and the next run's unique stamp keeps that harmless.
+    const child = spawn('sudo', ['-n', 'rm', '-rf', '--', dir], { stdio: 'ignore' });
+    child.on('error', () => resolve());
+    child.on('close', () => resolve());
+  });
+}
+
+/**
+ * Read a file a **restore** produced on the host.
+ *
+ * A real instance restores through the unprivileged `homevault` service
+ * account, so every file it writes belongs to that account. The suite
+ * pre-creates its restore target itself (see `prepareRestoreTarget`), which
+ * leaves the restored tree traversable and readable by Playwright — exactly
+ * what a plain `rm`/`readFile` expects in CI.
+ *
+ * The three outcomes stay distinct on purpose: `absent` is the only one the
+ * exclusion assertion may accept, so an unreadable file can never be mistaken
+ * for "the pattern excluded it".
+ */
+type HostFile = { state: 'ok'; text: string } | { state: 'absent' } | { state: 'denied' };
+
+async function readHostFile(file: string): Promise<HostFile> {
+  try {
+    return { state: 'ok', text: await readFile(file, 'utf8') };
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    return { state: code === 'ENOENT' ? 'absent' : 'denied' };
+  }
+}
+
+/**
+ * Create the directory a restore writes into, writable by the server account.
+ *
+ * `restic restore --target` runs as the server (the unprivileged `homevault`
+ * account on a real install) and creates a missing target with the server's
+ * own 0700 mode, which no other user may traverse — so the restored file could
+ * not be read back by the test. Creating it first, world-writable, lets the
+ * server restore normally (it keeps writing as itself) while leaving the
+ * restored tree readable. The snapshot's own file modes still apply inside.
+ */
+async function prepareRestoreTarget(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true });
+  await chmod(dir, 0o777);
 }
 
 async function getHeapMB(page: Page): Promise<number> {
@@ -170,6 +240,20 @@ async function api(
   );
 }
 
+
+/**
+ * Open a repository from the list.
+ *
+ * The card root is a wrapper: the clickable area is the `<button>` inside it,
+ * because the Delete action is a sibling (a `role="button"` container with a
+ * nested `<button>` is a `nested-interactive` axe violation). Clicking the card
+ * itself still works — it lands on the child button — but going through the
+ * button keeps the intent explicit.
+ */
+async function openRepoCard(card: import('@playwright/test').Locator) {
+  await card.getByRole('button').first().click();
+}
+
 let adminTokens: Tokens;
 
 test.beforeAll(async ({ playwright }) => {
@@ -235,7 +319,7 @@ test.describe('2 — Repos view', () => {
     if (!(await resticAvailable(page))) test.skip(true, 'restic not installed');
     const cards = win(page).locator('[data-testid="restic-repo-card"]');
     if ((await cards.count()) === 0) test.skip(true, 'no repository configured');
-    await cards.first().click();
+    await openRepoCard(cards.first());
     const browse = win(page).locator('[data-testid="restic-mount-browse"]');
     const mounted = win(page).locator('[data-testid="restic-mount-point"]');
     const missing = win(page).locator('[data-testid="restic-fuse-missing"]');
@@ -390,7 +474,7 @@ test.describe('4 — Security', () => {
     expect(r.http).toBe(401);
   });
 
-  test('4.3 — include_password=true requires admin (credential leak gate)', async ({ playwright }) => {
+  test('4.3 — repository passwords stay redacted for every session', async ({ playwright }) => {
     const ctx = await newCtx(playwright);
     const adminHeaders = { 'x-session-token': adminTokens.token, 'x-csrf-token': adminTokens.csrf };
     const uname = `bkviewer${Date.now().toString(36)}`;
@@ -421,7 +505,9 @@ test.describe('4 — Security', () => {
       const leak = await ctx.get('/api/restic/repos?include_password=true', {
         headers: { 'x-session-token': token },
       });
-      expect(leak.status()).toBe(403);
+      expect(leak.status()).toBe(200);
+      const leakBody = await leak.json().catch(() => ({}));
+      for (const repo of leakBody.data ?? []) expect(repo.password).toBe('********');
     } finally {
       await ctx.delete(`/api/users/${uname}`, { headers: adminHeaders }).catch(() => {});
       await ctx.dispose();
@@ -562,13 +648,24 @@ test.describe('13 — Real backup lifecycle', () => {
     throw new Error('the backup job did not finish in time');
   }
 
+  async function waitForProgress(page: Page, jobId: string, timeoutMs = 90_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const status = await api(page, adminTokens, 'GET', `/api/progress/${encodeURIComponent(jobId)}/status`);
+      if (status.http === 200 && ['completed', 'failed', 'cancelled'].includes(status.data?.state)) {
+        return status.data;
+      }
+      await page.waitForTimeout(250);
+    }
+    throw new Error(`progress job ${jobId} did not finish in time`);
+  }
+
   test('13.1 — create repo → run a real backup → see the snapshot → delete', async ({ page }) => {
     await gotoBackup(page, adminTokens);
     if (!(await resticAvailable(page))) test.skip(true, 'restic not installed');
 
     const stamp = Date.now().toString(36);
     const repoDir = `/tmp/hv-backup-e2e-${stamp}`;
-    const srcDir = `/tmp/hv-backup-e2e-${stamp}-src`;
     let repoId: string | null = null;
 
     // restic needs the source dir to exist; the server process can read /tmp.
@@ -583,9 +680,7 @@ test.describe('13 — Real backup lifecycle', () => {
       password: 'e2e-backup-pass-123',
       source_paths: ['/etc/hostname'],
     });
-    if (!created.success) {
-      test.skip(true, `repo create failed: ${created.message}`);
-    }
+    expect(created.success, `repo create failed: ${created.message}`).toBe(true);
     repoId = created.data?.repo?.id ?? created.data?.id ?? null;
     expect(repoId).toBeTruthy();
 
@@ -622,6 +717,7 @@ test.describe('13 — Real backup lifecycle', () => {
         const del = await api(page, adminTokens, 'DELETE', `/api/restic/repos/${repoId}`);
         expect([200, 400]).toContain(del.http);
       }
+      await removeDir(repoDir);
     }
   });
 
@@ -630,13 +726,14 @@ test.describe('13 — Real backup lifecycle', () => {
     if (!(await resticAvailable(page))) test.skip(true, 'restic not installed');
 
     const stamp = Date.now().toString(36);
+    const repoDir = `/tmp/hv-backup-e2e-sch-${stamp}`;
     const created = await api(page, adminTokens, 'POST', '/api/restic/repos', {
       name: `e2e-sch-${stamp}`,
-      repository: `/tmp/hv-backup-e2e-sch-${stamp}`,
+      repository: repoDir,
       password: 'e2e-backup-pass-123',
       source_paths: ['/etc/hostname'],
     });
-    if (!created.success) test.skip(true, `repo create failed: ${created.message}`);
+    expect(created.success, `repo create failed: ${created.message}`).toBe(true);
     const repoId = created.data?.repo?.id ?? created.data?.id;
 
     try {
@@ -654,6 +751,7 @@ test.describe('13 — Real backup lifecycle', () => {
       expect(new Date(nextRun).getUTCDay()).toBe(1);
     } finally {
       if (repoId) await api(page, adminTokens, 'DELETE', `/api/restic/repos/${repoId}`);
+      await removeDir(repoDir);
     }
   });
 
@@ -662,13 +760,14 @@ test.describe('13 — Real backup lifecycle', () => {
     if (!(await resticAvailable(page))) test.skip(true, 'restic not installed');
 
     const stamp = Date.now().toString(36);
+    const repoDir = `/tmp/hv-backup-e2e-chk-${stamp}`;
     const created = await api(page, adminTokens, 'POST', '/api/restic/repos', {
       name: `e2e-chk-${stamp}`,
-      repository: `/tmp/hv-backup-e2e-chk-${stamp}`,
+      repository: repoDir,
       password: 'e2e-backup-pass-123',
       source_paths: ['/etc/hostname'],
     });
-    if (!created.success) test.skip(true, `repo create failed: ${created.message}`);
+    expect(created.success, `repo create failed: ${created.message}`).toBe(true);
     const repoId = created.data?.repo?.id ?? created.data?.id;
 
     try {
@@ -684,8 +783,356 @@ test.describe('13 — Real backup lifecycle', () => {
       // assertion is the regression guard for the check verdict.
       expect(check.data?.check?.healthy, JSON.stringify(check.data)).toBe(true);
       expect(check.data?.check?.errors ?? []).toEqual([]);
+
+      // The verdict is recorded on the repository (FIAB-14). A manual check
+      // used to leave the columns null, so the card kept reading "Never
+      // checked" after a successful verification.
+      const reread = await api(page, adminTokens, 'GET', `/api/restic/repos/${repoId}`);
+      expect(reread.data?.last_check_ok).toBe(true);
+      expect(reread.data?.last_check_at).toBeTruthy();
+
+      // The window was opened before this repository existed, so its list is
+      // stale: reopen it the way a person does and pick the new card.
+      await gotoBackup(page, adminTokens);
+      const card = win(page).locator('[data-testid="restic-repo-card"]', { hasText: `e2e-chk-${stamp}` });
+      await openRepoCard(card);
+      await win(page).getByRole('button', { name: /verify integrity|vérifier l'intégrité|integrität prüfen|verificar integridad/i }).click();
+      await expect(win(page).locator('[data-testid="restic-check-result"]')).toContainText(
+        /healthy|sain|fehlerfrei|buen estado/i,
+      );
+      // runCheck reloads the rows: the card now carries the recorded verdict.
+      await expect(card.locator('[data-testid="restic-last-check"]')).toContainText(
+        /verified|vérifié|geprüft|verificado/i,
+      );
     } finally {
       if (repoId) await api(page, adminTokens, 'DELETE', `/api/restic/repos/${repoId}`);
+      await removeDir(repoDir);
+    }
+  });
+
+  test('13.4 — a mounted repository still accepts a real backup', async ({ page }) => {
+    await gotoBackup(page, adminTokens);
+    if (!(await resticAvailable(page))) test.skip(true, 'restic not installed');
+    const fuseAvailable = await page.evaluate(async () => {
+      const response = await fetch('/api/restic/available', {
+        headers: { 'x-session-token': localStorage.getItem('session-token') || '' },
+      });
+      const body = await response.json().catch(() => ({}));
+      return body?.data?.fuse_available === true;
+    });
+    if (!fuseAvailable) test.skip(true, 'FUSE is not available');
+
+    const stamp = Date.now().toString(36);
+    const repoDir = `/tmp/hv-backup-e2e-mount-${stamp}`;
+    let repoId: string | null = null;
+    let mountId: string | null = null;
+    try {
+      const created = await api(page, adminTokens, 'POST', '/api/restic/repos', {
+        name: `e2e-mount-${stamp}`,
+        repository: repoDir,
+        password: 'e2e-backup-pass-123',
+        source_paths: ['/etc/hostname'],
+      });
+      expect(created.success, `repo create failed: ${created.message}`).toBe(true);
+      repoId = created.data?.repo?.id ?? created.data?.id;
+      expect(repoId).toBeTruthy();
+
+      const first = await api(page, adminTokens, 'POST', '/api/restic/backup', { repo_id: repoId });
+      expect(first.success, `first backup: ${first.message}`).toBe(true);
+      expect((await waitForBackupJob(page, repoId!)).status).toBe('completed');
+
+      const mounted = await api(page, adminTokens, 'POST', `/api/restic/repos/${repoId}/mount`);
+      expect(mounted.success, JSON.stringify(mounted)).toBe(true);
+      mountId = mounted.data?.id;
+      expect(mountId).toBeTruthy();
+
+      const second = await api(page, adminTokens, 'POST', '/api/restic/backup', { repo_id: repoId });
+      expect(second.success, `backup while mounted: ${second.message}`).toBe(true);
+      const job = await waitForBackupJob(page, repoId!);
+      expect(job.status, JSON.stringify(job)).toBe('completed');
+    } finally {
+      if (mountId) await api(page, adminTokens, 'DELETE', `/api/restic/mounts/${mountId}`);
+      if (repoId) await api(page, adminTokens, 'DELETE', `/api/restic/repos/${repoId}`);
+      await removeDir(repoDir);
+    }
+  });
+
+  test('13.5 — manual backups inherit repository tags and exclusions', async ({ page }) => {
+    await gotoBackup(page, adminTokens);
+    if (!(await resticAvailable(page))) test.skip(true, 'restic not installed');
+
+    const stamp = Date.now().toString(36);
+    const repoDir = `/tmp/hv-backup-e2e-defaults-${stamp}`;
+    const srcDir = `/tmp/hv-backup-e2e-defaults-${stamp}-src`;
+    const targetDir = `/tmp/hv-backup-e2e-defaults-${stamp}-target`;
+    let repoId: string | null = null;
+    try {
+      await mkdir(srcDir, { recursive: true });
+      await writeFile(join(srcDir, 'keep.txt'), 'keep me', 'utf8');
+      await writeFile(join(srcDir, 'omit.secret'), 'do not store me', 'utf8');
+      const created = await api(page, adminTokens, 'POST', '/api/restic/repos', {
+        name: `e2e-defaults-${stamp}`,
+        repository: repoDir,
+        password: 'e2e-backup-pass-123',
+        source_paths: [srcDir],
+        tags: 'repository-default',
+        exclude_patterns: '*.secret',
+      });
+      expect(created.success, `repo create failed: ${created.message}`).toBe(true);
+      repoId = created.data?.repo?.id ?? created.data?.id;
+
+      const backup = await api(page, adminTokens, 'POST', '/api/restic/backup', { repo_id: repoId });
+      expect(backup.success, `backup: ${backup.message}`).toBe(true);
+      const job = await waitForBackupJob(page, repoId!);
+      expect(job.status, JSON.stringify(job)).toBe('completed');
+
+      const snaps = await api(page, adminTokens, 'GET', `/api/restic/repos/${repoId}/snapshots`);
+      expect(snaps.http).toBe(200);
+      expect((snaps.data as any[])[0].tags).toContain('repository-default');
+
+      await prepareRestoreTarget(targetDir);
+      const restored = await api(page, adminTokens, 'POST', '/api/restic/restore', {
+        repo_id: repoId,
+        snapshot_id: job.snapshot_id,
+        target: targetDir,
+      });
+      expect(restored.success, JSON.stringify(restored)).toBe(true);
+      expect((await waitForProgress(page, restored.data.job_id)).state).toBe('completed');
+      const restoredRoot = join(targetDir, srcDir.replace(/^\/+/, ''));
+      await expect
+        .poll(async () => (await readHostFile(join(restoredRoot, 'keep.txt'))).state)
+        .toBe('ok');
+      expect(await readHostFile(join(restoredRoot, 'keep.txt'))).toEqual({
+        state: 'ok',
+        text: 'keep me',
+      });
+      // The exclusion must show as an absent file, never as an unreadable one.
+      expect((await readHostFile(join(restoredRoot, 'omit.secret'))).state).toBe('absent');
+    } finally {
+      if (repoId) await api(page, adminTokens, 'DELETE', `/api/restic/repos/${repoId}`);
+      await Promise.all([
+        removeDir(repoDir),
+        removeDir(srcDir),
+        removeDir(targetDir),
+      ]);
+    }
+  });
+
+  test('13.6 — a real restore recreates the exact file content', async ({ page }) => {
+    await gotoBackup(page, adminTokens);
+    if (!(await resticAvailable(page))) test.skip(true, 'restic not installed');
+
+    const stamp = Date.now().toString(36);
+    const repoDir = `/tmp/hv-backup-e2e-restore-${stamp}`;
+    const srcDir = `/tmp/hv-backup-e2e-restore-${stamp}-src`;
+    const targetDir = `/tmp/hv-backup-e2e-restore-${stamp}-target`;
+    const payload = `HomeVault real restore ${stamp}\n`;
+    let repoId: string | null = null;
+
+    try {
+      await mkdir(srcDir, { recursive: true });
+      await writeFile(join(srcDir, 'hello.txt'), payload, 'utf8');
+      const created = await api(page, adminTokens, 'POST', '/api/restic/repos', {
+        name: `e2e-restore-${stamp}`,
+        repository: repoDir,
+        password: 'e2e-backup-pass-123',
+        source_paths: [srcDir],
+      });
+      expect(created.success, `repo create failed: ${created.message}`).toBe(true);
+      repoId = created.data?.repo?.id ?? created.data?.id;
+      expect(repoId).toBeTruthy();
+
+      const backup = await api(page, adminTokens, 'POST', '/api/restic/backup', { repo_id: repoId });
+      expect(backup.success, `backup: ${backup.message}`).toBe(true);
+      const job = await waitForBackupJob(page, repoId!);
+      expect(job.status, JSON.stringify(job)).toBe('completed');
+      expect(job.snapshot_id).toBeTruthy();
+
+      await prepareRestoreTarget(targetDir);
+      const restored = await api(page, adminTokens, 'POST', '/api/restic/restore', {
+        repo_id: repoId,
+        snapshot_id: job.snapshot_id,
+        target: targetDir,
+      });
+      expect(restored.http, JSON.stringify(restored)).toBe(200);
+      expect(restored.success, JSON.stringify(restored)).toBe(true);
+      expect(restored.data?.job_id).toBeTruthy();
+      const progress = await waitForProgress(page, restored.data.job_id);
+      expect(progress.state, JSON.stringify(progress)).toBe('completed');
+
+      const restoredFile = join(targetDir, srcDir.replace(/^\/+/, ''), 'hello.txt');
+      await expect
+        .poll(async () => (await readHostFile(restoredFile)).state)
+        .toBe('ok');
+      expect(await readHostFile(restoredFile)).toEqual({ state: 'ok', text: payload });
+    } finally {
+      if (repoId) await api(page, adminTokens, 'DELETE', `/api/restic/repos/${repoId}`);
+      await Promise.all([
+        removeDir(repoDir),
+        removeDir(srcDir),
+        removeDir(targetDir),
+      ]);
+    }
+  });
+
+  test('13.7 — an existing repository can be reattached only with the right password', async ({ page }) => {
+    await gotoBackup(page, adminTokens);
+    if (!(await resticAvailable(page))) test.skip(true, 'restic not installed');
+    const stamp = Date.now().toString(36);
+    const repoDir = `/tmp/hv-backup-e2e-reattach-${stamp}`;
+    let repoId: string | null = null;
+    try {
+      const created = await api(page, adminTokens, 'POST', '/api/restic/repos', {
+        name: `e2e-reattach-${stamp}`,
+        repository: repoDir,
+        password: 'e2e-backup-pass-123',
+        source_paths: ['/etc/hostname'],
+      });
+      expect(created.success, JSON.stringify(created)).toBe(true);
+      repoId = created.data?.repo?.id ?? created.data?.id;
+      const backup = await api(page, adminTokens, 'POST', '/api/restic/backup', { repo_id: repoId });
+      expect(backup.success, JSON.stringify(backup)).toBe(true);
+      expect((await waitForBackupJob(page, repoId!)).status).toBe('completed');
+      expect((await api(page, adminTokens, 'DELETE', `/api/restic/repos/${repoId}`)).http).toBe(200);
+      repoId = null;
+
+      const wrong = await api(page, adminTokens, 'POST', '/api/restic/repos', {
+        name: `e2e-reattach-${stamp}`,
+        repository: repoDir,
+        password: 'wrong-password',
+        source_paths: ['/etc/hostname'],
+      });
+      expect(wrong.success).toBe(false);
+
+      const reattached = await api(page, adminTokens, 'POST', '/api/restic/repos', {
+        name: `e2e-reattach-${stamp}`,
+        repository: repoDir,
+        password: 'e2e-backup-pass-123',
+        source_paths: ['/etc/hostname'],
+      });
+      expect(reattached.success, JSON.stringify(reattached)).toBe(true);
+      repoId = reattached.data?.repo?.id ?? reattached.data?.id;
+      const snaps = await api(page, adminTokens, 'GET', `/api/restic/repos/${repoId}/snapshots`);
+      expect(snaps.http).toBe(200);
+      expect((snaps.data as any[]).length).toBe(1);
+    } finally {
+      if (repoId) await api(page, adminTokens, 'DELETE', `/api/restic/repos/${repoId}`);
+      await removeDir(repoDir);
+    }
+  });
+
+  test('13.8 — the edit window saves repository defaults', async ({ page }) => {
+    await gotoBackup(page, adminTokens);
+    if (!(await resticAvailable(page))) test.skip(true, 'restic not installed');
+    const stamp = Date.now().toString(36);
+    const repoDir = `/tmp/hv-backup-e2e-edit-${stamp}`;
+    let repoId: string | null = null;
+    try {
+      const created = await api(page, adminTokens, 'POST', '/api/restic/repos', {
+        name: `e2e-edit-${stamp}`,
+        repository: repoDir,
+        password: 'e2e-backup-pass-123',
+        source_paths: ['/etc/hostname'],
+      });
+      expect(created.success, JSON.stringify(created)).toBe(true);
+      repoId = created.data?.repo?.id ?? created.data?.id;
+      await gotoBackup(page, adminTokens);
+      await win(page).locator('[data-testid="restic-repo-name"]', { hasText: `e2e-edit-${stamp}` }).click();
+      await win(page).locator('[data-testid="restic-edit-repo"]').click();
+      await win(page).locator('#repo-tags').fill('edited-default');
+      await win(page).getByRole('button', { name: /save changes|enregistrer|änderungen speichern|guardar cambios/i }).click();
+      await expect(win(page).getByRole('heading', { name: 'Edit backup repository' })).toHaveCount(0);
+      await expect.poll(async () => {
+        const current = await api(page, adminTokens, 'GET', `/api/restic/repos/${repoId}`);
+        return current.data?.tags;
+      }).toBe('edited-default');
+      const stored = await api(page, adminTokens, 'GET', `/api/restic/repos/${repoId}`);
+      expect(stored.http).toBe(200);
+      expect(stored.data?.password).toBe('********');
+    } finally {
+      if (repoId) await api(page, adminTokens, 'DELETE', `/api/restic/repos/${repoId}`);
+      await removeDir(repoDir);
+    }
+  });
+
+  // ===== 13b — Retention applies to a manual backup too =====
+
+  /**
+   * The defect this pins (live, 2026-11-29): the retention policy was applied
+   * only from `restic_scheduler::run_one_schedule`, so a repository with
+   * "keep 3 snapshots" grew past its cap for as long as the admin used *Run
+   * backup* by hand — 4 manual backups on a `max_count = 3` policy left 4
+   * snapshots, and only the scheduler would ever have pruned them.
+   *
+   * Runs for real (`restic` present, throwaway repo under /tmp): three manual
+   * backups against a policy that keeps two, and the count must settle at 2.
+   */
+  test('13b.1 — a manual backup honours the repository retention policy', async ({ page }) => {
+    test.setTimeout(240_000);
+    await gotoBackup(page, adminTokens);
+    if (!(await resticAvailable(page))) test.skip(true, 'restic not installed');
+
+    const stamp = Date.now().toString(36);
+    const repoDir = `/tmp/hv-backup-e2e-ret-${stamp}`;
+    let repoId: string | null = null;
+    let policyId: string | null = null;
+    try {
+      const policy = await api(page, adminTokens, 'POST', '/api/restic/retention-policies', {
+        name: `e2e-keep2-${stamp}`,
+        max_count: 2,
+      });
+      expect(policy.success, JSON.stringify(policy)).toBe(true);
+      policyId = policy.data?.id ?? null;
+      expect(policyId).toBeTruthy();
+
+      const created = await api(page, adminTokens, 'POST', '/api/restic/repos', {
+        name: `e2e-ret-${stamp}`,
+        repository: repoDir,
+        password: 'e2e-backup-pass-123',
+        source_paths: ['/etc/hostname'],
+        retention_policy_id: policyId,
+      });
+      expect(created.success, JSON.stringify(created)).toBe(true);
+      repoId = created.data?.repo?.id ?? created.data?.id;
+      expect(repoId).toBeTruthy();
+
+      // Three manual backups, each one waited out on its own. A finished job
+      // does not mean the repository is free: the run's lock is held until the
+      // whole task ends, which now includes the retention pass. Pressing *Run
+      // backup* again in that window is refused ("already running") — correct,
+      // and the next attempt has to wait for the slot.
+      for (let i = 0; i < 3; i++) {
+        await expect
+          .poll(
+            async () => {
+              const backup = await api(page, adminTokens, 'POST', '/api/restic/backup', { repo_id: repoId });
+              if (backup.success) return 'started';
+              if (/already running/i.test(backup.message || '')) return 'busy';
+              throw new Error(`backup ${i + 1} failed: ${backup.message}`);
+            },
+            { timeout: 90_000, intervals: [500, 1000, 2000] },
+          )
+          .toBe('started');
+        const job = await waitForBackupJob(page, repoId as string);
+        expect(job.status, JSON.stringify(job)).toBe('completed');
+      }
+
+      // The policy keeps two, so the repository must settle at two — the
+      // retention pass runs after every successful manual backup, exactly as
+      // after a scheduled one.
+      await expect
+        .poll(
+          async () => {
+            const snaps = await api(page, adminTokens, 'GET', `/api/restic/repos/${repoId}/snapshots`);
+            return Array.isArray(snaps.data) ? (snaps.data as any[]).length : -1;
+          },
+          { timeout: 60_000, intervals: [1000, 2000, 3000] },
+        )
+        .toBe(2);
+    } finally {
+      if (repoId) await api(page, adminTokens, 'DELETE', `/api/restic/repos/${repoId}`);
+      if (policyId) await api(page, adminTokens, 'DELETE', `/api/restic/retention-policies/${policyId}`);
+      await removeDir(repoDir);
     }
   });
 });
@@ -758,7 +1205,7 @@ test.describe('14 — Edge cases & memory', () => {
     // availability at mount, and the real backend has no restic installed.
     await page.route('**/api/restic/available', (r) => r.fulfill({ body: ok({ available: true }), headers: { 'content-type': 'application/json' } }));
     await page.route('**/api/restic/version', (r) => r.fulfill({ body: ok({ version: '0.17.0' }), headers: { 'content-type': 'application/json' } }));
-    await page.route(/\/api\/restic\/repos\?/, (r) => r.fulfill({ body: ok([repo]), headers: { 'content-type': 'application/json' } }));
+    await page.route('**/api/restic/repos', (r) => r.fulfill({ body: ok([repo]), headers: { 'content-type': 'application/json' } }));
     await page.route('**/api/restic/repos/*/snapshots', (r) => r.fulfill({ body: ok(snaps), headers: { 'content-type': 'application/json' } }));
     await page.route('**/api/restic/repos/*/jobs', (r) => r.fulfill({ body: ok([]), headers: { 'content-type': 'application/json' } }));
     await page.route('**/api/restic/repos/*/schedules', (r) => r.fulfill({ body: ok([]), headers: { 'content-type': 'application/json' } }));
@@ -828,7 +1275,7 @@ test.describe('15 — Action failure feedback', () => {
     await page.route('**/api/restic/version', (r) =>
       r.fulfill({ body: ok({ version: '0.17.0' }), headers: { 'content-type': 'application/json' } }),
     );
-    await page.route(/\/api\/restic\/repos\?/, (r) =>
+    await page.route('**/api/restic/repos', (r) =>
       r.fulfill({ body: ok([repo]), headers: { 'content-type': 'application/json' } }),
     );
     await page.route('**/api/restic/repos/*/stats', (r) =>
@@ -862,5 +1309,116 @@ test.describe('15 — Action failure feedback', () => {
     const toast = page.locator('[data-sonner-toast][data-type="error"]').first();
     await expect(toast).toBeVisible({ timeout: 8_000 });
     await expect(toast).toContainText('e2e refusal: repository is busy');
+  });
+});
+
+/**
+ * A refused snapshot listing must never be rendered as "No Snapshots — run
+ * your first backup".
+ *
+ * Live defect (2026-11-30): HomeVault runs its retention policy right after
+ * every successful backup, and a `prune` of a real repository holds restic's
+ * **exclusive** repository lock for seconds to minutes. Every plain read in that
+ * window answered 400, and the pane cleared `snapshots` on a failed read — so
+ * opening a repository during its own retention pass showed an empty repository,
+ * i.e. "your backups are gone". The backend now reads with `--no-lock` (pinned by
+ * `restic::tests::test_every_read_only_command_skips_the_repository_lock`); this
+ * test pins the *UI* half: a failed listing keeps the rows, says why, and offers
+ * a Retry that recovers.
+ */
+test.describe('16 — A refused read is never an empty repository', () => {
+  test('16.1 — a failed snapshot listing shows the reason, not "No Snapshots"', async ({ page }) => {
+    const repo = {
+      id: 'mock-locked-repo',
+      name: 'mock-locked-repo',
+      repository: '/tmp/mock-locked-repo',
+      password: '********',
+      retention_policy_id: null,
+      source_paths: ['/etc/hostname'],
+      exclude_patterns: null,
+      tags: null,
+      snapshot_source: 'directory',
+      snapshot_pool: null,
+      snapshot_dataset: null,
+      snapshot_create_before_backup: false,
+      last_check_ok: null,
+      last_check_at: null,
+      last_check_error: null,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+    const snapshot = {
+      id: 'abcdef1234567890',
+      short_id: 'abcdef12',
+      time: '2026-01-01T00:00:00Z',
+      tree: 'tree',
+      paths: ['/etc/hostname'],
+      hostname: 'homevault',
+      program_version: 'restic 0.19.1',
+      tags: null,
+    };
+    const ok = (data: unknown) => JSON.stringify({ success: true, data });
+
+    await page.route('**/api/restic/available', (r) =>
+      r.fulfill({ body: ok({ available: true }), headers: { 'content-type': 'application/json' } }),
+    );
+    await page.route('**/api/restic/version', (r) =>
+      r.fulfill({ body: ok({ version: 'restic 0.19.1' }), headers: { 'content-type': 'application/json' } }),
+    );
+    await page.route('**/api/restic/repos', (r) =>
+      r.fulfill({ body: ok([repo]), headers: { 'content-type': 'application/json' } }),
+    );
+    await page.route('**/api/restic/repos/*/stats', (r) =>
+      r.fulfill({ body: ok({ snapshots_count: 1, total_size: 1024 }), headers: { 'content-type': 'application/json' } }),
+    );
+    await page.route('**/api/restic/repos/*/jobs', (r) =>
+      r.fulfill({ body: ok([]), headers: { 'content-type': 'application/json' } }),
+    );
+    await page.route('**/api/restic/schedules*', (r) =>
+      r.fulfill({ body: ok([]), headers: { 'content-type': 'application/json' } }),
+    );
+    await page.route('**/api/restic/mounts', (r) =>
+      r.fulfill({ body: ok([]), headers: { 'content-type': 'application/json' } }),
+    );
+    await page.route('**/api/restic/retention-policies', (r) =>
+      r.fulfill({ body: ok([]), headers: { 'content-type': 'application/json' } }),
+    );
+    await page.route('**/api/restic/reminders', (r) =>
+      r.fulfill({ body: ok({ reminders: [] }), headers: { 'content-type': 'application/json' } }),
+    );
+
+    // First listing fails the way a held exclusive lock fails; the Retry is
+    // served from a healthy repository so the recovery path is exercised.
+    let locked = true;
+    await page.route('**/api/restic/repos/*/snapshots', async (r) => {
+      if (locked) {
+        await r.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            success: false,
+            message:
+              'Failed to list snapshots: Restic command failed: unable to create lock in backend: repository is already locked exclusively by PID 4242',
+          }),
+        });
+        return;
+      }
+      await r.fulfill({ body: ok([snapshot]), headers: { 'content-type': 'application/json' } });
+    });
+
+    await gotoBackup(page, adminTokens);
+    await openRepoCard(win(page).locator('[data-testid="restic-repo-card"]').first());
+
+    // The failure is named, and the empty state is never claimed.
+    const failure = win(page).locator('[data-testid="restic-snapshots-error"]');
+    await expect(failure).toBeVisible({ timeout: 10_000 });
+    await expect(failure).toContainText(/already locked|busy/i);
+    await expect(win(page).locator('[data-testid="restic-empty"]')).toHaveCount(0);
+
+    // Retry recovers once the lock is gone.
+    locked = false;
+    await failure.getByRole('button').first().click();
+    await expect(win(page).locator('table tbody tr')).toHaveCount(1, { timeout: 10_000 });
+    await expect(failure).toHaveCount(0);
   });
 });

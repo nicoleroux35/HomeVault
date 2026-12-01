@@ -61,7 +61,8 @@ Refusals are `400` when they are about the request (outside the caller's roots,
 wrong extension, missing file, `..` in the path, unknown id) and `503` when the
 host lacks `losetup`/`mount` — the capability contract below applies. The mount
 point is **derived** (`<DATA_DIRECTORY>/iso/<slug>`), never taken from the
-request, and the mount carries `ro,nosuid,nodev`. A failed mount detaches the
+request, and the mount carries `ro,nosuid,nodev` (the attached loop device is
+mounted directly — no second `loop` wrap). A failed mount detaches the
 loop device it attached.
 
 ## Capability and unsupported-capability contract (P0.2)
@@ -122,7 +123,7 @@ place a handler decides up front that it cannot proceed.
 
 - **Every mutation is `require_admin`; every read is `require_auth`.** A
   mutation that only *looks* harmless is still admin-only (e.g.
-  `guided-redundancy/apply` is admin-only although it answers `501` today),
+  `guided-redundancy/apply` is admin-only and destructive),
   because the privilege boundary must not have to be renegotiated when the
   implementation lands.
 - **The guard runs before the body is parsed.** Handlers take a raw `Bytes`
@@ -169,7 +170,7 @@ place a handler decides up front that it cannot proceed.
 | POST | `/auth/logout` | auth | `handle_logout` |
 | GET | `/auth/me` | auth | `handle_get_current_user` — includes `must_change_password` |
 | POST | `/auth/2fa/verify` | public | `handle_2fa_verify` |
-| POST | `/auth/2fa/setup` | auth | `handle_2fa_setup` |
+| POST | `/auth/2fa/setup` | auth | `handle_2fa_setup` — `400` (never `401`) for a wrong confirmation password or TOTP code |
 | POST | `/auth/recovery-code` | auth | `handle_generate_recovery_code` (400 if one exists unless `?regenerate=true`) |
 | POST | `/auth/verify-recovery-code` | public | `handle_verify_recovery_code` — `{ username, code }` |
 | POST | `/auth/reset-password-recovery` | public | `handle_reset_password_recovery` — code is not consumed |
@@ -318,6 +319,9 @@ an old client that still sends them is accepted and they are ignored. |
 | GET | `/settings/config-backup/archives/{id}` | admin | the archive (`application/octet-stream`, attachment, `no-store`); the id must match `[A-Za-z0-9_-]{1,64}` **and** resolve inside the archive directory |
 | POST | `/settings/config-backup/inspect` | admin | dry run: archive as the raw body, passphrase in `x-backup-passphrase` → the manifest, or the refusal. Nothing staged |
 | POST | `/settings/config-backup/restore` | admin | validates, stages into `data/restore/`, answers `{ staged: true, requires_restart: true, staged_entries, needs_root, manifest }` — applied at the next start, with the old database kept as `homevault.db.pre-restore` |
+| GET/PUT | `/settings/offsite-export` | admin | automatic off-machine export (FIAB-04): `{ enabled, repository_id, interval_hours }` plus the last run (`last_export_at`, `last_snapshot_id`, `last_error`, `destination`, `destination_is_remote`, `warning`, `running`, `next_due_at`). A local repository is refused: the destination must be `rest:`, `sftp:`, `s3:`, `rclone:` or another remote backend |
+| POST | `/settings/offsite-export/run` | admin | run one export now (builds the same archive as `config-backup/export` without secrets, pushes it to the selected remote repository, returns the new status) |
+| GET | `/settings/diagnostics` | admin | local diagnostic bundle (FIAB-21) as a JSON attachment: version, host, health, scheduler state, storage, redacted settings and a bounded journal excerpt. `Cache-Control: no-store`; nothing is uploaded |
 | GET/PUT | `/settings/acme` | admin | certificate automation: `enabled`, `domain`, `contact_email`, `directory_url`, `tos_agreed`, `challenge` (`http-01`/`dns-01`), `provider` (`manual`/`cloudflare`), `dns_api_token` (write-only: `"set"` keeps, `""` clears), `dns_propagation_seconds`; response adds the derived `status` (`disabled`/`idle`/`pending`/`valid`/`expiring`/`error`), `last_error`, `last_attempt`, `last_success`, `pending_dns_record`, `cert_info`. A change to domain / challenge / provider / directory URL resets `consecutive_failures` and `last_error` |
 | POST | `/settings/acme/issue` | admin | start an issuance in the background → `{started:true}`; `400` when disabled, invalid, a DNS record already waits, or a run is already going (never queued) |
 | POST | `/settings/acme/confirm` | admin | resume the pending manual DNS-01 run → `{started:true}`; `400` when nothing waits |
@@ -337,7 +341,7 @@ answer from a process-wide registry (no session, no CSRF, no contract layer — 
 authority fetches it anonymously). A miss is a bodyless `404`; an answer carries
 `Cache-Control: no-store` and a token with anything but `[A-Za-z0-9_-]` is
 treated as a miss, never as a path.
-| GET | `/settings/backup/db` | admin | snapshots of HomeVault's own database — settings, files on disk, total size and `last_error` (the reason the last attempt failed, cleared by the next success). The DB is WAL, so the `.db` alone is not restorable |
+| GET | `/settings/backup/db` | admin | snapshots of HomeVault's own database — settings, files on disk, total size, `last_error` (the reason the last attempt failed, cleared by the next success) and `synchronous` (`NORMAL`/`FULL`, FIAB-23). The DB is WAL, so the `.db` alone is not restorable |
 | PUT | `/settings/backup/db` | admin | update `interval_hours` / `retain`; a lower retention prunes immediately. `retain` bounds regular snapshots only — a `.pre-migration` restore point is never pruned by it and is bounded separately (3) |
 | POST | `/settings/backup/db/now` | admin | take a `VACUUM INTO` snapshot now → `{ backup, status }`. Serialised process-wide: it waits for a snapshot already running instead of starting a second `VACUUM INTO` |
 | GET | `/settings/backup/restore-drill` | admin | last non-destructive restore drill (`report` or `null`). The report carries `ready` plus the `database`, `config` and `data_backup` checks (**P2-9**) |
@@ -510,7 +514,7 @@ names exactly those verbs (`src/setup.rs::power_grants`).
 | POST | `/groups/{name}/members` | admin | `handle_group_add_member` — member must be an existing HomeVault user |
 | DELETE | `/groups/{name}/members/{username}` | admin | `handle_group_remove_member` |
 | GET | `/groups/users` | admin | `handle_groups_list_users` |
-| GET | `/users/{username}/groups` | admin/self | `handle_user_groups` |
+| GET | `/users/{username}/groups` | admin/self | `handle_user_groups` — OS group names (`homevault_` stripped). A HomeVault account with no Linux identity is a member of no OS group: `200 []` (an account with no `users` row is still `400`) |
 
 The `homevault_admin` system group (the application-admin group) is hidden from
 ordinary group management and cannot be created/deleted through these endpoints
@@ -560,7 +564,7 @@ but reported as not enforced (with a `reason_code`), never as applied. See
 | GET | `/storage/zfs/volumes` | auth | `zfs list -H -p -t volume`; each volume carries `saturated` at ≥90 % used |
 | POST | `/storage/zfs/volumes` | admin | `{ name, size_bytes, thin? }` — thin adds `-s` + `refreservation=none`; name/size validated before `zfs create` |
 | DELETE | `/storage/zfs/volumes/{*name}` | admin | `zfs destroy <dataset>` |
-| GET | `/storage/available-home-disks` | auth | `handle_available_home_disks` (valid session, not admin) |
+| GET | `/storage/available-home-disks` | auth | `handle_available_home_disks` (valid session, not admin) — writable filesystems only, and never a mount inside a `FORBIDDEN_HOME_ROOTS` directory (a home under `/boot` could not be validated) |
 | GET | `/storage/disks/{name}/smart/capabilities` | auth | `handle_disk_smart_capabilities` — whether `smartctl` supports this disk |
 | GET | `/storage/disks/{name}/smart/test` | auth | `handle_disk_smart_test_status` — running self-test status |
 | POST | `/storage/disks/{name}/smart/test` | admin | `handle_disk_smart_test_start` — start a SMART self-test (`test_type` is whitelisted to `short`/`long`/`conveyance`); logs the admin actor to the event log |
@@ -802,14 +806,14 @@ Read endpoints `auth`; config/state/WiFi mutations `admin`.
 | GET | `/network/interfaces` | auth |
 | GET | `/network/interfaces/{name}` | auth |
 | GET | `/network/interfaces/{name}/config` | auth |
-| PUT | `/network/interfaces/{name}/config` | admin — applies live, persists (netplan/ifupdown), then `netplan apply` + wire verify; a failed reconcile rolls everything back and answers `{ success:false, message }` |
+| PUT | `/network/interfaces/{name}/config` | admin — **refused before any `ip` runs** (`400`) when the change would replace the address the caller's own TCP peer is using (`refuse_if_moves_session_address`; a same-address re-apply passes). Otherwise applies live, persists (netplan/ifupdown), then `netplan apply` + wire verify; a failed reconcile rolls everything back and answers `{ success:false, message }`. A failed **live apply** restores the captured previous configuration too — it is not atomic (`dhclient`/static both destroy before installing) |
 | PUT | `/network/interfaces/{name}/state` | admin |
-| GET | `/network/wifi/scan` | auth |
+| GET | `/network/wifi/scan` | auth | `{ networks[], available, reason_code?, reason? }` — `available:false` means the scan could not run at all (`no_interface` / `privilege_denied` / `tool_failed`), so the empty list is "nothing measured" rather than "nothing in range"; `reason_code` is stable for client-side translation, `reason` is the server's English detail |
 | GET | `/network/wifi/status` | auth |
 | POST | `/network/wifi/connect` | admin |
 | POST | `/network/wifi/disconnect` | admin |
 | GET | `/network/diagnostics` | auth |
-| GET | `/network/summary` | auth |
+| GET | `/network/summary` | auth | `{ local_ip, gateway, dns_servers[], public_ip, primary_interface, connection_type }` — `public_ip` comes from the 15-min `PublicIpCache` when warm, never a fetch per poll (`null` on a cold cache; `GET /network/public-ip` fills it) |
 | GET | `/network/public-ip` | auth |
 | GET | `/network/services` | auth | active network services |
 | GET | `/network/bonds` | auth | `{ bonds[], candidates[], modes[] }` — `candidates` are **physical** NICs only (a Docker/veth/`vmnet` device is `ARPHRD_ETHER` but has no port behind it); each mode carries `needs_switch_configuration` |
@@ -818,7 +822,7 @@ Read endpoints `auth`; config/state/WiFi mutations `admin`.
 | GET | `/network/vlans` | auth | `{ vlans[], parents[], max_vid: 4094 }` — parents are physical NICs and bonds |
 | POST | `/network/vlans` | admin | `{ parent, vid }` → creates `<parent>.<vid>`; `vid` is bounded to `1..=4094` (0 and 4095 are reserved) |
 | DELETE | `/network/vlans/{name}` | admin | deletes the VLAN and its persisted file |
-| GET | `/network/routes` | auth | `{ available, routes[] }` — saved static routes (`destination`, `via`, `metric`, `interface`, `active`); `available: false` when `ip` is missing |
+| GET | `/network/routes` | auth | `{ available, routes[], interfaces[] }` — saved static routes (`destination`, `via`, `metric`, `interface`, `active`); `available: false` when `ip` is missing. `interfaces` is the **routable** list the create form must offer (no `lo`, `veth*`, `docker*`, `br-*`, `virbr*`, `vmnet*` — a bridge/veth has no reachable next hop); bonds and VLANs stay |
 | POST | `/network/routes` | admin | `{ destination, via, metric?, interface }` — CIDR with non-zero prefix, same-family unicast next hop, name ≤ 15 chars, metric 0–65535; `sudo ip route replace` then read-back then JSON save; one route per destination; `400` malformed, `503` missing `ip` |
 | DELETE | `/network/routes` | admin | `{ destination, interface }` — removes the kernel route and the saved entry; an unknown pair is `400` |
 
@@ -834,16 +838,18 @@ Read endpoints `auth`; config/state/WiFi mutations `admin`.
 |--------|------|------|-------|
 | POST | `/chat/send` | auth | chat with local Ollama model |
 | POST | `/chat/send/stream` | auth | streaming chat — SSE (RAG-enriched prompt, see [Chat guide](./guides/chat.md)) |
-| GET | `/chat/models` | auth | list installed models |
+| GET | `/chat/models` | auth | every installed Ollama model with its `capabilities` — including the knowledge base's embedding model (`nomic-embed-text`), which the Knowledge Base card matches against. A chat client must skip entries whose capabilities exclude `completion` (see `PUT /chat/model`). |
 | POST | `/chat/models/pull` | admin | pull a model |
-| GET | `/chat/models/recommend` | auth | recommendations — the 2026-07-19 docs audit found this handler took no session check; it now takes `HeaderMap` like the rest of the file and answers 200 + `{"success":false}` when unauthenticated (the `/chat/send` convention). |
+| GET | `/chat/models/recommend` | auth | five models ranked for this host's RAM/GPU. A missing or unknown session is the shared guard's `401` (it once answered `200` + `success:false` with an empty payload, which made "did it work?" ambiguous). |
 | GET | `/chat/model` | auth | current model |
-| PUT | `/chat/model` | admin | set current model |
+| PUT | `/chat/model` | admin | set current model. `400` with a named reason for a model that is installed **and** reports capabilities excluding `completion` (e.g. the embedding model); an unknown name or an unreachable daemon is accepted, so a preference can still be saved while Ollama is down. |
 
 The system prompt is built per the request `language` (defaults to English); replies
 respect the user's UI language. When the RAG knowledge base is indexed, the system
 prompt is automatically enriched with relevant context chunks; a RAG failure
-degrades to the plain prompt and is logged (it never fails the chat).
+degrades to the plain prompt and is logged (it never fails the chat). Search ranks
+documentation above app cards above translation keys — see the [RAG guide](./guides/rag.md)
+for why a score-only ranking hands the model translation keys.
 
 ## RAG Knowledge Base — `rag/*`
 
@@ -882,7 +888,7 @@ catalog, files, VMs, knowledge search, reboot). See
 |--------|------|------|-------|
 | GET | `/restic/available` | auth | is `restic` installed |
 | GET | `/restic/version` | auth | |
-| GET | `/restic/repos` | auth | `?include_password=` (admin only when true). Each repo carries `last_check_ok`/`last_check_at`/`last_check_error` (FIAB-14) |
+| GET | `/restic/repos` | auth | Passwords are always redacted; the legacy `include_password` flag cannot enable disclosure. Each repo carries `last_check_ok`/`last_check_at`/`last_check_error` (FIAB-14), written by both the scheduled check and the manual `POST /restic/check` |
 | POST | `/restic/repos` | admin | create repo |
 | GET/PUT/DELETE | `/restic/repos/{id}` | auth/admin | get/update/delete |
 | GET | `/restic/repos/{id}/snapshots` | auth | |
@@ -897,7 +903,7 @@ catalog, files, VMs, knowledge search, reboot). See
 | GET | `/restic/reminders` | auth | backup reminders — per repo: `last_backup_at` + `days_since` + `stale`, so the UI can nag when a repository hasn't been backed up recently |
 | GET | `/restic/restore-plan` | admin | `?repo_id=&snapshot_id=&target=` — pre-flight space check `{ required_bytes, available_bytes, fits }` (snapshot restore size vs free space on the destination); the restore dialog debounces this before committing |
 | POST | `/restic/restore` | admin | **starts** a restore: `{status:"running", job_id}` |
-| POST | `/restic/check` | auth | metadata check; `{"read_data": true}` re-reads every pack and is **admin** |
+| POST | `/restic/check` | auth | metadata check; `{"read_data": true}` re-reads every pack and is **admin**. The verdict is recorded on the repository (`last_check_ok`/`at`/`error`) exactly like the scheduled check, so the card leaves *Never checked*. Waits up to `30s` for another restic process to release the repository lock; if it is still held, answers `400` with *The repository is busy: another restic operation is running…* and records nothing |
 | POST | `/restic/forget` | admin | apply retention — at least one rule required, `keep_within` validated (`30d`, `1y2m`) |
 | POST | `/restic/snapshots/delete` | admin | `snapshot_id` validated (`[A-Za-z0-9._-]`, no leading `-`) |
 | GET | `/restic/schedules` | auth | |
@@ -1020,9 +1026,9 @@ Every Compose project-name path parameter is validated by
 | GET | `/rclone/config` | admin — returns raw config, same sensitivity bar as Restic's `?include_password=true` |
 | POST | `/rclone/config` | admin |
 | POST | `/rclone/remotes` (add) | admin |
-| DELETE | `/rclone/remotes/{name}` | admin |
+| DELETE | `/rclone/remotes/{name}` | admin — refused while the remote is mounted (`{ mount_point }` given in the error): a FUSE child already holds the credentials and cannot restart without the section |
 | GET | `/rclone/jobs` (list) | auth — persisted sync jobs |
-| POST | `/rclone/jobs` (create) | admin — optional `schedule_kind` (`none`\|`interval`\|`cron`), `interval_minutes`, `cron_expr`; an unusable cadence is a `400` naming the field |
+| POST | `/rclone/jobs` (create) | admin — optional `delete_extras` (default `false`: `rclone copy`, destination-only files kept; `true`: `rclone sync`), `schedule_kind` (`none`\|`interval`\|`cron`), `interval_minutes`, `cron_expr`; an unusable cadence is a `400` naming the field |
 | DELETE | `/rclone/jobs/{id}` | admin |
 | PUT | `/rclone/jobs/{id}/schedule` | admin — `{ schedule_kind, interval_minutes?, cron_expr? }`; `none` clears the due time and keeps the last-run history |
 | POST | `/rclone/jobs/{id}/run` | admin — "Run now"; awaits the run and returns the **updated job** (`last_status`, `last_run_at`, `last_message`, `next_run_at`). A scheduled job also runs on its own via the server-side scheduler (ROADMAP 16.4) |
@@ -1048,6 +1054,15 @@ canned success string without doing anything) with zero frontend callers.
 - `POST /rclone/mount/stop` takes `{"mount_point"}` **only** (`MountStopRequest`).
   It tries `fusermount -u`, then `umount -f`, then kills the child; a failure
   names both attempts (`"Failed to unmount …: fusermount …; umount …"`).
+- `GET /rclone/mounts` reports the `path` each mount was started with (it used
+  to answer `null` always, so a mount of `onedrive:Documents` claimed "root").
+- `POST /rclone/sync` and `/rclone/copy` both take `delete` and now mean it:
+  `delete: true` runs `rclone sync` (destination made identical, extras
+  deleted), `delete: false` runs `rclone copy` (extras kept). No argv carries
+  `--delete` — the flag does not exist on either subcommand. `copy`'s
+  `interactive` field is accepted but cannot change the outcome: the subprocess
+  runs with stdin closed, so `--interactive` would read EOF and exit 1.
+  A `dry_run` performs no post-transfer check.
 - Transfer deadlines: a `sync`/`copy`/`jobs/{id}/run` that exceeds six hours is
   killed and answered `{"success":false,"error":"Sync failed: rclone did not
   finish within … seconds"}` (same for `Copy failed:`).
@@ -1063,7 +1078,7 @@ canned success string without doing anything) with zero frontend callers.
   `Something is already mounted at <path>`, `Remote '<name>' not found`.
 
 See [Cloud Sync](./guides/cloud-sync.md) for the deadline table, the mount
-lifecycle, the config-hardening rules and the known debt (no scheduler).
+lifecycle, the config-hardening rules and the transfer-direction rules.
 
 ## Syncthing — `syncthing/*` (all `admin`)
 
@@ -1154,8 +1169,14 @@ refusal is relayed. `DELETE /syncthing/devices/{id}` refuses the appliance's own
 id (`… it cannot be removed`) and re-validates the path segment before it is
 interpolated into the daemon's REST path.
 
-Every handler answers HTTP 200 with `{"success":false,"error":…, "data":null}`
-on failure (module convention, like Downloader / Cloud Sync). One error is worth
+A transport failure is a **capability** refusal, not a bad request: when the
+daemon is not installed or not reachable the handler answers **`503`**
+`{"success":false,"message":"Syncthing is not installed or not running on this
+server"}` (`is_unavailable_error` — connection refused, error sending request,
+timed out, not running). Every other failure answers HTTP 200 with
+`{"success":false,"error":…,"data":null}` (module convention, like Downloader /
+Cloud Sync) so a refused *request* stays distinguishable from a missing daemon.
+One error is worth
 naming because it is a *configuration* fault rather than a transport one: when
 the `<apikey>` in the daemon's `config.xml` cannot be sent as a header — a
 control character, a non-ASCII byte, or a key the old code would have panicked
@@ -1839,8 +1860,11 @@ appliance. Profiles live in `{DATA_DIRECTORY}/data/usb_copy_profiles.json`.
 
 `POST …/execute` answers as soon as the task is spawned; the task writes
 `last_run` / `last_status` itself, so an outcome is visible even when nothing is
-polling. A disabled profile is a `400`; a source that is a pool member is a
-`400`; an unknown profile or an absent device is a `404`.
+polling. `source_path` is device-relative even when it starts with `/` (`/DCIM`
+means `<mount>/DCIM`, `/` means the device root). `last_run` is an RFC3339 string;
+legacy `{secs_since_epoch,nanos_since_epoch}` profile documents still load. A
+disabled profile is a `400`; a source that is a pool member is a `400`; an
+unknown profile or an absent device is a `404`.
 
 The profile body carries two FIAB-13 fields:
 
@@ -1915,15 +1939,18 @@ Exposes the appliance as a NUT server. Config lives in
 | Method | Path | Auth |
 |--------|------|------|
 | GET | `/storage/guided-redundancy?min_redundancy=none\|single\|double` | auth — `{ recommendations[], total_disks, available_disks }` |
-| POST | `/storage/guided-redundancy/apply/{id}` | admin → **`501`** |
+| POST | `/storage/guided-redundancy/apply/{id}` | admin — `{confirmed:true}` creates the selected layout through the same RAID path as Storage → Create; regenerates the recommendation from the live inventory and returns the creation job |
 
-The recommendation engine is complete. **Creating the array is not
-implemented**: `apply` answers `501` with a sentence pointing at the Storage
-screen, and the dialog says so before the click. The route is admin-only from
-the start so the privilege boundary does not have to be renegotiated when the
-creation path lands. The disk inventory handed to the engine is currently empty
-— connecting it to `disk.rs` is the precondition for the feature being useful
-end to end.
+`GET` reads the live inventory through `DiskService::get_available_devices()`
+and excludes in-use disks. `apply` **creates the array**: it regenerates the
+recommendation from that same inventory (a client-supplied layout is never
+trusted), maps it to the `CreateRaidRequest` used by `POST /storage/raid` and
+calls `handle_raid_create`, so device validation, same-type checks, name
+collisions, the progress job and the resync-speed hook are shared with the
+Storage wizard. Refusals: `400` for a missing `confirmed`, a named `400` for a
+single-disk layout (`single` is not a redundant array — create it from Storage
+→ Create) and a named `400` asking to refresh for an unknown or no-longer
+applicable id. The generated virtual disk is `pool-<layout id>`.
 
 ## Desktop monitor state — `monitor-layout`, `weather-location` (`auth`)
 
@@ -1993,10 +2020,14 @@ power actions). See [guides/scheduled-tasks.md](./guides/scheduled-tasks.md).
 |--------|------|------|---------|
 | GET | `/metrics/history?range=1h\|24h\|7d` | auth | `handle_metrics_history` — bucketed averages (`bucket_seconds` + `points[]`); every series is nullable and a gap is `null`, never `0` |
 | GET | `/metrics/latest` | auth | `handle_metrics_latest` — newest stored sample; `200` with `data: null` when nothing has been collected yet (fresh install, not a client error) |
+| GET | `/metrics/settings` | auth | `handle_metrics_settings_get` — `retention_days` with `default_days` / `min_days` / `max_days` |
+| PUT | `/metrics/settings` | admin | `handle_metrics_settings_update` — `{ "retention_days": 1..365 }`; out of range is a `400` naming the field, another role is a `403` |
 
 Read-only: samples are written only by the `metrics` collector loop. A series
 is `null` when its `/proc` (or thermal-zone) read failed — see
 [guides/metrics.md](./guides/metrics.md#null-semantics--a-gap-is-not-a-zero).
+A failed database read is a `500` (`json_internal_error`), never a `400`: the
+request was well formed.
 
 ## Host power — `power/*` (admin)
 
@@ -2093,12 +2124,13 @@ tenant. See [guides/backup-target.md](./guides/backup-target.md).
 
 | Method | Path | Auth | Handler |
 |--------|------|------|---------|
-| GET | `/backup-target` | auth | `handle_backup_target_state` — settings, tenants, `repos_root`, `rest_server_available`, `restic_available`, `service_active` |
-| PUT | `/backup-target/config` | **admin** | `handle_backup_target_settings_update` — `{ enabled, port, listen }` |
+| GET | `/backup-target` | auth | `handle_backup_target_state` — settings, tenants, `repos_root`, `rest_server_available`, `restic_available`, `service_active`, `retained` (orphaned repository directories with `name`/`repo_path`/`used_bytes`), `usage_error` when the on-disk usage pass fails |
+| PUT | `/backup-target/config` | **admin** | `handle_backup_target_settings_update` — `{ enabled, port, listen }`; `port` is a `u16` (1–65535) and an out-of-range value is refused while the body is parsed, so the screen checks the range before sending |
 | POST | `/backup-target/tenants` | **admin** | `handle_backup_tenant_create` — `{ name, quota_bytes }`; returns `token`, `repository_password`, `repository_url` **once** |
 | PUT/DELETE | `/backup-target/tenants/{id}` | **admin** | quota and verification toggle / delete the tenant row (repository left on disk) |
 | POST | `/backup-target/tenants/{id}/rotate` | **admin** | new token + repository password, returned once |
 | POST | `/backup-target/tenants/{id}/verify` | **admin** | `restic check` now (10-minute ceiling) |
+| POST | `/backup-target/retained/{name}/purge` | **admin** | `handle_backup_retained_purge` — delete the repository a removed tenant kept; refuses a live tenant's name and confines the path to the repository root |
 
 - **Secrets never come back.** Reads expose `has_token` and the last check
   outcome; the token is stored as SHA-256 and the repository password sealed

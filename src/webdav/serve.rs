@@ -198,7 +198,7 @@ fn into_axum(resp: http::Response<dav_server::body::Body>) -> Response {
 /// single place that rule lives, so WebDAV cannot drift from the Users page.
 async fn build_creds(state: &Arc<AppState>, username: &str) -> Result<WebdavCreds, String> {
     let is_admin = state.auth.is_admin(username).await;
-    let granted: HashMap<String, ResourcePermission> = if is_admin {
+    let mut granted: HashMap<String, ResourcePermission> = if is_admin {
         HashMap::new()
     } else {
         crate::handlers::resource_shares::effective_visible_resources(
@@ -214,11 +214,69 @@ async fn build_creds(state: &Arc<AppState>, username: &str) -> Result<WebdavCred
         })
         .collect()
     };
+
+    if !is_admin {
+        // Shares → Permissions writes the POSIX-ACL mirror in
+        // share_permissions. Keep those ACL-only grants working after an
+        // upgrade, but never replace an explicit resource_shares row
+        // (especially a direct/group `deny`, which must always win).
+        let repo = crate::storage::SharePermissionRepository::new(state.db.pool());
+        let mut legacy = repo
+            .get_for_grantee("user", username)
+            .await
+            .map_err(|e| e.to_string())?;
+        for group in crate::handlers::resource_shares::member_groups(username).await {
+            legacy.extend(
+                repo.get_for_grantee("group", &group)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        let mut legacy_granted = HashMap::new();
+        for permission in legacy {
+            merge_legacy_webdav_grant(&mut legacy_granted, permission);
+        }
+        for (name, level) in legacy_granted {
+            granted.entry(name).or_insert(level);
+        }
+    }
+
     Ok(WebdavCreds {
         username: username.to_string(),
         is_admin,
         granted: Arc::new(granted),
     })
+}
+
+/// Merge one legacy ACL-only grant into WebDAV's effective map. The caller
+/// resolves group membership first; this helper only applies the precedence
+/// and ACL-string mapping, so it is deterministic and unit-testable.
+fn merge_legacy_webdav_grant(
+    granted: &mut HashMap<String, ResourcePermission>,
+    permission: crate::storage::share_perm_repo::SharePermission,
+) {
+    if permission.share_type != "webdav" {
+        return;
+    }
+    let Ok(acl) = crate::permissions::PermissionService::parse_permission(&permission.permission)
+    else {
+        return;
+    };
+    let level = if acl.write {
+        ResourcePermission::Write
+    } else if acl.read {
+        ResourcePermission::Read
+    } else {
+        return;
+    };
+    granted
+        .entry(permission.share_name)
+        .and_modify(|current| {
+            if level.implies(*current) {
+                *current = level;
+            }
+        })
+        .or_insert(level);
 }
 
 /// Extracts `(username, password)` from an `Authorization: Basic` header.
@@ -311,5 +369,42 @@ mod tests {
         assert_eq!(normalized_prefix("dav"), Some("/dav".to_string()));
         assert_eq!(normalized_prefix("/dav"), Some("/dav".to_string()));
         assert_eq!(normalized_prefix("/dav/"), Some("/dav".to_string()));
+    }
+
+    #[test]
+    fn test_legacy_acl_grants_fill_only_missing_webdav_access() {
+        use crate::storage::share_perm_repo::SharePermission;
+        let now = chrono::DateTime::from_timestamp(0, 0).unwrap();
+        let legacy = |share: &str, kind: &str, permission: &str| SharePermission {
+            id: 1,
+            share_name: share.to_string(),
+            share_type: kind.to_string(),
+            grantee_type: "user".to_string(),
+            grantee_name: "alice".to_string(),
+            permission: permission.to_string(),
+            recursive: true,
+            created_at: now,
+            updated_at: now,
+        };
+        let mut legacy_granted = HashMap::new();
+        merge_legacy_webdav_grant(&mut legacy_granted, legacy("blocked", "webdav", "rwx"));
+        merge_legacy_webdav_grant(&mut legacy_granted, legacy("other", "smb", "rwx"));
+        merge_legacy_webdav_grant(&mut legacy_granted, legacy("media", "webdav", "r"));
+        merge_legacy_webdav_grant(&mut legacy_granted, legacy("media", "webdav", "rw"));
+        merge_legacy_webdav_grant(&mut legacy_granted, legacy("invalid", "webdav", "nope"));
+
+        assert!(!legacy_granted.contains_key("other"));
+        assert_eq!(
+            legacy_granted.get("media"),
+            Some(&ResourcePermission::Write)
+        );
+        assert!(!legacy_granted.contains_key("invalid"));
+
+        let mut granted = HashMap::from([("blocked".to_string(), ResourcePermission::Deny)]);
+        for (name, level) in legacy_granted {
+            granted.entry(name).or_insert(level);
+        }
+        assert_eq!(granted.get("blocked"), Some(&ResourcePermission::Deny));
+        assert_eq!(granted.get("media"), Some(&ResourcePermission::Write));
     }
 }

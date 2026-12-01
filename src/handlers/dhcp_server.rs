@@ -113,20 +113,35 @@ pub async fn handle_update(
         return ResponseHelper::json_error(e);
     }
 
-    // Check for conflicts if enabling DHCP
+    // Check for conflicts if enabling DHCP. The probe is advisory: `nmap`'s
+    // discovery listens for a fixed window and can miss a busy responder, so a
+    // negative result is *not* proof the LAN is clear (treating it as proof
+    // would refuse to enable the server at random). A positive result is the
+    // one reliable signal, and the card warns with it in the confirmation
+    // dialog, which already asks whether this appliance is the only address
+    // server. "Could not run" means `nmap` was declined and is reported, not
+    // folded into "no conflict" as the old code did.
     if req.config.dhcp_enabled {
-        let conflict = DhcpServerService::detect_conflict(&req.config.interface)
-            .await
-            .unwrap_or(false);
-
-        if conflict {
-            return ResponseHelper::json_error_with_status(
-                StatusCode::CONFLICT,
-                format!(
-                    "DHCP server already active on interface {}",
-                    req.config.interface
-                ),
-            );
+        match DhcpServerService::detect_conflict(&req.config.interface).await {
+            Ok(Some(responder)) => {
+                return ResponseHelper::json_error_with_status(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "Another DHCP server ({}) is already answering on {}. Turn it off first, or HomeVault and the router will hand out conflicting addresses.",
+                        responder, req.config.interface
+                    ),
+                );
+            }
+            Err(e) => {
+                return ResponseHelper::json_error_with_status(
+                    StatusCode::PRECONDITION_FAILED,
+                    format!(
+                        "{} — install the `nmap` package to let HomeVault check for an existing DHCP server before enabling this one.",
+                        e
+                    ),
+                );
+            }
+            Ok(None) => {}
         }
     }
 

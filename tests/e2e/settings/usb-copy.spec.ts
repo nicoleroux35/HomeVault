@@ -222,15 +222,13 @@ test.describe('USB one-touch copy', () => {
     await expect(page.locator('[data-testid="usb-notice"]')).toBeVisible();
   });
 
-  test('a rule with no name is refused client-side', async ({ page, request }) => {
+  test('a rule with no name cannot be submitted', async ({ page, request }) => {
     await seedSession(page, await apiLogin(request));
     const recorder = await mockUsb(page, { devices: [device()] });
     await openUsbCopy(page);
 
     await page.locator('[data-testid="usb-new-profile"]').click();
-    await page.locator('[data-testid="usb-save"]').click();
-
-    await expect(page.locator('[data-testid="usb-notice"]')).toBeVisible();
+    await expect(page.locator('[data-testid="usb-save"]')).toBeDisabled();
     expect(recorder.creates).toHaveLength(0);
   });
 

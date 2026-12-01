@@ -905,6 +905,76 @@ async fn timezone_is_validated_and_stored_per_task() {
 }
 
 #[tokio::test]
+async fn rename_keeps_the_run_summary_a_payload_change_resets_it() {
+    let (state, _tmp, _guard) = setup_state().await;
+    create_test_user(&state, "admin", "AdminPass123!", ADMIN_ROLE_ID).await;
+    let mut router = tasks_router(state.clone());
+    let admin = login(&mut router, "admin", "AdminPass123!").await;
+
+    let base = json!({
+        "name": "rename me", "task_type": "command", "cron": "0 0 1 1 *",
+        "payload": {"command": "/bin/true", "args": []}, "enabled": true
+    });
+    let (_, body) = send(
+        &mut router,
+        Method::POST,
+        "/api/scheduled-tasks",
+        Some(&admin),
+        Some(base.clone()),
+    )
+    .await;
+    let id = body["data"]["id"].as_str().expect("id").to_string();
+    send(
+        &mut router,
+        Method::POST,
+        &format!("/api/scheduled-tasks/{id}/run"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    let run = wait_for_run_to_finish(&mut router, &admin, &id).await;
+    let last_run_at = run["last_run_at"].clone();
+    assert_eq!(run["last_status"], "success");
+
+    // A rename keeps the summary: the task still does the same work.
+    let mut renamed = base.clone();
+    renamed["name"] = json!("renamed task");
+    let (status, body) = send(
+        &mut router,
+        Method::PUT,
+        &format!("/api/scheduled-tasks/{id}"),
+        Some(&admin),
+        Some(renamed),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "rename failed: {body}");
+    assert_eq!(body["data"]["name"], "renamed task");
+    assert_eq!(
+        body["data"]["last_status"], "success",
+        "a rename must not erase the last run: {body}"
+    );
+    assert_eq!(body["data"]["last_run_at"], last_run_at);
+
+    // Changing what the task runs does reset it.
+    let mut edited = base.clone();
+    edited["name"] = json!("renamed task");
+    edited["payload"] = json!({"command": "/bin/true", "args": ["x"]});
+    let (status, body) = send(
+        &mut router,
+        Method::PUT,
+        &format!("/api/scheduled-tasks/{id}"),
+        Some(&admin),
+        Some(edited),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "edit failed: {body}");
+    assert!(
+        body["data"]["last_status"].is_null(),
+        "a payload change invalidates the previous run summary: {body}"
+    );
+}
+
+#[tokio::test]
 async fn enable_toggle_keeps_the_run_summary() {
     let (state, _tmp, _guard) = setup_state().await;
     create_test_user(&state, "admin", "AdminPass123!", ADMIN_ROLE_ID).await;
@@ -947,6 +1017,10 @@ async fn enable_toggle_keeps_the_run_summary() {
     .await;
     assert_eq!(status, StatusCode::OK, "pause failed: {body}");
     assert_eq!(body["data"]["enabled"], false);
+    assert!(
+        body["data"]["next_run_at"].is_null(),
+        "a paused task has no next run: {body}"
+    );
     assert_eq!(
         body["data"]["last_status"], "success",
         "toggling used to reset the run summary"
@@ -963,6 +1037,10 @@ async fn enable_toggle_keeps_the_run_summary() {
     .await;
     assert_eq!(status, StatusCode::OK, "resume failed: {body}");
     assert_eq!(body["data"]["enabled"], true);
+    assert!(
+        body["data"]["next_run_at"].is_string(),
+        "re-enabling recomputes the next run: {body}"
+    );
 
     // Unknown id stays a clean 400 envelope.
     let (status, _) = send(

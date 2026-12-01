@@ -32,6 +32,14 @@
   import { IconServer, IconDatabase, IconThermometer, IconUsb, IconActivity, IconLock, IconLockOpen, IconKey, IconShieldCheckered, IconTrash, IconBolt, IconPlus, IconPlayerPlay, IconClock, IconAlertTriangle, IconStack, IconTool, IconCamera, IconArrowsExchange, IconArrowBackUp } from '$lib/icons/lucide';
   import { t, translate } from '$lib/stores/i18n';
   import { isAdmin } from '$lib/stores/auth';
+  import { localizeServerMessage } from '$lib/utils/serverMessages';
+  import {
+    byteParts,
+    diskRoleKey,
+    poolHealthKey,
+    scrubStateKey,
+    smartStatusKey,
+  } from '$lib/utils/storageDisplay';
 
   interface PhysicalDisk {
     name: string;
@@ -298,6 +306,8 @@
   let smartCapabilities: SmartCapabilities | null = null;
   let smartTestStatus: SmartTestStatus | null = null;
   let smartTestType = 'short';
+  /** Why the last SMART start failed — shown under the test controls. */
+  let smartTestError = '';
   let smartBusy = false;
   let smartPoller: ReturnType<typeof setInterval> | null = null;
   let removableRefreshInterval: ReturnType<typeof setInterval>;
@@ -498,7 +508,10 @@
   async function askSnapDelete(row: SnapshotScheduleRow) {
     if (await dlg.ask($t('storage.snapshots.delete_confirm_msg', { pool: row.pool }))) {
       try {
-        await api.deleteSnapshotSchedule(row.id);
+        const res = await api.deleteSnapshotSchedule(row.id);
+        if (!res.success) {
+          snapActionError = res.message || res.error || $t('storage.snapshots.delete_failed');
+        }
       } finally {
         await loadSnapshotSchedules();
       }
@@ -929,9 +942,49 @@
     return $t('storage.unknown');
   }
 
+  /** A disk's role, in the reader's language (the API sends `Data`, `RAID`…). */
+  function diskRoleLabel(role: string | null | undefined): string {
+    const key = diskRoleKey(role);
+    return key ? $t(key) : (role || $t('storage.not_assigned'));
+  }
+
+  /** S.M.A.R.T. verdict, in the reader's language. */
+  function smartStatusLabel(status: string | null | undefined): string {
+    const key = smartStatusKey(status);
+    return key ? $t(key) : (status || $t('storage.unknown'));
+  }
+
+  /**
+   * A virtual disk's health, in the reader's language. The raw kernel/tool word
+   * stays available as the tooltip, which is where an expert looks for it.
+   */
+  function healthLabel(health: string | null | undefined): string {
+    return $t(poolHealthKey(health));
+  }
+
+  /** A consistency check's state; descriptive tool output is shown as-is. */
+  function scrubLabel(status: string | null | undefined): string {
+    const key = scrubStateKey(status);
+    if (key) return $t(key);
+    // ZFS/Btrfs answer with their own `scan:`/`Status:` line (technical detail,
+    // shown verbatim), but the "Not available"/"No scrub in progress" branches
+    // are sentences and go through the catalogue.
+    return localizeServerMessage(status) || '';
+  }
+
+  /**
+   * A snapshot schedule's last outcome (`success`/`failed`/…) — the raw token
+   * was printed in a French screen as "failed".
+   */
+  function snapStatusLabel(status: string | null | undefined): string {
+    if (!status) return '—';
+    const key = `storage.snapshots.status_${status}`;
+    const label = $t(key);
+    return label === key ? status : label;
+  }
+
   function vdHealthy(v: VirtualDisk): boolean {
-    const h = (v.health || '').toLowerCase();
-    return h.includes('online') || h.includes('healthy') || h.includes('active') || h.includes('clean') || h.includes('optimal');
+    return poolHealthKey(v.health) === 'storage.vd_health_healthy';
   }
 
   async function scrubVirtualDisk(v: VirtualDisk) {
@@ -1041,8 +1094,14 @@
     virtualBusy = v.name;
     const r = await api.destroyVirtualDisk(v.name, v.name, dlg.password);
     virtualBusy = '';
+    // Reload on failure too: a teardown that unmounted the array and then
+    // aborted leaves the server showing it as unmounted, and the card used to
+    // keep the stale "· /mnt/raid/x" line from before the attempt.
     if (r.success) { await Promise.all([loadVirtualDisks(), loadDisks()]); }
-    else dlg.notify(r.message || r.error || translate('storage.vd_action_failed'));
+    else {
+      await loadVirtualDisks();
+      dlg.notify(r.message || r.error || translate('storage.vd_action_failed'));
+    }
   }
 
   // ── Cache tier ──
@@ -1466,6 +1525,7 @@
   async function handleSmartTestStart() {
     if (!selectedDisk || smartBusy) return;
     smartBusy = true;
+    smartTestError = '';
     try {
       const resp = await api.startDiskSmartTest(selectedDisk.name, smartTestType);
       if (resp.success) {
@@ -1473,10 +1533,12 @@
         smartTestStatus = { in_progress: true, progress_pct: 99, remaining_minutes: resp.data?.estimated_remaining_minutes || 0, last_result: null };
         startSmartPolling();
       } else {
-        dlg.notify(resp.message || resp.error || translate('common.action_failed'));
+        // Inline, next to the button: a notice behind the disk window left
+        // the person staring at an unchanged card.
+        smartTestError = resp.message || resp.error || translate('common.action_failed');
       }
     } catch (e) {
-      dlg.notify(e instanceof Error ? e.message : translate('common.action_failed'));
+      smartTestError = e instanceof Error ? e.message : translate('common.action_failed');
     } finally {
       smartBusy = false;
     }
@@ -1553,14 +1615,6 @@
     return slices;
   }
 
-  function smartLabel(status: string): { text: string; variant: string } {
-    switch (status) {
-      case 'Healthy': return { text: 'Healthy', variant: 'success' };
-      case 'Failed': return { text: 'Failed', variant: 'error' };
-      default: return { text: status || 'Unknown', variant: 'neutral' };
-    }
-  }
-
   function connLabel(type: string): string {
     return type?.toUpperCase() || '-';
   }
@@ -1571,6 +1625,7 @@
     showDiskModal = true;
     smartCapabilities = null;
     smartTestStatus = null;
+    smartTestError = '';
     showDiskUsage = false;
     loadSmartCapabilities();
   }
@@ -1582,22 +1637,17 @@
   }
 
   function capacityStr(bytes: number): string {
-    const tb = bytes / (1024 * 1024 * 1024 * 1024);
-    if (tb >= 0.9) return `${tb.toFixed(1)} TB`;
-    const gb = bytes / (1024 * 1024 * 1024);
-    return `${gb.toFixed(0)} GB`;
+    const { value, unit } = byteParts(bytes);
+    return `${value} ${unit}`;
   }
 
+  /** Capacity split for the card's big-number/small-unit typography. */
   function capacityMain(bytes: number): string {
-    const tb = bytes / (1024 * 1024 * 1024 * 1024);
-    if (tb >= 0.9) return tb.toFixed(1);
-    const gb = bytes / (1024 * 1024 * 1024);
-    return gb.toFixed(0);
+    return byteParts(bytes).value;
   }
 
   function capacityUnit(bytes: number): string {
-    const tb = bytes / (1024 * 1024 * 1024 * 1024);
-    return tb >= 0.9 ? 'TB' : 'GB';
+    return byteParts(bytes).unit;
   }
 
 
@@ -1625,6 +1675,24 @@
 >
   {#snippet icon()}
     <IconServer strokeWidth={1.8} />
+  {/snippet}
+
+  <!-- The guided-redundancy dialog used to be offered ONLY from the
+       virtual-disks empty state, so as soon as the machine had one array the
+       suggestions became unreachable — exactly when a user adds a disk and
+       wants to know what it could become. The toolbar entry appears on the
+       same tab once there is something to compare against; the empty state
+       keeps its own call to action so a fresh machine still has one click. -->
+  {#snippet toolbarRight()}
+    {#if $isAdmin && activeTab === 'virtual' && virtualDisks.length > 0}
+      <Button
+        variant="secondary"
+        data-testid="storage-guided-redundancy"
+        onclick={() => (showGuidedRedundancy = true)}
+      >
+        <IconTool size={16} /> {$t('storage.guided_redundancy')}
+      </Button>
+    {/if}
   {/snippet}
 
   {#if loading}
@@ -1687,7 +1755,7 @@
                   {/if}
                   <div class="flex items-center justify-between text-xs">
                     <span class="text-[var(--hv-shell-text-2)]">{$t('storage.smart')}</span>
-                    <span class={cn('font-semibold', disk.smart_status === 'Healthy' ? 'text-[var(--hv-success)]' : disk.smart_status === 'Failed' ? 'text-[var(--hv-error)]' : 'text-[var(--hv-warning)]')}>{disk.smart_status}</span>
+                    <span class={cn('font-semibold', disk.smart_status === 'Healthy' ? 'text-[var(--hv-success)]' : disk.smart_status === 'Failed' ? 'text-[var(--hv-error)]' : 'text-[var(--hv-warning)]')}>{smartStatusLabel(disk.smart_status)}</span>
                   </div>
                   <div class="flex items-center justify-between text-xs">
                     <span class="text-[var(--hv-shell-text-2)]">{$t('storage.partitions')}</span>
@@ -1714,7 +1782,7 @@
                   <span class="text-micro font-bold uppercase px-2 py-0.5 rounded-full bg-[var(--hv-shell-fill)] text-[var(--hv-shell-text-2)]">{vdKindLabel(p.pool_type)}</span>
                   <span class="text-xs text-[var(--hv-shell-text-2)]">{p.devices.length} {$t('storage.unit_disks')}{#if p.state && p.state !== 'unknown'} · {p.state}{/if}</span>
                   <span class="flex-1"></span>
-                  {#if isAdmin}
+                  {#if $isAdmin}
                     <Button variant="primary" disabled={importBusy === p.name} onclick={() => openImportModal(p)}><IconPlus size={16} /> {$t('storage.import_pool')}</Button>
                   {/if}
                 </div>
@@ -1753,7 +1821,7 @@
           <EmptyState data-testid="storage-empty" title={$t('storage.no_virtual_disks')} description={$t('storage.no_virtual_disks_hint')}>
             {#snippet iconSnippet()}<IconStack size={32} strokeWidth={1.8} />{/snippet}
             {#snippet action()}
-              {#if isAdmin}
+              {#if $isAdmin}
                 <Button variant="primary" onclick={() => showGuidedRedundancy = true}>
                   <IconTool size={16} /> {$t('storage.guided_redundancy')}
                 </Button>
@@ -1765,11 +1833,11 @@
             {#each virtualDisks as v (v.name)}
               <div data-testid="storage-vd-card" class="px-5 py-4 rounded-2xl bg-card border border-border shadow-[var(--hv-shell-shadow-card)]">
                 <div class="flex items-center gap-3 flex-wrap">
-                  <span class={cn('grid place-items-center w-10 h-10 rounded-lg flex-none', vdHealthy(v) ? 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]' : 'bg-[var(--hv-warning-bg)] text-[var(--hv-warning)]')}><IconStack size={20} /></span>
+                  <span class={cn('grid place-items-center w-10 h-10 rounded-lg flex-none', vdHealthy(v) ? 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]' : 'bg-[var(--hv-warning-bg)] text-[var(--hv-warning)]')}><IconStack size={20} /></span>
                   <div class="flex-1 min-w-0">
                     <div class="flex items-center gap-2 flex-wrap">
                       <span class="text-c-card-title font-bold text-[var(--hv-shell-text-strong)] font-[family-name:var(--hv-font-mono)]">{v.name}</span>
-                      <span class="text-micro font-bold uppercase px-2 py-0.5 rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary)]">{vdKindLabel(v.pool_type)}</span>
+                      <span class="text-micro font-bold uppercase px-2 py-0.5 rounded-full bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]">{vdKindLabel(v.pool_type)}</span>
                       {#if v.raid_profile}<span class="text-micro font-bold uppercase px-2 py-0.5 rounded-full bg-[var(--hv-shell-border-soft)] text-[var(--hv-shell-text-2)]">{v.raid_profile}</span>{/if}
                     </div>
                     <span class="text-xs text-[var(--hv-shell-text)]">
@@ -1777,9 +1845,9 @@
                       {#if v.mount_point} · {v.mount_point}{/if}
                     </span>
                   </div>
-                  <span class={cn('inline-flex items-center gap-1.5 text-c-xs font-semibold', vdHealthy(v) ? 'text-[var(--hv-success)]' : 'text-[var(--hv-warning)]')}>
+                  <span class={cn('inline-flex items-center gap-1.5 text-c-xs font-semibold', vdHealthy(v) ? 'text-[var(--hv-success)]' : 'text-[var(--hv-warning)]')} title={v.health || ''}>
                     {#if vdHealthy(v)}<IconShieldCheckered size={13} />{:else}<IconAlertTriangle size={13} />{/if}
-                    {v.health || $t('storage.unknown')}
+                    {healthLabel(v.health)}
                   </span>
                 </div>
                 <div class="mt-3">
@@ -1805,7 +1873,7 @@
                 {#if scrubStatus[v.name]}
                   <div class="mt-2 flex items-center gap-2 text-xs" data-testid="storage-vd-scrub-status">
                     {#if scrubStatus[v.name].in_progress}<IconActivity size={13} class="text-[var(--hv-primary)]" />{:else}<IconShieldCheckered size={13} class="text-[var(--hv-success)]" />{/if}
-                    <span class="text-[var(--hv-shell-text-2)]">{scrubStatus[v.name].status}</span>
+                    <span class="text-[var(--hv-shell-text-2)]">{scrubLabel(scrubStatus[v.name].status)}</span>
                   </div>
                 {/if}
               </div>
@@ -1971,7 +2039,7 @@
                       <ul class="m-0 mt-1.5 p-0 list-none flex flex-col gap-1">
                         {#each entry.devices as device (device.device)}
                           <li class="flex items-center gap-2 text-c-xs">
-                            <span class="px-1.5 py-0.5 rounded bg-[var(--hv-primary-light)] text-[var(--hv-primary)] font-bold uppercase">{device.kind === 'slog' ? $t('cache.zfs_kind_slog_short') : $t('cache.zfs_kind_l2arc_short')}</span>
+                            <span class="px-1.5 py-0.5 rounded bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)] font-bold uppercase">{device.kind === 'slog' ? $t('cache.zfs_kind_slog_short') : $t('cache.zfs_kind_l2arc_short')}</span>
                             <span class="font-[family-name:var(--hv-font-mono)] text-[var(--hv-shell-text-strong)] truncate">{device.device}</span>
                             <span class={cn('font-semibold', device.state === 'ONLINE' ? 'text-[var(--hv-success)]' : 'text-[var(--hv-error)]')}>{device.state}</span>
                             {#if device.read_errors + device.write_errors + device.checksum_errors > 0}
@@ -2048,7 +2116,7 @@
                 {#each cacheRuns.slice(0, 10) as run}
                   <div class="px-3 py-2 rounded-lg bg-[var(--hv-shell-border-soft)] border border-[var(--hv-shell-border)] text-xs">
                     <div class="flex items-center gap-2.5">
-                      <span class={cn('px-2 py-0.5 rounded-full font-bold uppercase', run.status === 'completed' ? 'bg-[var(--hv-success-bg)] text-[var(--hv-success)]' : run.status === 'partial' ? 'bg-[var(--hv-warning-bg)] text-[var(--hv-warning)]' : run.status === 'failed' ? 'bg-[var(--hv-error-bg)] text-[var(--hv-error)]' : 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]')}>{$t(`cache.run_status_${run.status}`)}</span>
+                      <span class={cn('px-2 py-0.5 rounded-full font-bold uppercase', run.status === 'completed' ? 'bg-[var(--hv-success-bg)] text-[var(--hv-success)]' : run.status === 'partial' ? 'bg-[var(--hv-warning-bg)] text-[var(--hv-warning)]' : run.status === 'failed' ? 'bg-[var(--hv-error-bg)] text-[var(--hv-error)]' : 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]')}>{$t(`cache.run_status_${run.status}`)}</span>
                       <span class="text-[var(--hv-shell-text-2)]">{new Date(run.started_at).toLocaleString()}</span>
                       <span class="ml-auto text-[var(--hv-shell-text-2)]">{run.files_moved} {$t('cache.files')} · {capacityStr(run.bytes_moved)}</span>
                     </div>
@@ -2140,7 +2208,7 @@
                         {$t('storage.snapshots.gfs_help', { h: String(row.gfs_hourly), d: String(row.gfs_daily), w: String(row.gfs_weekly), m: String(row.gfs_monthly), y: String(row.gfs_yearly) })}
                       </span>
                       {#if row.last_status === 'failed'}
-                        <span class="text-xs text-[var(--hv-danger)]" data-testid="snapshots-schedule-error">{row.last_error}</span>
+                        <span class="text-xs text-[var(--hv-danger)]" data-testid="snapshots-schedule-error">{localizeServerMessage(row.last_error)}</span>
                       {/if}
                     </div>
                     <div class="flex items-center gap-1">
@@ -2159,7 +2227,7 @@
                     </div>
                   </div>
                   <div class="flex items-center gap-3 mt-2 text-xs text-[var(--hv-shell-text-2)]">
-                    <span class="inline-flex items-center gap-1"><IconClock size={14} /> {row.last_status ?? '—'} {row.last_run_at ? new Date(row.last_run_at).toLocaleString() : ''}</span>
+                    <span class="inline-flex items-center gap-1"><IconClock size={14} /> {snapStatusLabel(row.last_status)} {row.last_run_at ? new Date(row.last_run_at).toLocaleString() : ''}</span>
                     {#if row.next_run_at}<span>→ {new Date(row.next_run_at).toLocaleString()}</span>{/if}
                     <span class={row.enabled ? 'text-[var(--hv-success)]' : 'text-[var(--hv-shell-text-2)]'}>{row.enabled ? $t('storage.snapshots.enabled') : $t('tasks.enabled_off')}</span>
                   </div>
@@ -2580,7 +2648,7 @@
   {#if selectedDisk}
     <div>
       <div class="flex items-center gap-3 mb-4">
-        <span class="grid place-items-center w-8 h-8 rounded-[9px] bg-[var(--hv-primary-light)] text-[var(--hv-primary)] flex-none"><IconServer size={20} /></span>
+        <span class="grid place-items-center w-8 h-8 rounded-badge bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)] flex-none"><IconServer size={20} /></span>
         <div class="min-w-0">
           <div class="text-sm font-semibold text-[var(--hv-shell-text-strong)] truncate">{selectedDisk.model || $t('health.unknown')}</div>
           <div class="text-xs text-[var(--hv-shell-text-2)] font-[family-name:var(--hv-font-mono)]">{selectedDisk.serial}</div>
@@ -2591,15 +2659,15 @@
         <div class="flex flex-col gap-0.5"><span class="text-micro font-bold uppercase tracking-wide text-[var(--hv-shell-text-3)]">{$t('storage.device')}</span><span class="text-sm font-medium text-[var(--hv-shell-text-strong)] font-[family-name:var(--hv-font-mono)]">{selectedDisk.device}</span></div>
         <div class="flex flex-col gap-0.5"><span class="text-micro font-bold uppercase tracking-wide text-[var(--hv-shell-text-3)]">{$t('common.size')}</span><span class="text-sm font-medium text-[var(--hv-shell-text-strong)]">{formatBytes(selectedDisk.size)}</span></div>
         <div class="flex flex-col gap-0.5"><span class="text-micro font-bold uppercase tracking-wide text-[var(--hv-shell-text-3)]">{$t('storage.connection')}</span><span class="text-sm font-medium text-[var(--hv-shell-text-strong)]">{connLabel(selectedDisk.connection_type)}</span></div>
-        <div class="flex flex-col gap-0.5"><span class="text-micro font-bold uppercase tracking-wide text-[var(--hv-shell-text-3)]">{$t('storage.role')}</span><span class="text-sm font-medium text-[var(--hv-shell-text-strong)]">{selectedDisk.role || $t('storage.not_assigned')}</span></div>
-        <div class="flex flex-col gap-0.5"><span class="text-micro font-bold uppercase tracking-wide text-[var(--hv-shell-text-3)]">{$t('storage.smart')}</span><span class={cn('text-sm font-semibold', selectedDisk.smart_status === 'Healthy' ? 'text-[var(--hv-success)]' : 'text-[var(--hv-error)]')}>{selectedDisk.smart_status}</span></div>
+        <div class="flex flex-col gap-0.5"><span class="text-micro font-bold uppercase tracking-wide text-[var(--hv-shell-text-3)]">{$t('storage.role')}</span><span class="text-sm font-medium text-[var(--hv-shell-text-strong)]">{diskRoleLabel(selectedDisk.role)}</span></div>
+        <div class="flex flex-col gap-0.5"><span class="text-micro font-bold uppercase tracking-wide text-[var(--hv-shell-text-3)]">{$t('storage.smart')}</span><span class={cn('text-sm font-semibold', selectedDisk.smart_status === 'Healthy' ? 'text-[var(--hv-success)]' : selectedDisk.smart_status === 'Failed' ? 'text-[var(--hv-error)]' : 'text-[var(--hv-warning)]')}>{smartStatusLabel(selectedDisk.smart_status)}</span></div>
         <div class="flex flex-col gap-0.5"><span class="text-micro font-bold uppercase tracking-wide text-[var(--hv-shell-text-3)]">{$t('storage.temperature')}</span><span class="text-sm font-medium text-[var(--hv-shell-text-strong)]">{#if selectedDisk.temperature != null}{selectedDisk.temperature.toFixed(0)}&deg;C{:else}&mdash;{/if}</span></div>
         <div class="flex flex-col gap-0.5"><span class="text-micro font-bold uppercase tracking-wide text-[var(--hv-shell-text-3)]">{$t('storage.partitions')}</span><span class="text-sm font-medium text-[var(--hv-shell-text-strong)]">{selectedDisk.partition_count}</span></div>
         <div class="flex flex-col gap-0.5"><span class="text-micro font-bold uppercase tracking-wide text-[var(--hv-shell-text-3)]">{$t('storage.errors')}</span><span class={cn('text-sm font-medium', selectedDisk.errors > 0 ? 'text-[var(--hv-error)]' : 'text-[var(--hv-shell-text-strong)]')}>{selectedDisk.errors}</span></div>
       </div>
 
       <div class="mt-5 pt-4 border-t border-[var(--hv-shell-border-soft)]">
-        <span class="text-micro font-bold uppercase tracking-wide text-[var(--hv-shell-text-3)]">{$t('storage.smart')} Test</span>
+        <span class="text-micro font-bold uppercase tracking-wide text-[var(--hv-shell-text-3)]">{$t('storage.smart_test_section')}</span>
         <div class="mt-2">
           {#if smartCapabilities === null}
             <div class="py-3"><Spinner size="sm" /></div>
@@ -2626,6 +2694,11 @@
           {/if}
           {#if smartTestStatus?.last_result && !smartTestStatus?.in_progress}
             <div class="flex items-center gap-1.5 mt-2 text-xs text-[var(--hv-shell-text-2)]"><IconClock size={12} /> <span>{$t('storage.smart_test_result', { result: smartTestStatus.last_result })}</span></div>
+          {/if}
+          {#if smartTestError}
+            <div class="mt-2" role="alert" data-testid="storage-smart-error">
+              <Alert variant="error">{smartTestError}</Alert>
+            </div>
           {/if}
         </div>
       </div>
@@ -2679,7 +2752,10 @@
       <p class="m-0 text-xs text-[var(--hv-shell-text-2)]">{$t('encryption.progress_hint')}</p>
     {:else}
       <label class="block text-c-label font-semibold text-[var(--hv-shell-text-strong)] mb-1" for="encDevice">{$t('encryption.device')}</label>
-      <select id="encDevice" class={encInput} bind:value={encryptDevice}><option value="">{$t('encryption.select_device')}</option>{#each encryptionAvailableDevices as d}<option value={d.name}>{d.name} &mdash; {d.model} ({formatBytes(d.size)})</option>{/each}</select>
+      <select id="encDevice" class={encInput} bind:value={encryptDevice} disabled={encryptionAvailableDevices.length === 0}><option value="">{$t('encryption.select_device')}</option>{#each encryptionAvailableDevices as d}<option value={d.name}>{d.name} &mdash; {d.model} ({formatBytes(d.size)})</option>{/each}</select>
+      {#if encryptionAvailableDevices.length === 0}
+        <p class="mt-1 mb-2 text-xs text-[var(--hv-shell-text-2)]" role="status" data-testid="storage-enc-no-device">{$t('encryption.no_free_device')}</p>
+      {/if}
       <label class="block text-c-label font-semibold text-[var(--hv-shell-text-strong)] mb-1" for="encFs">{$t('encryption.filesystem')}</label>
       <select id="encFs" class={encInput} bind:value={encryptFilesystem}><option value="ext4">ext4</option><option value="xfs">xfs</option><option value="btrfs">btrfs</option></select>
       <label class="block text-c-label font-semibold text-[var(--hv-shell-text-strong)] mb-1" for="encLabel">{$t('encryption.label')}</label>
@@ -2694,7 +2770,7 @@
   {#snippet footer()}
     <div class="flex gap-2.5 justify-end">
       <Button variant="ghost" onclick={() => showEncryptModal = false} disabled={!!encryptJobId}>{$t('common.cancel')}</Button>
-      <Button variant="primary" onclick={confirmEncryptVolume} disabled={encryptionBusy || !!encryptJobId}>{$t('encryption.encrypt_device')}</Button>
+      <Button variant="primary" onclick={confirmEncryptVolume} disabled={encryptionBusy || !!encryptJobId || encryptionAvailableDevices.length === 0}>{$t('encryption.encrypt_device')}</Button>
     </div>
   {/snippet}
 </Modal>
@@ -2800,7 +2876,7 @@
             <summary class="cursor-pointer text-c-label font-semibold text-[var(--hv-shell-text-strong)]">{$t('storage.vd_level_unsupported')}</summary>
             <ul class="mt-2 mb-0 pl-5 text-xs text-[var(--hv-shell-text-2)]">
               {#each levelRefusedOptions() as option (option.level)}
-                <li class="mb-1"><strong>{raidLevelLabel(option.level)}</strong> — {option.reason}</li>
+                <li class="mb-1"><strong>{raidLevelLabel(option.level)}</strong> — {localizeServerMessage(option.reason)}</li>
               {/each}
             </ul>
           </details>
@@ -2809,6 +2885,12 @@
           <IconAlertTriangle size={16} class="flex-none mt-px" />
           {$t('storage.vd_level_warning')}
         </p>
+        {#if levelValue === 'raid5' && levelPlan.member_count === 2}
+          <p class="mt-2 m-0 flex items-start gap-2 text-c-xs text-[var(--hv-warning-text)]" data-testid="storage-level-two-disk-raid5">
+            <IconAlertTriangle size={16} class="flex-none mt-px" />
+            {$t('storage.vd_level_raid5_two_disks')}
+          </p>
+        {/if}
         <label class="mt-3 flex min-h-11 items-center gap-2 text-c-label text-[var(--hv-shell-text-strong)] cursor-pointer">
           <input
             data-testid="storage-level-backup"
@@ -2838,4 +2920,8 @@
 <GuidedRedundancyDialog
   open={showGuidedRedundancy}
   onclose={() => (showGuidedRedundancy = false)}
+  onApplied={() => {
+    void loadDisks();
+    void loadVirtualDisks();
+  }}
 />

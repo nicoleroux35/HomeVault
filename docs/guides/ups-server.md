@@ -47,8 +47,29 @@ button.
   `upsd` taking it would make the dashboard unreachable.
 - **At least one client is required when enabled.** An open NUT server with no
   allowlist is not a configuration this appliance offers.
-- **Config files are written as root, 0600.** `sudo tee` under
-  `CONFIG_WRITE_TIMEOUT`, followed by `sudo chmod 0600`.
+- **`upsd.conf` / `upsd.users` are `root:nut` + `0640`.** `sudo tee` under
+  `CONFIG_WRITE_TIMEOUT`, then `sudo chown root:nut` and `sudo chmod 0640`.
+  `upsd` runs as the `nut` account and **cannot read a `0600 root:root` file**
+  (it answers `Can't open /etc/nut/upsd.users: Permission denied` and the unit
+  fails); `0640 root:nut` is the ownership NUT's own manual prescribes for the
+  two credential files.
+- **The password is stored verbatim.** NUT has no hashed form for
+  `upsd.users`: `upsd` compares the `password =` value against what the client
+  sends. (This was verified against a live `upsd 2.8.1` — raw/base64/hex
+  SHA-256 and MD5-crypt were all rejected while the plaintext authenticated.)
+  The old generator wrote the literal string `<hash>`, so **no remote monitor
+  could ever log in**; the protection is the file mode above, not a digest.
+  The secret is never echoed back: `UpsClient::password_hash` is
+  `skip_serializing`, so a saved credential cannot be read out through the API.
+- **`CERTFILE`/`CERTPATH` only when they exist.** `upsd` treats an unopenable
+  `CERTFILE` **and** a missing `CERTPATH` directory as fatal configuration
+  errors. Both were written unconditionally, so every appliance that never had a
+  certificate answered the Start button with "upsd started but is not running".
+  Each line is now emitted only when the file / directory is actually there.
+- **A client's `master` flag is `upsmon primary` + `actions = SET FSD`; a
+  non-master is `upsmon secondary` with no actions.** The old code gave every
+  client `upsmon master`, so a machine meant only to watch could still declare
+  itself primary.
 
 ## Orderly shutdown
 
@@ -59,8 +80,20 @@ The policy names the stages to run, in this order:
 | `stop_containers` | `docker ps -q`, then `docker stop -t 30 <ids>` | **implemented** |
 | `shutdown_vms` | graceful VM shutdown | **not available** — reported `skipped` |
 | `flush_restic` | drain pending backup work | **not available** — reported `skipped` |
-| `stop_shares` | `systemctl stop smbd nmbd nfs-server` | **implemented** |
-| `final_poweroff` | `sudo poweroff` | **implemented**, always runs |
+| `stop_shares` | `systemctl stop <unit>`, one unit per call | **implemented** |
+| `final_poweroff` | `sudo systemctl poweroff` | **implemented**, always runs |
+
+### Why the last two stages used to fail silently
+
+`stop_shares` ran `sudo systemctl stop smbd nmbd nfs-server`. Sudoers cannot
+express a multi-unit `systemctl stop`, and `src/setup.rs` grants one verb per
+unit, so the whole call was refused. `final_poweroff` ran `sudo poweroff`, but
+sudoers deliberately grants `systemctl poweroff` and **never** the bare
+`poweroff` binary (which bypasses systemd and the rest of the unit graph).
+Between them, the last two stages of a real UPS shutdown were refused — the
+appliance stayed up exactly when the battery was about to die. `stop_shares`
+now stops each unit in its own governed call, and `final_poweroff` uses
+`systemctl poweroff`.
 
 ### Why two stages are "not available" rather than "done"
 
@@ -86,10 +119,11 @@ anywhere.
 
 | Suite | What it covers |
 |-------|----------------|
-| `src/ups_server.rs` (`#[cfg(test)]`) | client validation (name, address, username), reserved ports, `max_clients` bounds, **skipped stages never report success**, unknown stage is an error |
+| `src/ups_server.rs` (`#[cfg(test)]`) | client validation (name, address, username), reserved ports, `max_clients` bounds, **`upsd.users` carries the real secret verbatim and only a primary holds `SET FSD`**, **`upsd.conf` advertises `CERTFILE`/`CERTPATH` only when they exist**, **a client without a password deserializes and is never echoed back**, **skipped stages never report success**, unknown stage is an error |
 | `src/handlers/ups_server.rs` (`#[cfg(test)]`) | config round-trip, `skipped` present in the HTTP payload |
 | `tests/ups_server_integration.rs` | availability, config validation, reserved ports |
 | `tests/phase4_auth_integration.rs` | `401` without a session, `403` for a member on every mutation, admin refused on an unconfirmed shutdown, admin never refused elsewhere |
+| `tests/e2e/settings/ups-server.spec.ts` | capability-absent state, allowlist (including the required password), shutdown policy and its "not available" notice, start/stop, the confirmation before a shutdown |
 
 ## Related
 

@@ -1616,6 +1616,31 @@ impl FileBrowser {
     #[cfg(not(unix))]
     fn preserve_metadata(_src_meta: &std::fs::Metadata, _dst: &Path) {}
 
+    /// The file's mode as three octal digits (`644`, `755`), the form an admin
+    /// types back into the "Change permissions" dialog.
+    ///
+    /// `format_permissions` above is a *display summary* — the owner triad only
+    /// (`rw-`). Deriving an octal mode from it, which the Explorer used to do,
+    /// loses the group and other bits entirely: a `0664` file was offered as
+    /// `006`, and applying that dialog's default locked the owner out of their
+    /// own file. The real mode is read here, from the same metadata.
+    ///
+    /// The setuid/setgid/sticky bits are masked out on purpose: the dialog's
+    /// allow-list is `^[0-7]{3,4}$`, and silently proposing a mode the user did
+    /// not expect is exactly the defect this replaces.
+    pub fn format_octal_mode(_metadata: &std::fs::Metadata) -> String {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            format!("{:03o}", _metadata.permissions().mode() & 0o777)
+        }
+
+        #[cfg(not(unix))]
+        {
+            "644".to_string()
+        }
+    }
+
     pub fn format_permissions(_metadata: &std::fs::Metadata) -> String {
         #[cfg(unix)]
         {
@@ -1744,6 +1769,53 @@ mod transfer_tests {
             let mode = std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o640);
         }
+    }
+
+    /// The "Change permissions" dialog must offer the file's real mode.
+    ///
+    /// Regression (2026-11-22): the Explorer rebuilt it from the listing's
+    /// `permissions` summary, which is the owner triad only — a 0664 file was
+    /// pre-filled as `006`, and applying the dialog locked the owner out of
+    /// their own file. `format_octal_mode` reads the real mode instead.
+    #[cfg(unix)]
+    #[test]
+    fn format_octal_mode_reports_the_real_mode_not_the_owner_triad() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for (mode, expected, owner_triad) in [
+            (0o664u32, "664", "rw-"),
+            (0o644u32, "644", "rw-"),
+            (0o755u32, "755", "rwx"),
+            (0o600u32, "600", "rw-"),
+            (0o444u32, "444", "r--"),
+        ] {
+            let path = dir.path().join(format!("f{mode:o}"));
+            std::fs::write(&path, b"x").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let meta = std::fs::metadata(&path).unwrap();
+            assert_eq!(
+                FileBrowser::format_octal_mode(&meta),
+                expected,
+                "mode {mode:o} must be offered as {expected}"
+            );
+            // The summary is unchanged: it is what the list column shows.
+            assert_eq!(FileBrowser::format_permissions(&meta), owner_triad);
+        }
+    }
+
+    /// The setuid/setgid/sticky bits are masked out: the dialog's allow-list is
+    /// three or four octal digits, and proposing 4755 for a 0755 file would be
+    /// a silent privilege change.
+    #[cfg(unix)]
+    #[test]
+    fn format_octal_mode_masks_the_special_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("suid");
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(FileBrowser::format_octal_mode(&meta), "755");
     }
 
     /// A verified copy must fail loudly if the destination cannot be written

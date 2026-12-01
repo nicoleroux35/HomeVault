@@ -32,7 +32,7 @@
 
 use crate::sse::progress::{JobType, PROGRESS_MANAGER};
 use crate::sse::ProgressEmitter;
-use crate::storage::{AntivirusRepository, NotificationRepository};
+use crate::storage::AntivirusRepository;
 use chrono::{DateTime, Utc};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -548,7 +548,6 @@ pub async fn resolve_threat(
 }
 
 async fn notify_scan(pool: Arc<sqlx::SqlitePool>, threats_found: u64, scan_path: &str) {
-    let repo = NotificationRepository::new(pool);
     let (title, severity, message) = if threats_found > 0 {
         (
             "Antivirus scan found threats",
@@ -565,9 +564,16 @@ async fn notify_scan(pool: Arc<sqlx::SqlitePool>, threats_found: u64, scan_path:
             format!("No threats found scanning '{}'.", scan_path),
         )
     };
-    let _ = repo
-        .create(title, &message, severity, "antivirus", "antivirus_scan")
-        .await;
+    crate::notification_engine::notify_with_pool(
+        pool,
+        "antivirus.scans",
+        title,
+        &message,
+        severity,
+        "antivirus",
+        "antivirus_scan",
+    )
+    .await;
 }
 
 /// Registers a new SSE progress job for a scan (a `Custom` job type — no

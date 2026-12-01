@@ -258,9 +258,12 @@ fn replace_live(route: &StaticRoute) -> Result<(), String> {
     if output.status.success() {
         Ok(())
     } else {
+        // One readable sentence, never the raw multi-line `sudo`/kernel dump:
+        // the UI has no locale for stderr and a French admin must still know
+        // what to check (same rule as every other host-command answer).
         Err(format!(
             "The kernel refused the route: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            crate::utils::process::describe_failure(&String::from_utf8_lossy(&output.stderr))
         ))
     }
 }
@@ -270,7 +273,7 @@ fn verify_live(route: &StaticRoute) -> Result<(), String> {
     if !output.status.success() {
         return Err(format!(
             "Could not read the route back: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            crate::utils::process::describe_failure(&String::from_utf8_lossy(&output.stderr))
         ));
     }
     let table = String::from_utf8_lossy(&output.stdout);

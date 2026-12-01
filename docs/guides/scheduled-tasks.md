@@ -24,8 +24,8 @@ per feature. Inspiration: OMV's `conf.system.cron.job` unified model.
 | `GET /scheduled-tasks` | admin | list with last-run summary + `next_run_at` |
 | `POST /scheduled-tasks` | admin | create; payload validated **at creation** |
 | `GET /scheduled-tasks/{id}` | admin | one task — the status endpoint of a started run |
-| `PUT /scheduled-tasks/{id}` | admin | update; resets the run summary (the type/payload changed) |
-| `POST /scheduled-tasks/{id}/enabled` | admin | `{"enabled": bool}` — toggles only, keeps the run summary |
+| `PUT /scheduled-tasks/{id}` | admin | update; resets the run summary **only when the type or payload changed** — a rename, a new cron or a new timezone keeps the last run's status (2026-11-21) |
+| `POST /scheduled-tasks/{id}/enabled` | admin | `{"enabled": bool}` — flips the switch, keeps the run summary, and sets `next_run_at` (NULL when pausing, recomputed from the stored cron when resuming; an unparseable cron answers `400 Invalid cron expression`) |
 | `DELETE /scheduled-tasks/{id}` | admin | delete (history goes too) |
 | `POST /scheduled-tasks/{id}/run` | admin | run now, regardless of cron; answers **`202`** + `{run_id, task_id, status}`; `409` while a run of that task is in progress |
 | `GET /scheduled-tasks/{id}/runs` | admin | run history, newest first (50) |
@@ -162,7 +162,17 @@ See [Power → Wake-on-LAN](./power.md#wake-on-lan-quick-win-qw-09).
   fixes the expression and re-enables the task — nothing is lost.
 - **The enable switch only flips the switch.** `POST /{id}/enabled` does not
   re-submit the task, so pausing does not erase the last-run summary the
-  screen is showing (the row used to send a full `PUT`, which resets it).
+  screen is showing (the row used to send a full `PUT`, which resets it). It
+  also owns `next_run_at`: a paused task has none, and resuming recomputes it
+  in the task's zone (a stored cron that no longer parses is refused with
+  `400 Invalid cron expression`). Before 2026-11-21 a paused task kept its old
+  `next_run_at`, so the table announced a run that would never happen.
+- **Only a change of *what runs* invalidates the last run.** `PUT` clears
+  `last_status`/`last_error` when `task_type` or the payload changed (compared
+  as parsed JSON, not as strings), and keeps them for a rename, a new schedule
+  or a new timezone. The old code cleared the status on every edit but kept
+  `last_run_at`, so a rename showed "Never run" next to the timestamp of its
+  last run.
 - Every endpoint is `require_admin` — tasks execute host actions.
 - Run output is truncated to 8000 chars so a chatty command cannot grow the
   DB unbounded.
@@ -192,7 +202,12 @@ See [Power → Wake-on-LAN](./power.md#wake-on-lan-quick-win-qw-09).
 - `frontend/src/lib/services/api.ts`: `getScheduledTasks`,
   `createScheduledTask`, `updateScheduledTask`, `setScheduledTaskEnabled`,
   `deleteScheduledTask`, `runScheduledTaskNow`, `getScheduledTaskRuns`.
-- i18n keys: `tasks.*` (4 locales at key parity).
+- i18n keys: `tasks.*` (4 locales at key parity). **Validation sentences are
+  translated client-side**: `TaskAction::from_parts` and the handler answer
+  English (`Command must be an absolute path …`, `Unknown timezone '…'`), and
+  `serverMessages.ts` now maps the whole set (`tasks.validation_*`,
+  `tasks.already_running`) — before 2026-11-21 a French modal printed them
+  verbatim. Keep the two lists in step when a new refusal is added.
 
 ## Tests
 

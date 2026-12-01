@@ -48,6 +48,30 @@ Without `HV_VM_BASE_URL` every VM spec skips itself with a message, so the
 suite can sit in the repo (and in an optional CI job) without failing on a
 machine that has no VM. `HV_VM_HOSTNAME` is only used by the mDNS assertion.
 
+## Local test harness (`test-fixer`)
+
+The OpenCode `test-fixer` agent drives the whole suite through one script:
+`.opencode/scripts/hv-test.sh` (local OpenCode tooling, not part of a
+production checkout). It mirrors the CI stage order and reclaims disk between
+stages.
+
+```bash
+.opencode/scripts/hv-test.sh disk                 # free space + target size
+.opencode/scripts/hv-test.sh clean [--deep]       # artefacts / incremental
+.opencode/scripts/hv-test.sh parity               # fmt, clippy, build, lib, integration
+.opencode/scripts/hv-test.sh audit                # cargo audit + npm audit
+.opencode/scripts/hv-test.sh coverage             # frontend coverage + ratchet, Rust coverage
+.opencode/scripts/hv-test.sh installer            # installer/tests/*.test.sh
+.opencode/scripts/hv-test.sh serve [--fresh]      # seeded scratch instance (PORT=8099)
+.opencode/scripts/hv-test.sh e2e [--only=a,b,design,visual,compat,login]
+```
+
+The agent also performs a **real-user pass** through the Playwright MCP on the
+scratch instance (`serve`): every app, its primary action, notifications and
+error messages. Sudo is authorised for the specific tests that genuinely need
+root (PAM, mount/mdadm probes, root-only installer scenarios); never for
+`cargo`/`npm`/`npx`.
+
 ## Server environment variables
 
 Read by the running binary (not by `dev-instance.sh`):
@@ -65,6 +89,7 @@ Read by the running binary (not by `dev-instance.sh`):
 | `HOMEVAULT_BTRFS_MAINTENANCE` | `0`/`false`/`no`/`off` disables the built-in conditional balance + weekly TRIM loop; on by default (P1-22) |
 | `HOMEVAULT_WEEKLY_HEALTH_REPORT` | `0`/`false`/`no`/`off` disables the weekly aggregated health notification; on by default (P2-12) |
 | `HOMEVAULT_WITNESS_URL` / `HOMEVAULT_WITNESS_NODE` / `HOMEVAULT_WITNESS_TOKEN` / `HOMEVAULT_WITNESS_TTL` | third-site replication witness: base URL, this node's lease name, optional bearer token and lease TTL (10–86 400 s, default 60). Unset = no witness (P2-15) |
+| `HOMEVAULT_OLLAMA_URL` | base URL of the Ollama daemon for the AI assistant and the knowledge base (default `http://localhost:11434`). Production never sets it. It exists so a test can prove the **offline** path deterministically: `tests/rag_integration.rs` asserted "an embedding failure is an error, not an empty result" by assuming no Ollama ran, and that assertion broke the moment this host installed the assistant — the test failed *because the product worked*. Point it at an unreachable port to exercise the failure path anywhere |
 
 ## Versioned client/server contract
 

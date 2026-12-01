@@ -56,6 +56,42 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         return Ok(());
     }
 
+    // Bare-metal restore drill (P2-9): a fresh install has no admin session
+    // yet, so the Settings route cannot be used before the restore. Reads the
+    // database read-only and prints the same report; exit 0 only when the
+    // recovery chain is fully verified.
+    //
+    //   homevault --restore-drill [--data-dir /var/lib/homevault]
+    //
+    // The optional passphrase for an encrypted archive comes from
+    // HV_BACKUP_PASSPHRASE, never from argv (shell history).
+    if std::env::args().nth(1).as_deref() == Some("--restore-drill") {
+        let mut base = homevault::config::paths::base_dir();
+        let mut args = std::env::args().skip(2);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--data-dir" => {
+                    base = args
+                        .next()
+                        .map(std::path::PathBuf::from)
+                        .ok_or("--data-dir needs a path")?;
+                }
+                other => return Err(format!("unknown option for --restore-drill: {other}").into()),
+            }
+        }
+        let passphrase = std::env::var("HV_BACKUP_PASSPHRASE").ok();
+        let rt = tokio::runtime::Runtime::new()?;
+        let report = rt.block_on(homevault::restore_drill::run_offline(
+            &base,
+            passphrase.as_deref().filter(|value| !value.is_empty()),
+        ))?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report.ready {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         // Propagate the failure instead of swallowing it: a refused start (for

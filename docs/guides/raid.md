@@ -8,6 +8,11 @@ lives in the [Storage](./storage.md) app's "Virtual disks" tab.
 > The RAID/Storage split was **inverted** on 2026-09-06. The words
 > "pool"/"grappe"/"array" are out of the RAID UI/i18n; RAID never lists or
 > destroys anything.
+>
+> The launcher's caution string (`desktop.app_raid_info`) used to say "Creating
+> or deleting an array erases its member disks" — a leftover from before the
+> inversion, and the only place in the product still claiming RAID deletes
+> anything. It now names the creation alone, in all four locales.
 
 ## Backend
 
@@ -196,7 +201,7 @@ Storage's "Change RAID level" action. Two gates run **before** any command:
    |---|---|---|
    | RAID 0 | RAID 5 | needs at least 3 members |
    | RAID 0 | RAID 10 | even member count, at least 4 |
-   | RAID 1 | RAID 5 | needs at least 3 members |
+   | RAID 1 | RAID 5 | **exactly 2 members** (see below) |
    | RAID 5 | RAID 6 | needs at least 4 members |
    | RAID 6 | RAID 5 | same member count |
 
@@ -204,9 +209,18 @@ Storage's "Change RAID level" action. Two gates run **before** any command:
    changes the on-disk layout and requires a copy; RAID 0 → RAID 6 and
    RAID 1 → RAID 6 are two steps (through RAID 5). The pure matrix is
    `raid_level_change_refusal`; the current member count from
-   `mdadm --detail` decides whether the target minimum is met (a RAID 1 of two
-   disks cannot become RAID 5 until a third disk is added — the API says "add
-   a disk first").
+   `mdadm --detail` decides whether the target minimum is met (a RAID 5 of
+   three disks cannot become RAID 6 until a fourth disk is added — the API
+   says "add a disk first").
+
+   **RAID 1 → RAID 5 is two-device only.** mdadm refuses the conversion for
+   any other shape with `mdadm: Can only convert a 2-device array to RAID5`
+   (verified live, mdadm 4.3), so the plan refuses a 3+-member RAID 1 and
+   names the alternative instead of offering an action that always failed
+   *after* the admin had ticked the backup box. The accepted two-device
+   conversion keeps both disks: the result is a 2-disk RAID 5, which has no
+   parity until a third disk is added, and the dialog says so before the
+   action is confirmed.
 2. **The backup acknowledgement.** `backup_confirmed` must be `true`: a level
    change rewrites the first stripes in a critical section, and mdadm requires
    an **off-array** `--backup-file`. HomeVault derives that file under
@@ -229,8 +243,12 @@ The Storage card's dialog lists only the allowed targets and, behind a
 "why other levels are not offered" details block, every refused target with
 its reason. The backup checkbox must be ticked before the action enables, and
 the warning says the array is rewritten in place and the server must not be
-stopped until the reshape completes. i18n keys are `storage.vd_level_*` in all
-four locales.
+stopped until the reshape completes. A two-disk RAID 1 → RAID 5 conversion
+additionally warns that the resulting RAID 5 has no parity until a third disk
+is added. i18n keys are `storage.vd_level_*` in all four locales, and every
+refusal sentence the plan returns is translated through
+`frontend/src/lib/utils/serverMessages.ts`, so the dialog reads in the
+interface language.
 
 The old `GET /storage/raid` (list) route still exists for compatibility, and
 `POST /storage/raid/{name}/rebuild` is reused by Storage's Rebuild button.
@@ -268,7 +286,9 @@ nothing). The deadline table lives in
   `.rl-progress-track > span`, `.rl-disk-row.selectable`, `.rl-fs-card`,
   `#raidName`. During the tracked job the footer shows the milestone +
   percent bar and locks the wizard; the in-use rows stay listed (dimmed,
-  non-interactive, with the server's `reason` and a SMART chip). Six types are
+  non-interactive, with the server's `reason` — translated through
+  `localizeServerMessage`, so a French admin reads "il a 1 périphérique enfant"
+  rather than the API's English sentence — and a SMART chip). Six types are
   offered (0/1/5/6/10/Z3); picking **RAID Z3** selects ZFS and disables the
   other filesystems with a visible reason. Beyond the level minimum the wizard
   offers "hot spares" for the extra disks on mdadm **and ZFS** (not Btrfs);

@@ -1189,6 +1189,92 @@ impl SnapshotService {
             .ok_or_else(|| SnapError::PoolNotFound(format!("{} is not mounted", pool)))
     }
 
+    /// Path of the snapshot created by [`Self::create_btrfs_snapshot`]. Shared
+    /// with the restic pre-backup mount so both stages agree on the exact
+    /// `.snapshots/<name>` directory instead of mounting the live subvolume.
+    pub fn btrfs_snapshot_path(pool: &str, name: &str) -> Result<String, SnapError> {
+        let mount_point = Self::resolve_btrfs_mount(pool)?;
+        Ok(format!(
+            "{}/.snapshots/{name}",
+            mount_point.trim_end_matches('/')
+        ))
+    }
+
+    /// The actual Btrfs subvolume path behind a replication job's
+    /// `source_dataset`.
+    ///
+    /// A Btrfs "pool" is identified by its filesystem label, so a job stores
+    /// the label (optionally followed by a subvolume path, `hvpool/photos`).
+    /// `btrfs subvolume snapshot` needs a real path, never the label, so this
+    /// maps the stored value onto the mounted filesystem:
+    /// `hvpool` → the pool mount point, `hvpool/photos` → `<mount>/photos`.
+    pub fn btrfs_source_subvolume(pool: &str, source_dataset: &str) -> Result<String, SnapError> {
+        let mount_point = Self::resolve_btrfs_mount(pool)?;
+        let relative = source_dataset
+            .strip_prefix(pool)
+            .unwrap_or("")
+            .trim_start_matches('/');
+        if relative.is_empty() {
+            Ok(mount_point)
+        } else {
+            Ok(format!(
+                "{}/{}",
+                mount_point.trim_end_matches('/'),
+                relative
+            ))
+        }
+    }
+
+    /// Creates a **read-only** Btrfs snapshot of `source_subvolume` under
+    /// `<mount>/.snapshots/<name>`, returning the snapshot path.
+    ///
+    /// Replication needs `-r`: `btrfs send` refuses a read-write subvolume
+    /// ("subvolume … is not read-only"), so a snapshot made by the generic
+    /// [`Self::create_btrfs_snapshot`] can never be streamed. Kept separate so
+    /// rollback/safety snapshots (which stay writable) are unaffected.
+    pub fn create_btrfs_readonly_snapshot(
+        pool: &str,
+        source_subvolume: &str,
+        name: &str,
+    ) -> Result<String, SnapError> {
+        let mount_point = Self::resolve_btrfs_mount(pool)?;
+        let snapshots_dir = format!("{}/.snapshots", mount_point.trim_end_matches('/'));
+        // sudo mkdir, not std::fs::create_dir_all: the pool mount point root is
+        // owned by root (see `create_btrfs_snapshot`). `-p` is idempotent, so
+        // the already-mounted `@snapshots` directory is fine.
+        let mkdir_output = run_timed(
+            Command::new("sudo")
+                .arg("mkdir")
+                .args(["-p", &snapshots_dir]),
+            SNAPSHOT_WRITE_TIMEOUT,
+        )
+        .map_err(SnapError::CommandFailed)?;
+        if !mkdir_output.status.success() {
+            return Err(SnapError::CommandFailed(
+                String::from_utf8_lossy(&mkdir_output.stderr).to_string(),
+            ));
+        }
+        let snapshot_path = format!("{snapshots_dir}/{name}");
+        let output = run_timed(
+            Command::new("sudo").arg("btrfs").args([
+                "subvolume",
+                "snapshot",
+                "-r",
+                source_subvolume,
+                &snapshot_path,
+            ]),
+            SNAPSHOT_WRITE_TIMEOUT,
+        )
+        .map_err(SnapError::CommandFailed)?;
+        if !output.status.success() {
+            return Err(SnapError::CommandFailed(
+                String::from_utf8_lossy(&output.stderr).to_string(),
+            ));
+        }
+        info!("Created read-only Btrfs snapshot: {}", snapshot_path);
+        Ok(snapshot_path)
+    }
+
     fn list_btrfs_snapshots(pool: &str) -> Result<Vec<Snapshot>, SnapError> {
         let mount_point = Self::resolve_btrfs_mount(pool)?;
 
@@ -1288,7 +1374,7 @@ impl SnapshotService {
                 String::from_utf8_lossy(&mkdir_output.stderr).to_string(),
             ));
         }
-        let snapshot_path = format!("{}/{}", snapshots_dir, name);
+        let snapshot_path = format!("{}/{}", snapshots_dir.trim_end_matches('/'), name);
 
         let mut args = vec!["subvolume".to_string(), "snapshot".to_string()];
         args.push(source.to_string());

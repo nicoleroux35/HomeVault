@@ -59,6 +59,13 @@ pub struct SyncJob {
     pub last_message: Option<String>,
     /// ISO-8601 instant the scheduler will consider the job due.
     pub next_run_at: Option<String>,
+    /// The admin's "delete extra files" choice. `false` (the default) runs
+    /// `rclone copy`, which leaves destination-only files alone; `true` runs
+    /// `rclone sync`, which makes the destination identical. Stored so a
+    /// scheduled run cannot invent a destructive intent the admin never
+    /// expressed (the column is `delete_extras` because `DELETE` is a SQLite
+    /// keyword).
+    pub delete_extras: bool,
 }
 
 /// Which cadence a job uses.
@@ -109,7 +116,7 @@ macro_rules! columns {
     () => {
         "id, name, source_type, source, source_path, dest_type, destination, dest_path, \
          created_at, schedule_kind, interval_minutes, cron_expr, last_run_at, last_status, \
-         last_message, next_run_at"
+         last_message, next_run_at, delete_extras"
     };
 }
 
@@ -148,6 +155,9 @@ pub struct NewSyncJob {
     pub schedule_kind: ScheduleKind,
     pub interval_minutes: Option<i64>,
     pub cron_expr: Option<String>,
+    /// The admin's "delete extra files" choice, persisted so a scheduled run
+    /// keeps it (see [`SyncJob::delete_extras`]).
+    pub delete_extras: bool,
 }
 
 impl NewSyncJob {
@@ -245,8 +255,8 @@ impl SyncJobRepository {
         let result = sqlx::query(
             "INSERT INTO sync_jobs
                 (name, source_type, source, source_path, dest_type, destination, dest_path, created_at,
-                 schedule_kind, interval_minutes, cron_expr, next_run_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 schedule_kind, interval_minutes, cron_expr, next_run_at, delete_extras)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(job.name.trim())
         .bind(&job.source_type)
@@ -260,6 +270,7 @@ impl SyncJobRepository {
         .bind(job.interval_minutes)
         .bind(job.cron_expr.as_deref().map(str::trim))
         .bind(next_run.map(|t| t.to_rfc3339()))
+        .bind(job.delete_extras)
         .execute(self.pool.as_ref())
         .await?;
         Ok(result.last_insert_rowid())
@@ -471,6 +482,7 @@ mod tests {
             schedule_kind: kind,
             interval_minutes: interval,
             cron_expr: cron.map(str::to_string),
+            delete_extras: false,
         }
     }
 
@@ -528,6 +540,7 @@ mod tests {
             last_status: None,
             last_message: None,
             next_run_at: Some(finished.to_rfc3339()),
+            delete_extras: false,
         };
         assert_eq!(
             next_run_after(&stored, finished),

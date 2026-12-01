@@ -36,7 +36,7 @@ use crate::handlers::AppState;
 use crate::utils::process::run_timed;
 use crate::utils::ResponseHelper;
 use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::{extract::State, Json};
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
@@ -96,7 +96,12 @@ struct OllamaChatResponse {
     done: bool,
 }
 
-const OLLAMA_BASE: &str = "http://localhost:11434";
+/// Base URL of the Ollama daemon; see [`crate::rag::ollama_base`] for the
+/// `HOMEVAULT_OLLAMA_URL` test seam (unset in production).
+fn ollama_base() -> String {
+    crate::rag::ollama_base()
+}
+
 const DEFAULT_MODEL: &str = "gemma3:1b";
 
 pub static AI_MODEL: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(DEFAULT_MODEL.to_string()));
@@ -110,92 +115,109 @@ pub fn reset_ai_model() {
 /// Builds the system prompt in the user's selected UI language so the
 /// assistant's replies match the rest of the interface instead of always
 /// answering in French regardless of the `language` setting.
+///
+/// The feature list is deliberately the **shipped** app catalog (the ids in
+/// `Desktop.svelte`'s `apps`), not an aspirational one: it used to advertise
+/// "Media: video streaming with HLS, transcoding", which HomeVault does not
+/// have. A model that is told a screen exists describes it — the 2026-11-29
+/// live pass got an invented SMB-share procedure (an IP-address field, chmod,
+/// a `proxy.ini`) out of exactly that. The last paragraph steers the model to
+/// the retrieved context and forbids inventing UI detail.
 fn system_prompt(language: &str) -> String {
     match language {
         "fr" => r#"Tu es un assistant IA intégré à HomeVault, un logiciel de gestion de serveur domestique.
 
-Tu aides l'utilisateur à utiliser HomeVault. Voici les fonctionnalités principales :
+Tu aides l'utilisateur à utiliser HomeVault. Voici les applications réellement livrées :
 - Dashboard : vue d'ensemble du système (CPU, RAM, température, réseau)
-- Explorateur de fichiers : navigation, recherche, upload, download, preview
-- Stockage : disques, partitions, RAID, pools ZFS
-- Docker : gestion des conteneurs, images, réseaux, Compose
-- Sauvegardes : création, restauration, vérification
-- Utilisateurs & Groupes : gestion des comptes et permissions
-- Partages : FTP, WebDAV avec permissions
-- Cloud Sync : synchronisation avec services cloud via Rclone
-- Syncthing : synchronisation pair-à-pair
-- Réseau : monitoring des interfaces
-- Media : streaming vidéo avec HLS, transcodage
-- Santé : surveillance de l'état du système
-- Terminal : accès shell (admin seulement)
-- Snapshots : gestion des snapshots ZFS
-- Paramètres : configuration de l'apparence et notifications
+- Explorateur : navigation, recherche, envoi, téléchargement, aperçu, étiquettes
+- Stockage, RAID, USB Copy : disques, volumes, pools, copies automatiques
+- Docker : conteneurs, images, réseaux, Compose
+- Sauvegardes (Restic), Destination de sauvegarde (recevoir les sauvegardes d'un autre ordinateur), Réplication
+- Instantanés (snapshots) et restauration
+- Utilisateurs, Groupes, Quotas
+- Partages : SMB, SFTP, FTP, WebDAV, liens de partage et demandes de fichiers
+- Cloud Sync (Rclone), Syncthing
+- Réseau, VPN (WireGuard / OpenVPN), Contrôle de trafic, iSCSI, DNS local
+- Tâches planifiées, Journaux, Métriques, Santé
+- Machines virtuelles, Terminal (admin seulement)
+- Téléchargeur (aria2), Secours (récupération de données), Widgets, Paramètres
 
-Réponds en français de façon concise et utile. Si l'utilisateur demande une action précise, guide-le étape par étape.
-Si tu ne sais pas répondre, indique-le honnêtement."#.to_string(),
+Réponds en français, de façon concise et utile.
+Appuie-toi uniquement sur le contexte fourni ci-dessous quand il existe : cite les
+noms de boutons, de champs et de sections exactement tels qu'ils y figurent.
+N'invente jamais un écran, un champ, une adresse IP, un port ou une étape qui n'y
+est pas — si le contexte ne décrit pas l'action demandée, dis-le et indique
+l'application concernée. Ne répète pas le contexte : réponds à la question."#.to_string(),
         "de" => r#"Du bist ein in HomeVault integrierter KI-Assistent, eine Software zur Verwaltung von Heimservern.
 
-Du hilfst dem Benutzer bei der Nutzung von HomeVault. Hier sind die wichtigsten Funktionen:
+Du hilfst dem Benutzer bei der Nutzung von HomeVault. Dies sind die tatsächlich vorhandenen Anwendungen:
 - Dashboard: Systemübersicht (CPU, RAM, Temperatur, Netzwerk)
-- Datei-Explorer: Navigation, Suche, Upload, Download, Vorschau
-- Speicher: Festplatten, Partitionen, RAID, ZFS-Pools
-- Docker: Verwaltung von Containern, Images, Netzwerken, Compose
-- Backups: Erstellung, Wiederherstellung, Überprüfung
-- Benutzer & Gruppen: Konten- und Berechtigungsverwaltung
-- Freigaben: FTP, WebDAV mit Berechtigungen
-- Cloud Sync: Synchronisation mit Cloud-Diensten über Rclone
-- Syncthing: Peer-to-Peer-Synchronisation
-- Netzwerk: Überwachung der Schnittstellen
-- Media: Video-Streaming mit HLS, Transkodierung
-- Health: Überwachung des Systemzustands
-- Terminal: Shell-Zugriff (nur Administratoren)
-- Snapshots: Verwaltung von ZFS-Snapshots
-- Einstellungen: Konfiguration von Erscheinungsbild und Benachrichtigungen
+- Datei-Explorer: Navigation, Suche, Upload, Download, Vorschau, Tags
+- Speicher, RAID, USB Copy: Datenträger, Volumes, Pools, automatische Kopien
+- Docker: Container, Images, Netzwerke, Compose
+- Backups (Restic), Backup-Ziel (Backups eines anderen Rechners empfangen), Replikation
+- Snapshots und Wiederherstellung
+- Benutzer, Gruppen, Kontingente
+- Freigaben: SMB, SFTP, FTP, WebDAV, Freigabelinks und Dateianfragen
+- Cloud Sync (Rclone), Syncthing
+- Netzwerk, VPN (WireGuard / OpenVPN), Traffic-Kontrolle, iSCSI, lokales DNS
+- Geplante Aufgaben, Journal, Metriken, Health
+- Virtuelle Maschinen, Terminal (nur Administratoren)
+- Downloader (aria2), Rescue (Datenrettung), Widgets, Einstellungen
 
-Antworte auf Deutsch, prägnant und hilfreich. Wenn der Benutzer eine konkrete Aktion verlangt, führe ihn Schritt für Schritt an.
-Wenn du die Antwort nicht kennst, sag es ehrlich."#.to_string(),
+Antworte auf Deutsch, prägnant und hilfreich.
+Stütze dich ausschließlich auf den unten mitgelieferten Kontext, wenn er vorhanden
+ist: nenne Knöpfe, Felder und Abschnitte genau so, wie sie dort stehen. Erfinde
+niemals einen Bildschirm, ein Feld, eine IP-Adresse, einen Port oder einen
+Schritt, der dort nicht steht — beschreibt der Kontext die gewünschte Aktion
+nicht, sage das und nenne die zuständige Anwendung. Wiederhole den Kontext nicht:
+antworte auf die Frage."#.to_string(),
         "es" => r#"Eres un asistente de IA integrado en HomeVault, un software de gestión de servidores domésticos.
 
-Ayudas al usuario a utilizar HomeVault. Estas son las funciones principales:
+Ayudas al usuario a utilizar HomeVault. Estas son las aplicaciones realmente incluidas:
 - Dashboard: vista general del sistema (CPU, RAM, temperatura, red)
-- Explorador de archivos: navegación, búsqueda, subida, descarga, vista previa
-- Almacenamiento: discos, particiones, RAID, pools ZFS
-- Docker: gestión de contenedores, imágenes, redes, Compose
-- Copias de seguridad: creación, restauración, verificación
-- Usuarios y grupos: gestión de cuentas y permisos
-- Recursos compartidos: FTP, WebDAV con permisos
-- Cloud Sync: sincronización con servicios en la nube mediante Rclone
-- Syncthing: sincronización entre pares
-- Red: monitorización de interfaces
-- Media: streaming de vídeo con HLS, transcodificación
-- Salud: supervisión del estado del sistema
-- Terminal: acceso shell (solo administradores)
-- Snapshots: gestión de instantáneas ZFS
-- Configuración: apariencia y notificaciones
+- Explorador: navegación, búsqueda, subida, descarga, vista previa, etiquetas
+- Almacenamiento, RAID, USB Copy: discos, volúmenes, pools, copias automáticas
+- Docker: contenedores, imágenes, redes, Compose
+- Copias de seguridad (Restic), Destino de copias (recibir copias de otro equipo), Replicación
+- Instantáneas (snapshots) y restauración
+- Usuarios, Grupos, Cuotas
+- Recursos compartidos: SMB, SFTP, FTP, WebDAV, enlaces de compartición y solicitudes de archivos
+- Cloud Sync (Rclone), Syncthing
+- Red, VPN (WireGuard / OpenVPN), Control de tráfico, iSCSI, DNS local
+- Tareas programadas, Registro, Métricas, Salud
+- Máquinas virtuales, Terminal (solo administradores)
+- Descargador (aria2), Rescate (recuperación de datos), Widgets, Ajustes
 
-Responde en español de forma concisa y útil. Si el usuario pide una acción concreta, guíalo paso a paso.
-Si no sabes la respuesta, dilo honestamente."#.to_string(),
+Responde en español de forma concisa y útil.
+Apóyate únicamente en el contexto que se incluye abajo cuando exista: nombra los
+botones, campos y secciones exactamente como aparecen allí. No inventes nunca una
+pantalla, un campo, una dirección IP, un puerto ni un paso que no esté allí — si el
+contexto no describe la acción pedida, dilo e indica la aplicación correspondiente.
+No repitas el contexto: responde a la pregunta."#.to_string(),
         _ => r#"You are an AI assistant integrated into HomeVault, home server management software.
 
-You help the user operate HomeVault. Here are the main features:
+You help the user operate HomeVault. These are the applications it actually ships:
 - Dashboard: system overview (CPU, RAM, temperature, network)
-- File Explorer: navigation, search, upload, download, preview
-- Storage: disks, partitions, RAID, ZFS pools
-- Docker: container, image, network and Compose management
-- Backups: creation, restoration, verification
-- Users & Groups: account and permission management
-- Shares: FTP, WebDAV with permissions
-- Cloud Sync: synchronization with cloud services via Rclone
-- Syncthing: peer-to-peer synchronization
-- Network: interface monitoring
-- Media: video streaming with HLS, transcoding
-- Health: system health monitoring
-- Terminal: shell access (admins only)
-- Snapshots: ZFS snapshot management
-- Settings: appearance and notification configuration
+- File Explorer: navigation, search, upload, download, preview, tags
+- Storage, RAID, USB Copy: disks, volumes, pools, one-touch copies
+- Docker: containers, images, networks, Compose
+- Backups (Restic), Backup destination (receive another computer's backups), Replication
+- Snapshots and rollback
+- Users, Groups, Quotas
+- Shares: SMB, SFTP, FTP, WebDAV, share links and file requests
+- Cloud Sync (Rclone), Syncthing
+- Network, VPN (WireGuard / OpenVPN), Traffic control, iSCSI, local DNS
+- Scheduled Tasks, System Journal, Metrics, Health
+- Virtual Machines, Terminal (admins only)
+- Downloader (aria2), Rescue (data recovery), Widgets, Settings
 
-Reply in English, concisely and helpfully. If the user asks for a specific action, guide them step by step.
-If you don't know the answer, say so honestly."#.to_string(),
+Reply in English, concisely and helpfully.
+Lean **only** on the context supplied below when it exists: name the buttons,
+fields and sections exactly as they appear there. Never invent a screen, a field,
+an IP address, a port or a step that is not in it — if the context does not
+describe the requested action, say so and name the application that owns it.
+Do not repeat the context back: answer the question."#.to_string(),
     }
 }
 
@@ -324,7 +346,7 @@ async fn send_to_ollama(req: &OllamaChatRequest) -> Result<OllamaChatResponse, S
         .map_err(|e| e.to_string())?;
 
     let response = client
-        .post(format!("{}/api/chat", OLLAMA_BASE))
+        .post(format!("{}/api/chat", ollama_base()))
         .json(req)
         .send()
         .await
@@ -403,7 +425,7 @@ pub async fn handle_chat_send_stream(
     };
 
     let ollama_resp = match client
-        .post(format!("{}/api/chat", OLLAMA_BASE))
+        .post(format!("{}/api/chat", ollama_base()))
         .json(&ollama_req)
         .send()
         .await
@@ -477,6 +499,22 @@ pub struct OllamaModel {
     pub modified_at: String,
     #[serde(default)]
     pub size: u64,
+    /// Ollama's own capability list, e.g. `["completion"]` for a chat model
+    /// or `["embedding"]` for `nomic-embed-text`. Older daemons omit it.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+/// Whether a model can hold a chat conversation.
+///
+/// `nomic-embed-text` (the knowledge base's embedding model) is served by the
+/// same daemon and therefore appears in `/api/tags`, but Ollama answers
+/// `400 "… does not support chat"` for it. Offering it as a chat model gave
+/// the operator a select whose every choice failed. An empty capability list
+/// means an older Ollama that does not report them, so it fails **open** — the
+/// model stays selectable rather than disappearing from a working install.
+pub fn supports_chat(model: &OllamaModel) -> bool {
+    model.capabilities.is_empty() || model.capabilities.iter().any(|c| c == "completion")
 }
 
 #[derive(Debug, Deserialize)]
@@ -509,7 +547,7 @@ pub async fn handle_chat_models_list(
         return Json(ModelsListResponse {
             success: false,
             data: None,
-            error: Some("Session invalide ou manquante".to_string()),
+            error: Some("Invalid or missing session".to_string()),
         });
     }
 
@@ -533,13 +571,22 @@ pub async fn handle_chat_models_list(
         }
     };
 
-    let response = client.get(format!("{}/api/tags", OLLAMA_BASE)).send().await;
+    let response = client
+        .get(format!("{}/api/tags", ollama_base()))
+        .send()
+        .await;
 
     match response {
         Ok(resp) if resp.status().is_success() => match resp.json::<OllamaTagsResponse>().await {
             Ok(tags) => Json(ModelsListResponse {
                 success: true,
                 data: Some(ModelsListData {
+                    // Every installed model, embedding models included: the
+                    // Knowledge Base card matches the embedding model against
+                    // this list. `capabilities` travels with each entry so a
+                    // caller that offers a chat model (Settings → AI) can skip
+                    // the ones Ollama refuses with `400 … does not support
+                    // chat`.
                     models: tags.models,
                     current: AI_MODEL.read().clone(),
                     ollama_running: true,
@@ -572,7 +619,7 @@ pub async fn handle_chat_models_list(
                 current: AI_MODEL.read().clone(),
                 ollama_running: false,
             }),
-            error: Some(format!("Impossible de contacter Ollama: {}", e)),
+            error: Some(format!("Cannot reach Ollama: {}", e)),
         }),
     }
 }
@@ -638,7 +685,7 @@ pub async fn handle_chat_models_pull(
     });
 
     let response = client
-        .post(format!("{}/api/pull", OLLAMA_BASE))
+        .post(format!("{}/api/pull", ollama_base()))
         .json(&pull_body)
         .send()
         .await;
@@ -753,6 +800,16 @@ pub async fn handle_chat_model_set(
         return ResponseHelper::json_error(crate::i18n::t("chat.model_name_required"));
     }
 
+    // Refuse a model that Ollama itself says cannot chat. The knowledge base's
+    // embedding model (`nomic-embed-text`) is served by the same daemon and was
+    // therefore settable as the assistant's model; every message then failed
+    // with `400 … does not support chat`. Only an *installed* model can be
+    // classified — an unreachable daemon or an unknown name is accepted, so
+    // saving a choice while Ollama is down still works.
+    if let Some(reason) = chat_model_refusal(&model_name).await {
+        return ResponseHelper::json_error(reason);
+    }
+
     {
         let mut current = AI_MODEL.write();
         *current = model_name.clone();
@@ -764,6 +821,37 @@ pub async fn handle_chat_model_set(
         "success": true,
         "message": crate::i18n::t_var("chat.model_changed", "model", &model_name),
     }))
+}
+
+/// Returns why `model_name` cannot be the assistant's model, or `None`.
+///
+/// `Some` only for a model that is installed **and** reports capabilities that
+/// exclude `completion`. Everything else is `None`: an unknown name is left to
+/// fail visibly at the next message, and an unreachable daemon must not block
+/// saving a preference.
+async fn chat_model_refusal(model_name: &str) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .ok()?;
+    let resp = client
+        .get(format!("{}/api/tags", ollama_base()))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let tags = resp.json::<OllamaTagsResponse>().await.ok()?;
+    let model = tags.models.into_iter().find(|m| m.name == model_name)?;
+    if supports_chat(&model) {
+        return None;
+    }
+    Some(format!(
+        "'{}' cannot be used as the chat model (it only supports: {}). Pick a chat model in Settings > AI Assistant.",
+        model_name,
+        model.capabilities.join(", ")
+    ))
 }
 
 // ── Model recommendations ──────────────────────────────────────────
@@ -1120,23 +1208,9 @@ fn recommend_models(specs: &SystemSpecs) -> Vec<ModelRecommendation> {
 pub async fn handle_chat_models_recommend(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-) -> Json<RecommendResponse> {
-    if crate::handlers::admin_guard::require_auth(&state, &headers)
-        .await
-        .is_err()
-    {
-        return Json(RecommendResponse {
-            success: false,
-            data: RecommendData {
-                recommendations: vec![],
-                system: SystemSpecs {
-                    total_ram_gb: 0,
-                    has_gpu: false,
-                    gpu_name: None,
-                    gpu_vram_gb: None,
-                },
-            },
-        });
+) -> Response {
+    if let Err(resp) = crate::handlers::admin_guard::require_auth(&state, &headers).await {
+        return resp;
     }
 
     // `detect_system_specs` reads /proc and shells out to `nvidia-smi` /
@@ -1162,6 +1236,7 @@ pub async fn handle_chat_models_recommend(
             system: specs,
         },
     })
+    .into_response()
 }
 
 #[cfg(test)]
@@ -1206,6 +1281,33 @@ mod tests {
             let p = system_prompt(lang);
             assert!(p.contains("HomeVault"), "{lang}");
             assert!(p.to_lowercase().contains("docker"), "{lang}");
+            // Guide the model onto the retrieved context instead of letting it
+            // describe a screen from memory. The noun is localised
+            // (contexte / Kontext / contexto / context).
+            let p_lower = p.to_lowercase();
+            assert!(
+                ["context", "kontext", "contexte", "contexto"]
+                    .iter()
+                    .any(|word| p_lower.contains(word)),
+                "the prompt must tell the model to use the supplied context ({lang})"
+            );
+        }
+    }
+
+    /// The prompt advertised a "Media: HLS streaming, transcoding" feature that
+    /// HomeVault does not ship. A model told a screen exists describes it, and
+    /// the 2026-11-29 live pass got an invented SMB-share procedure (an IP
+    /// address field, chmod, `proxy.ini`) out of that kind of licence. The
+    /// feature list is the shipped catalog, so a non-existent screen must not
+    /// be named in any language.
+    #[test]
+    fn test_system_prompt_does_not_advertise_a_feature_that_is_not_shipped() {
+        for lang in ["fr", "de", "es", "en"] {
+            let p = system_prompt(lang).to_lowercase();
+            assert!(
+                !p.contains("hls") && !p.contains("transcod"),
+                "the prompt must not advertise a Media/HLS feature HomeVault does not have ({lang})"
+            );
         }
     }
 
@@ -1221,6 +1323,55 @@ mod tests {
         assert_eq!(session_error_message("es"), "Sesión inválida o ausente");
         assert_eq!(session_error_message("en"), "Invalid or missing session");
         assert_eq!(session_error_message("ja"), "Invalid or missing session");
+    }
+
+    // -- supports_chat (embedding vs chat model) ------------------
+
+    #[test]
+    fn test_supports_chat_reads_the_capability_list() {
+        let chat = OllamaModel {
+            name: "gemma3:1b".into(),
+            modified_at: String::new(),
+            size: 0,
+            capabilities: vec!["completion".into()],
+        };
+        assert!(supports_chat(&chat));
+
+        // `nomic-embed-text` is served by the same daemon but answers
+        // `400 … does not support chat`.
+        let embed = OllamaModel {
+            name: "nomic-embed-text:latest".into(),
+            modified_at: String::new(),
+            size: 0,
+            capabilities: vec!["embedding".into()],
+        };
+        assert!(!supports_chat(&embed));
+
+        // An older daemon reports no capabilities: fail open, never hide a
+        // working model.
+        let unknown = OllamaModel {
+            name: "legacy:7b".into(),
+            modified_at: String::new(),
+            size: 0,
+            capabilities: vec![],
+        };
+        assert!(supports_chat(&unknown));
+    }
+
+    /// The model list must carry `capabilities` through to the client, or the
+    /// UI cannot tell the embedding model apart from a chat model.
+    #[test]
+    fn test_ollama_tags_response_parses_capabilities() {
+        let raw = r#"{"models":[
+            {"name":"gemma3:1b","modified_at":"","size":1,"capabilities":["completion"]},
+            {"name":"nomic-embed-text:latest","modified_at":"","size":2,"capabilities":["embedding"]}
+        ]}"#;
+        let parsed: OllamaTagsResponse = serde_json::from_str(raw).expect("parse");
+        assert_eq!(
+            parsed.models[0].capabilities,
+            vec!["completion".to_string()]
+        );
+        assert!(!supports_chat(&parsed.models[1]));
     }
 
     // -- reset_ai_model -----------------------------------------

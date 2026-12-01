@@ -13,7 +13,7 @@ Handlers in `src/handlers/auth.rs`; service in `src/auth/service.rs`; types in
 |----------|------|-------|
 | `POST /auth/login` | public | returns session token; `requires_2fa: true` if 2FA enabled. An account past its `users.expires_at` horizon (migration 050) is refused with `401 Account has expired` before the password is verified — see `users.md` `Account expiry`. Also sets a `hv_session` cookie (proxy-only). `429` when the per-IP throttle or the per-account lockout trips. The response also carries `must_change_password` (an admin-chosen password — see `users.md`): the client routes to the forced-change screen. |
 | `POST /auth/2fa/verify` | public | completes login with TOTP code; same IP throttle as `/auth/login` |
-| `POST /auth/2fa/setup` | auth | `action`: `generate`/`verify`/`disable`/`status`/`backup_codes` |
+| `POST /auth/2fa/setup` | auth | `action`: `generate`/`verify`/`disable`/`status`/`backup_codes`. A wrong confirmation password or a wrong TOTP code is a **`400`** (`{success:false,message}`), never a `401` — see the invariant below |
 | `POST /auth/logout` | auth | invalidates the session, clears the cookie |
 | `GET /auth/me` | auth | current user + roles |
 | `POST /auth/recovery-code` | auth | generate the one-time recovery code (400 if one exists unless `?regenerate=true`) |
@@ -212,7 +212,7 @@ eyeballed. The rules that bind it, and what enforces each one:
 | HIG rule | Here |
 |---|---|
 | "Prefer keeping a box relatively small in comparison with its containing view" | `min(100% - 2rem, 380px)` — a single 380px card on any desktop, shrinking to 343px on a 375px phone |
-| "Use padding and alignment to communicate additional grouping" | one hairline between header and form; grouped rows via `gap`, never nested boxes |
+| "Use padding and alignment to communicate additional grouping" | one card, header separated by padding alone (no hairline — the 2026-11-27 request); grouped rows via `gap`, never nested boxes |
 | "Provide a succinct introductory title" (sentence case, no punctuation) | `<h1>HomeVault</h1>`, exactly one `<h1>` per screen |
 | "Order content by relative importance" (top → leading) | brand → step → fields → CTA |
 | "Align elements to make them easier to scan" | every field on one leading rail: icon, label, input share the left edge |
@@ -262,6 +262,14 @@ ceiling, deterministic card width) and `tests/e2e/login/login.spec.ts`.
   Source guards in `admin_guard.rs` fail the build if a module defines its own
   `require_admin`/`require_auth` again; behaviour is pinned by
   `tests/auth_guard_integration.rs` (ROADMAP X.7/X.8).
+- **A step-up refusal is a `400`, never a `401` (2026-11-21).** `401` means "no
+  valid session" and the SPA acts on it globally: `api.parseResponse()` clears
+  the token and returns to `/login`. `POST /auth/2fa/setup`'s `verify` and
+  `disable` actions answered `401` for a wrong confirmation password or a wrong
+  TOTP code, so mistyping a code **signed the owner out of the whole appliance**
+  and the inline error never rendered (E2E `account.spec.ts` 7.4 / 8.4). They
+  answer `400 {success:false,message}` now; the token stays valid. Keep the
+  sign-in step (`/auth/2fa/verify`, no session yet) at `401`.
 - No screen is frozen since 2026-09-12 — describe behaviour here, and when you
   do edit the Login/Setup-Wizard/auth source, keep this guide and the suites
   (`tests/auth_integration.rs`, `tests/e2e/login`) in the same change.

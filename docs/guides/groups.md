@@ -17,7 +17,22 @@ Handlers in `src/handlers/groups.rs`; service in `src/groups.rs`
 | `POST /groups/{name}/members` | admin | add member `{ username }` — must be an existing HomeVault user |
 | `DELETE /groups/{name}/members/{username}` | admin | remove member |
 | `GET /groups/users` | admin | available users |
-| `GET /users/{username}/groups` | admin/self | groups of a user |
+| `GET /users/{username}/groups` | admin/self | groups of a user — a HomeVault account with **no Linux identity** (host sync off, a bare dev/CI process) is a member of no OS group and answers `200 []`; an account with no `users` row is still a `400` |
+
+**Status contract (2026-11-21).** Every endpoint that mutates a Linux group
+shells out to `sudo groupadd` / `groupdel` / `groupmod` / `usermod`. When the
+service account holds the installation's sudoers rule the call succeeds
+(`200`); when it does not — a bare dev process, an unprivileged runner, a
+missing `/etc/sudoers.d/homevault` — the answer is **`503` with the sudoers
+sentence**, never a `400` and never a `500`. `group_failure()` in
+`handlers/groups.rs` classifies it (`utils::process::is_privilege_failure`) and
+`describe_failure` turns the raw `sudo: a terminal is required to read the
+password` into an actionable message. A genuinely bad request (`User 'x' not
+found`, a refused name, the protected group) stays a `400`; a missing group is
+`400` too, but on a host without the grant `groupdel` refuses before it can
+report "does not exist", so `DELETE /groups/{name}` also answers `503` there.
+The frontend prints the translated capability sentence
+(`server.sudo_denied`) in the page banner.
 
 ### Rename and description (2026-10-20)
 
@@ -105,16 +120,41 @@ page resolves the whole list's memberships in **one** hop
   and one Save button. It is read-only for the protected admin group
   (`groups-meta-readonly`). Saving a rename re-hydrates the pane from the
   reloaded list, so the next save targets the new name.
+- **A failed read is never rendered as an empty state (2026-11-21).** Each of
+  the three loads keeps the rows already on screen and says why it failed, in
+  the reader's language:
+  - `/groups` → `groups-load-err` banner above the rail, so a broken `getent`
+    no longer reads as "Aucun groupe";
+  - `GET /groups/{name}` → `groups-members-err` replaces the checklist, and the
+    member Save button disappears — an empty checklist would look like "nobody
+    is in this group" and a save from it would look like a mass removal;
+  - `GET /transfer-quotas/group/{name}` → `groups-quota-err` banner and the
+    quota Save button is **disabled**: the form is still at its defaults, so
+    saving would have replaced the group's real limits with "no limit".
+- The page-level error banner (`groups-err`) is `role="alert"`, the success
+  messages (`groups-ok`) are `role="status"`, so an async result is announced
+  instead of only changing colour.
 - `src/groups.rs` also backs the Users page's group assignment, so edits to one
   must be checked against the other (a regression once hid the real admin group
   from this page).
 
 ## Invariants
 
-- The `homevault_admin` group is hidden and protected here too
-  (`GroupService::is_admin_group`). It cannot be deleted/renamed through this API.
-  The optional host-root group `homevault_hostadmin` is protected the same way
-  and is not listed as an ordinary group: it is an explicit operator-only grant.
+- The `homevault_admin` group is **listed read-only**, not hidden: it appears in
+  the rail with the "Système" badge, its Identity card explains that the sudo
+  grant is not renameable, and membership is read-only here
+  (`groups-meta-readonly`, `groups-warn`). It cannot be deleted or renamed
+  through this API (`GroupService::is_admin_group` fails the mutation). The
+  optional host-root group `homevault_hostadmin` is filtered out of the list
+  entirely and protected the same way: it is an explicit operator-only grant,
+  never a checkbox.
+- A user's OS group list distinguishes the two "not there" cases: an existing
+  HomeVault account with **no Linux identity** answers `200 []` (member of no
+  OS group — the state a bare dev/CI process creates), while an account with no
+  `users` row stays `400`. The Users pane rendered the old shell-out error
+  (`Failed to get user groups: User not found: …`) verbatim in a French UI.
+- A privileged mutation the host refuses is a **`503` capability refusal**, not
+  a `400` and not a `500` (see the status contract above).
 - A member must be an existing HomeVault account: `create_group` provisions a
   Linux account for every member, so an unchecked name creates an unmanaged OS
   account.

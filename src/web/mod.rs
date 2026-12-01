@@ -24,6 +24,7 @@
 
 use axum::{
     extract::{ConnectInfo, State},
+    response::IntoResponse,
     routing::{delete, get, post, put},
     Json, Router,
 };
@@ -59,9 +60,9 @@ use crate::handlers::{
     },
     avatars::{handle_avatar_preview, handle_update_my_avatar, handle_user_avatar},
     backup_target::{
-        handle_backup_target_settings_update, handle_backup_target_state,
-        handle_backup_tenant_create, handle_backup_tenant_delete, handle_backup_tenant_rotate,
-        handle_backup_tenant_update, handle_backup_tenant_verify,
+        handle_backup_retained_purge, handle_backup_target_settings_update,
+        handle_backup_target_state, handle_backup_tenant_create, handle_backup_tenant_delete,
+        handle_backup_tenant_rotate, handle_backup_tenant_update, handle_backup_tenant_verify,
     },
     cache::{
         handle_cache_mover_run, handle_cache_mover_runs, handle_cache_pools_get,
@@ -532,7 +533,17 @@ fn get_memory_usage() -> f64 {
     0.0
 }
 
-async fn server_info(ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Json<serde_json::Value> {
+async fn server_info(
+    State(state): State<AppStateArc>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> axum::response::Response {
+    // The caller's own address is not a credential. It is disclosed only to a
+    // signed-in user, like every other server identity read.
+    if let Err(resp) = crate::handlers::admin_guard::require_auth(&state, &headers).await {
+        return resp;
+    }
+
     let settings = crate::config::Settings::load();
     let port = settings.port;
 
@@ -543,11 +554,12 @@ async fn server_info(ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Json<serde_j
         format!("{}:{}", host, port)
     };
 
-    Json(json!({
+    axum::Json(json!({
         "ip": host,
         "port": port,
         "display_address": display_ip
     }))
+    .into_response()
 }
 
 /// Build the axum [`Router`] with all API routes and middleware layers.
@@ -842,6 +854,21 @@ pub fn create_app(state: AppStateArc) -> Router {
         .route(
             "/api/settings/config-backup/restore",
             post(crate::handlers::config_backup::handle_config_backup_restore),
+        )
+        // FIAB-04: automatic off-machine export of the database + configuration.
+        .route(
+            "/api/settings/offsite-export",
+            get(crate::handlers::offsite_export::handle_offsite_export_status)
+                .put(crate::handlers::offsite_export::handle_offsite_export_update),
+        )
+        .route(
+            "/api/settings/offsite-export/run",
+            post(crate::handlers::offsite_export::handle_offsite_export_run),
+        )
+        // FIAB-21: local, redacted diagnostic bundle (admin download).
+        .route(
+            "/api/settings/diagnostics",
+            get(crate::handlers::diagnostics::handle_diagnostics_download),
         )
         .route("/api/settings/export", get(handle_settings_export))
         .route("/api/settings/import", post(handle_settings_import))
@@ -1723,6 +1750,13 @@ pub fn create_app(state: AppStateArc) -> Router {
         .route(
             "/api/backup-target/tenants/{id}/verify",
             post(handle_backup_tenant_verify),
+        )
+        // Retained (kept) repositories of a deleted tenant: listed with the
+        // state, purged by name. Without this the data a delete deliberately
+        // kept had no route out of the product.
+        .route(
+            "/api/backup-target/retained/{name}/purge",
+            post(handle_backup_retained_purge),
         )
         // Snapshot replication (P2.4): scheduled catch-up on a dedicated
         // host over SSH or a local dataset (see docs/guides/replication.md).
@@ -2762,6 +2796,9 @@ pub fn create_app(state: AppStateArc) -> Router {
     // Nest the VM console WebSocket under /api/vm (just /console/ws).
     let api_with_terminal = api_with_terminal.nest("/api/vm", vm_ws_api);
 
+    // Session gate. Runs before every handler extractor, so an anonymous
+    // caller always sees `401` even when the query/body is malformed. Public
+    // flows and capability transports are exempt (`middleware::api_auth`).
     // Login auto-block (QW-05): an address with a live ban is refused before any
     // handler runs, but only when the request carries no session — a session
     // granted before the ban is not revoked here (that is what "revoke sessions"
@@ -2810,6 +2847,16 @@ pub fn create_app(state: AppStateArc) -> Router {
         crate::middleware::explorer_access_middleware,
     ));
 
+    // The session gate is the OUTERMOST API layer: an unknown or expired token
+    // must answer `401` before CSRF (403) or the body extractors (400/422) run,
+    // which is the documented contract (docs/API.md). It used to be added
+    // first, i.e. innermost, so a mutation with a bad session and no CSRF got a
+    // body-less 403 and the SPA showed a JSON-parse error.
+    let api_with_terminal = api_with_terminal.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        crate::middleware::api_auth_middleware,
+    ));
+
     // Cache lifetimes are set per file by the `spa` handlers themselves (see
     // `spa::asset_response` + `CACHE_IMMUTABLE` / `CACHE_REVALIDATE`), not by
     // a blanket layer here: a layer applied after the merges below would also
@@ -2822,6 +2869,16 @@ pub fn create_app(state: AppStateArc) -> Router {
         .route("/static/{*path}", get(serve_static_file))
         .layer(cors)
         .layer(RequestBodyLimitLayer::new(10 * 1024 * 1024 * 1024))
+        // Framework refusals (malformed JSON, 405, 415, CSRF without body,
+        // unknown /api path) get the same JSON envelope as a handler refusal.
+        // It must sit **inside** `CompressionLayer`: reading a response body
+        // that compression already encoded embedded brotli/gzip bytes in
+        // `message` ("\u001b\u007f\u0000\u0000D…") for every browser request
+        // (found 2026-11-25 on the Destinations port field, 422 on an
+        // out-of-range `u16`).
+        .layer(axum::middleware::from_fn(
+            crate::middleware::api_errors::normalize_api_errors,
+        ))
         .layer(CompressionLayer::new().br(true).gzip(true))
         .layer(TraceLayer::new_for_http())
         // Outermost: inject CSP / HSTS / X-Frame-Options / nosniff /
@@ -3112,6 +3169,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     .await;
             }
         }
+    });
+    // FIAB-04: automatic off-machine export (disabled until an admin selects a
+    // remote restic repository).
+    crate::scheduler_supervisor::spawn("offsite-export", {
+        let state = state.clone();
+        move || crate::offsite_export::run_scheduler_loop(state.clone())
     });
     crate::scheduler_supervisor::spawn("cache", {
         let state = state.clone();

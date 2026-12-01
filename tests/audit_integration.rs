@@ -392,6 +392,57 @@ async fn test_audit_export_csv_and_json() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// The bug this pins (live, 2026-11-28): `AuditExportQuery` flattens
+/// `AuditQuery`, and `serde_urlencoded` buffers a flattened map as strings, so
+/// a bare `Option<u32>` could not be read from the query string — the
+/// documented `limit`/`offset` parameters answered the framework's generic
+/// `400 The request is not valid.` on the export while working on `/api/audit`.
+#[tokio::test]
+async fn test_audit_export_accepts_its_numeric_filters() {
+    let (state, _tmp) = setup_state().await;
+    create_test_user(&state, "admin1", "Password123!", 2).await;
+    for minute in 0..3 {
+        seed(
+            state.db.pool().as_ref(),
+            &format!("2026-11-08T10:0{minute}:00+00:00"),
+            "info",
+            Some("alice"),
+            Some("auth.login"),
+            "User 'alice' logged in",
+        )
+        .await;
+    }
+
+    let mut router = audit_router(state);
+    let admin = login(&mut router, "admin1", "Password123!").await;
+
+    let (status, body) = send(
+        &mut router,
+        Method::GET,
+        "/api/audit/export?format=json&limit=2&offset=1",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the documented limit/offset must not be refused: {body}"
+    );
+    assert_eq!(body["entries"].as_array().unwrap().len(), 2);
+
+    // A typo still fails loudly rather than being silently ignored.
+    let (status, _) = send(
+        &mut router,
+        Method::GET,
+        "/api/audit/export?limit=many",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn test_audit_prune_removes_only_old_rows() {
     let (state, _tmp) = setup_state().await;

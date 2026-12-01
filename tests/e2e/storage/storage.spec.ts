@@ -1260,6 +1260,79 @@ test.describe('14 — Scrub status & foreign-pool import', () => {
 });
 
 // ===========================================================================
+// 15. Virtual-disk card presentation (2026-11-22)
+//
+// Found live on a scratch instance with one real mdadm array: a healthy array
+// showed a warning triangle and "Unknown" (mdadm's `--detail --scan` has no
+// `state=` for native 1.2 metadata), a 300 MB array read "0 GB / 0 GB" (the
+// capacity pair only knew GB/TB), and the raw English enumeration words
+// ("clean", "idle") were printed inside a French screen. Mocked here so the
+// assertions never depend on the host having a spare disk.
+// ===========================================================================
+
+test.describe('15 — Virtual-disk card presentation', () => {
+  test('15.1 — a healthy array reads healthy, in the interface language', async ({ page }) => {
+    await page.route('**/api/storage/virtual-disks', async (route) => {
+      if (route.request().method() !== 'GET') return route.continue();
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          data: [
+            {
+              name: 'hvsmall',
+              pool_type: 'Mdadm',
+              // 300 MiB — the size that used to render as "0 GB / 0 GB".
+              size_bytes: 314_572_800,
+              used_bytes: 40_960,
+              available_bytes: 254_820_352,
+              health: 'clean',
+              device_count: 2,
+              mount_point: '/mnt/raid/hvsmall',
+              raid_profile: 'raid1',
+            },
+          ],
+        }),
+      });
+    });
+    await page.route('**/api/storage/virtual-disks/hvsmall/scrub', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          data: { name: 'hvsmall', status: 'idle', in_progress: false },
+        }),
+      });
+    });
+
+    // English UI: deterministic words, and the point is that the card does not
+    // print the API's raw enum ("clean"/"idle") in any language.
+    await gotoStorage(page, adminTokens, 'en');
+    await switchTab(page, /virtual/i);
+    const card = win(page)
+      .locator('[data-testid="storage-vd-card"]')
+      .filter({ hasText: 'hvsmall' })
+      .first();
+    await expect(card).toBeVisible({ timeout: 8_000 });
+
+    // Health: the healthy word, never "Unknown" and never the raw "clean".
+    await expect(card).toContainText(/healthy/i);
+    await expect(card).not.toContainText(/unknown/i);
+    // Capacity: a sub-gigabyte array is expressed in MB, not "0 GB".
+    await expect(card).not.toContainText(/0 GB/);
+    await expect(card).toContainText(/MB/);
+
+    // Consistency state: the localized idle sentence, not the token.
+    await card.locator('button', { hasText: /status|état|estado/i }).first().click();
+    const inline = card.locator('[data-testid="storage-vd-scrub-status"]');
+    await expect(inline).toBeVisible({ timeout: 8_000 });
+    await expect(inline).toContainText(/check/i);
+  });
+});
+
+// ===========================================================================
 // 14 — ZFS read cache / separate log (L2ARC / SLOG)
 //
 // The suite never attaches or detaches a vdev (that would run `zpool add` as

@@ -25,8 +25,12 @@
 
 pub mod proc;
 pub mod process;
+pub mod query;
 pub mod response;
 
 pub use proc::ProcParser;
-pub use process::{run_timed, run_timed_async, HOST_PROBE_TIMEOUT, SMART_PROBE_TIMEOUT};
+pub use process::{
+    describe_failure, run_timed, run_timed_async, HOST_PROBE_TIMEOUT, SMART_PROBE_TIMEOUT,
+};
+pub use query::deserialize_opt_number;
 pub use response::{JsonResponse, ResponseHelper};

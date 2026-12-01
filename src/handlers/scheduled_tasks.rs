@@ -112,18 +112,19 @@ pub async fn handle_task_update(
         return resp;
     }
     let repo = ScheduledTaskRepository::new(state.db.pool());
-    if repo
-        .get(&id)
-        .await
-        .map_err(|e| e.to_string())
-        .err()
-        .is_some()
-    {
-        return ResponseHelper::json_error("Task not found".to_string());
-    }
+    let existing = match repo.get(&id).await {
+        Ok(Some(task)) => task,
+        Ok(None) => return ResponseHelper::json_error("Task not found".to_string()),
+        Err(e) => return ResponseHelper::json_error(format!("Failed to load task: {e}")),
+    };
     match validate_request(&req) {
         Err(resp) => resp,
         Ok((payload_json, next_run, timezone)) => {
+            // The run summary only stops describing the task when *what it
+            // runs* changes — a rename or a new schedule must keep it.
+            let same_behaviour = existing.task_type == req.task_type
+                && serde_json::from_str::<serde_json::Value>(&existing.payload).ok()
+                    == serde_json::from_str::<serde_json::Value>(&payload_json).ok();
             match repo
                 .update(
                     &id,
@@ -134,6 +135,7 @@ pub async fn handle_task_update(
                     req.enabled,
                     timezone.as_deref(),
                     next_run.as_deref(),
+                    !same_behaviour,
                 )
                 .await
             {
@@ -234,12 +236,34 @@ pub async fn handle_task_set_enabled(
         return resp;
     }
     let repo = ScheduledTaskRepository::new(state.db.pool());
-    match repo.get(&id).await {
-        Ok(Some(_)) => {}
+    let task = match repo.get(&id).await {
+        Ok(Some(task)) => task,
         Ok(None) => return ResponseHelper::json_error("Task not found".to_string()),
         Err(e) => return ResponseHelper::json_error(format!("Failed to load task: {e}")),
-    }
-    if let Err(e) = repo.set_enabled(&id, req.enabled).await {
+    };
+    // A paused task has no next run; re-enabling recomputes it from the stored
+    // cron so the table never shows a "next run" for something that will not
+    // run (and an invalid stored cron is reported now, not 30 s later as a
+    // failed run).
+    let next_run = if req.enabled {
+        match crate::scheduled_tasks_scheduler::next_run_at(
+            &task.cron,
+            task.timezone.as_deref(),
+            &crate::handlers::settings::effective_timezone(),
+            chrono::Utc::now(),
+        ) {
+            Ok(next) => next.map(|d| d.to_rfc3339()),
+            Err(e) => {
+                return ResponseHelper::json_error(format!("Invalid cron expression: {e}"));
+            }
+        }
+    } else {
+        None
+    };
+    if let Err(e) = repo
+        .set_enabled(&id, req.enabled, next_run.as_deref())
+        .await
+    {
         return ResponseHelper::json_error(format!("Failed to update task: {e}"));
     }
     match repo.get(&id).await {

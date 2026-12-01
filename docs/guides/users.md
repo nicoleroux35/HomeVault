@@ -10,7 +10,7 @@ Handlers in `src/handlers/users.rs`; models in `src/handlers/users_models.rs`.
 | Endpoint | Auth | Notes |
 |----------|------|-------|
 | `GET /users` | admin | list |
-| `POST /users` | admin | create (random password if empty); sets `must_change_password` (the owner replaces it at first sign-in) |
+| `POST /users` | admin | create (random password if empty); sets `must_change_password` (the owner replaces it at first sign-in). Requested groups are applied after the row exists and **provision the bare Linux account first** (`ensure_linux_user`) — group membership is a host fact, and without it `usermod` answered "user does not exist" on any process where host sync is off (`HV_HOST_SYNC` unset, i.e. a bare dev/CI run) |
 | `GET /users/{username}` | admin/self | detail (includes `is_host_account`) |
 | `PUT /users/{username}` | admin/self | update |
 | `PUT /users/{username}/full` | admin | full profile (first/last name) |
@@ -32,6 +32,13 @@ returns each mount's `available_bytes` / `total_bytes`. Only **writable**
 filesystems are offered (`user_homes.rs::is_writable_home_filesystem` filters
 out `squashfs`/`iso9660`/`erofs`): read-only snap squashfs mounts report
 `available_bytes: 0`, which used to collapse the size slider to `min == max == 0`.
+
+A mount point **inside a system directory** is not offered either
+(`is_home_disk_candidate` reuses `FORBIDDEN_HOME_ROOTS`): `<mount>/users/<name>`
+under `/boot`, `/etc`, `/var`, … is refused by the path validator, so
+`/boot/efi` (vfat) used to appear in the picker as a disk that could never be
+saved. The root filesystem and real data mounts (`/media/…`, `/srv/…`) stay
+offered.
 
 ### Home directory location — disk or explicit folder (2026-09-08)
 
@@ -58,7 +65,43 @@ Wire: `home_path: Option<String>` on the create body, `PUT .../full`, and
 the current `home_path` + `home_size_bytes` untouched (the folder picker + slider
 save via `saveHome()`).
 
-### Home-directory size limit (2026-09-08)
+### A requested home folder is never a silent success (2026-11-21)
+
+`apply_home_folder` needs a **Linux account** (the folder is chowned to its uid
+and quota-limited per uid). An appliance (`HV_HOST_SYNC=1`, the systemd unit)
+provisions it with the account; a bare dev process does not, and the `id -u`
+lookup then failed. `handle_user_create` only logged that failure and still
+answered `"User created successfully"`, so an admin who asked for a home folder
++ a size limit got a green toast over an account with **no folder and no Linux
+account** — and, with host sync on, an **orphaned Linux account** (the DB row was
+created before the folder step).
+
+Now:
+
+- The picked directory is validated **first** (`validate_custom_home_path`), so
+  an `/etc` (or data-dir, or traversal) path is refused for what it is even when
+  the account or the host is not ready — the account guard used to mask it.
+- With host sync on, the account is provisioned (`ensure_linux_account`) before
+  the folder; with it off and no Linux account, the folder request is refused
+  with a reason that names the cause.
+- A failure **rolls the create back** (row deleted, and the host account too
+  when this create provisioned it) and answers
+  `The user was not created: the home folder could not be set up: …`.
+- The refusal is localised (`server.home_forbidden_root`, `home_size_too_big`,
+  `home_disk_missing`, `home_no_linux_account`, `home_setup_failed` in
+  `serverMessages.ts`), so a French UI never prints the English sentence that
+  names a path or a size.
+
+Verified live on this host with `HV_HOST_SYNC=1` + sudo: create with a real
+mount → Linux account `uid=1002`, `/media/…/users/<name>` owned by it,
+`GET .../home` reporting `enforced:false` with
+`reason_code: "not_mounted_with_quota"`; lock/unlock → `passwd -S` `L`/`P`;
+admin password reset rotating the `/etc/shadow` hash (`chpasswd`);
+role promotion/demotion adding/removing `homevault_admin`; delete removing the
+Linux account **and** the home; and every refusal (`/etc` path, size above free
+space, duplicate name, unknown group) leaving no row and no account behind.
+
+
 
 When a home folder is enabled the admin sets its size on a slider (create form
 and the detail Home card). Range `1 GiB … disk free space`, default
@@ -239,6 +282,15 @@ A password an admin chose or generated — `POST /users` and `PUT /users/{userna
 **targeting someone else** — travels out of band and can stay valid forever. Both set
 `users.must_change_password = 1` (migration `049_must_change_password.sql`,
 `DEFAULT 0`). Any change where the current password was verified (self change, recovery reset) clears it;
+
+**A self change always proves the current password, administrators included**
+(`handle_user_update_password`): `current_password` is required whenever
+`caller == username` and a missing/empty value is a `400`, so a stolen session
+token alone can never take an account over. Only a reset of *someone else*
+(an admin, or a delegated account manager, already gated by the access check)
+is exempt — the caller cannot know that secret. The Account and Users forms ask
+for it in every case; a wrong value is `400 "The current password is
+incorrect"`, not a silent success.
 setup never sets it. The login response and `/auth/me` expose the flag as
 `must_change_password`, so the client routes to a forced-change screen on the login shell
 (`Login.svelte` in `passwordChangeMode`, gate route `password-change` in `appGate.ts`) —
@@ -314,7 +366,29 @@ sheet is gone.
   (`%count%`) — plus `users.quota_view` for the rail footer. All four locales
   stay at parity.
 
-#### Deviations from the mockup (deliberate)
+#### Real-user pass fixes (2026-11-21)
+
+- **The detail column always explains itself.** `users-noselect` (the icon,
+  "no account selected" sentence and the **New user** button) was in the source
+  but the wrapper rendered the pane only for `!narrow || detailOpen`, and the
+  window's default width is below the `narrow` threshold (~1065px) — so opening
+  the app showed the rail beside a **blank** pane. The guard now also fires when
+  nothing is selected.
+- **"Full name" carries the required marker** (create form and Identity card).
+  The server has always refused an empty one (`setup.rs`), but the * was only on
+  the username and password, so the rule was learnt from a refusal.
+- **Backend refusals read in the reader's language.** `Expiry must be in the
+  future` and `Failed to get user groups: …` used to reach the French pane
+  verbatim; both are mapped in `serverMessages.ts` (`users.expiry_future`,
+  `users.access_group_load_failed`), and the groups read now answers `200 []`
+  for an account with no Linux identity instead of an error.
+- **The home card's status line follows its own switch.** It was hardcoded to
+  `users.home_small_off`, so an enabled home folder read "Personal folder ·
+  Disabled" above its path, its quota state and a checked switch. It now
+  renders `users.home_small_on` / `home_small_off` from `homeForm.home_enabled`
+  (E2E `users.spec.ts` 16.8).
+
+
 
 | Mockup | HomeVault | Why |
 |---|---|---|
@@ -552,6 +626,21 @@ Safety rails, all in `HostAccountService`:
   account, and dropping only the mirror row would resurrect it at the next
   sign-in. If the Linux account is already gone, the stale row *can* be
   removed, so the page stays cleanable.
+- **A delete refused on the host is retryable, and tests must not fight it**:
+  `DELETE /users/{u}` runs `userdel` first, so a fixture with a *fixed* name
+  fails on a dev host that already has a Linux account with that name
+  (`users_integration`'s `unique_fixture_user()` generates one instead).
+- **The size limit is applied, not just stored** (2026-11-21): `QuotaService`'s
+  `setquota` call used to pass its own binary name as the username and the
+  activation step treated an already-active mount as a failure (running
+  `quotacheck -f`, which wipes limits). See
+  [Quotas → Two applied-quota bugs](./quotas.md#two-applied-quota-bugs-fixed-on-a-real-quota-mount-2026-11-21).
+- **Samba sync is best-effort, and its "nothing to do" wordings are matched**:
+  `samba_sync_is_noop` also accepts `Failed to find entry for user <name>.`
+  (what `smbpasswd -x` prints on a host where Samba is installed but the
+  account has no passdb entry), alongside the `sudo:`/`Permission denied`/
+  `does not exist` cases. Without it, deleting the credential of an account
+  that never had one raised a failure the caller could only log.
 - **Time-bounded**: every command runs under a 20 s `HOST_OP_TIMEOUT` via
   `tokio::process` with `kill_on_drop`, off the async runtime.
 - `userdel` is deliberately **not** given `-r`: home removal follows the

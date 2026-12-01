@@ -133,7 +133,7 @@ pub async fn handle_metrics_history(
                 "points": points,
             }))
         }
-        Err(e) => ResponseHelper::json_error(format!("Failed to read metrics: {e}")),
+        Err(e) => ResponseHelper::json_internal_error(format!("Failed to read metrics: {e}")),
     }
 }
 
@@ -167,6 +167,6 @@ pub async fn handle_metrics_latest(
             "temp": sample.temp,
         })),
         Ok(None) => ResponseHelper::json_success(serde_json::Value::Null),
-        Err(e) => ResponseHelper::json_error(format!("Failed to read metrics: {e}")),
+        Err(e) => ResponseHelper::json_internal_error(format!("Failed to read metrics: {e}")),
     }
 }

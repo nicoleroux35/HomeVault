@@ -32,7 +32,8 @@
 use crate::handlers::admin_guard::{require_admin, require_auth};
 use crate::handlers::AppState;
 use crate::restic::{
-    RepoRunLock, ResticError, ResticRepo, ResticService, RESTIC_INIT_TIMEOUT, RESTIC_QUERY_TIMEOUT,
+    RepoRunLock, ResticError, ResticRepo, ResticService, RESTIC_CHECK_BUSY, RESTIC_INIT_TIMEOUT,
+    RESTIC_QUERY_TIMEOUT,
 };
 use crate::restic_scheduler::compute_next_run;
 use crate::sse::ProgressEmitter;
@@ -46,6 +47,11 @@ use axum::{
 };
 use serde::Deserialize;
 use std::sync::Arc;
+
+fn redact_repo(mut repo: ResticRepo) -> ResticRepo {
+    repo.password = "********".to_string();
+    repo
+}
 
 #[derive(Deserialize)]
 pub struct CreateRepoRequest {
@@ -113,11 +119,6 @@ pub struct CheckRequest {
     pub read_data: Option<bool>,
 }
 
-#[derive(Deserialize)]
-pub struct ReposQuery {
-    pub include_password: Option<bool>,
-}
-
 pub async fn handle_restic_available(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -152,29 +153,17 @@ pub async fn handle_restic_version(
 pub async fn handle_restic_repos_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query): Query<ReposQuery>,
 ) -> Response {
-    // Returning stored repository passwords is admin-only; a plain
-    // authenticated user only ever gets the masked list.
-    if query.include_password.unwrap_or(false) {
-        if let Err(response) = require_admin(&state, &headers).await {
-            return response;
-        }
-    } else if let Err(response) = require_auth(&state, &headers).await {
+    if let Err(response) = require_auth(&state, &headers).await {
         return response;
     }
 
     let repo = ResticRepository::new(state.db.pool());
     match repo.list_all().await {
-        Ok(mut repos) => {
-            if !query.include_password.unwrap_or(false) {
-                for r in &mut repos {
-                    r.password = "********".to_string();
-                }
-            }
-            ResponseHelper::json_success(repos)
+        Ok(repos) => {
+            ResponseHelper::json_success(repos.into_iter().map(redact_repo).collect::<Vec<_>>())
         }
-        Err(e) => ResponseHelper::json_error(format!("Failed to list repos: {}", e)),
+        Err(e) => ResponseHelper::json_internal_error(format!("Failed to list repos: {}", e)),
     }
 }
 
@@ -189,12 +178,12 @@ pub async fn handle_restic_repo_get(
 
     let repo = ResticRepository::new(state.db.pool());
     match repo.get_by_id(&id).await {
-        Ok(Some(mut r)) => {
-            r.password = "********".to_string();
-            ResponseHelper::json_success(r)
-        }
-        Ok(None) => ResponseHelper::json_error("Repository not found".to_string()),
-        Err(e) => ResponseHelper::json_error(format!("Failed to get repo: {}", e)),
+        Ok(Some(r)) => ResponseHelper::json_success(redact_repo(r)),
+        Ok(None) => ResponseHelper::json_error_with_status(
+            axum::http::StatusCode::NOT_FOUND,
+            "Repository not found".to_string(),
+        ),
+        Err(e) => ResponseHelper::json_internal_error(format!("Failed to get repo: {}", e)),
     }
 }
 
@@ -241,7 +230,9 @@ pub async fn handle_restic_repo_create(
                 Ok(None) => {
                     return ResponseHelper::json_error("Retention policy not found".to_string())
                 }
-                Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+                Err(e) => {
+                    return ResponseHelper::json_internal_error(format!("Database error: {}", e))
+                }
             }
         }
     }
@@ -267,12 +258,18 @@ pub async fn handle_restic_repo_create(
                 "A snapshot pool is required when snapshotting before a backup".to_string(),
             );
         }
-        if let Err(e) = ResticService::validate_backup_path(&dataset) {
+        if let Err(e) = ResticService::validate_snapshot_dataset(&pool, &dataset) {
             return ResponseHelper::json_error(format!(
                 "Snapshot dataset: {}",
                 e.to_string().trim_start_matches("Invalid input: ")
             ));
         }
+    }
+
+    if !req.snapshot_create_before_backup.unwrap_or(false) && req.source_paths.is_empty() {
+        return ResponseHelper::json_error(
+            "No source paths configured for this repository".to_string(),
+        );
     }
 
     if !ResticService::is_available() {
@@ -335,7 +332,7 @@ pub async fn handle_restic_repo_create(
                     ResponseHelper::json_success(serde_json::json!({
                         "success": true,
                         "message": "Repository created and initialized",
-                        "repo": new_repo
+                        "repo": redact_repo(new_repo)
                     }))
                 }
                 Err(e) => {
@@ -396,12 +393,72 @@ pub async fn handle_restic_repo_update(
                 Ok(None) => {
                     return ResponseHelper::json_error("Retention policy not found".to_string())
                 }
-                Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+                Err(e) => {
+                    return ResponseHelper::json_internal_error(format!("Database error: {}", e))
+                }
             }
         }
     }
 
     let repo = ResticRepository::new(state.db.pool());
+    let existing = match repo.get_by_id(&id).await {
+        Ok(Some(repo)) => repo,
+        Ok(None) => {
+            return ResponseHelper::json_error_with_status(
+                axum::http::StatusCode::NOT_FOUND,
+                "Repository not found".to_string(),
+            )
+        }
+        Err(e) => return ResponseHelper::json_internal_error(format!("Database error: {}", e)),
+    };
+    let snapshot_before = req
+        .snapshot_create_before_backup
+        .unwrap_or(existing.snapshot_create_before_backup);
+    if snapshot_before {
+        let pool = req
+            .snapshot_pool
+            .as_deref()
+            .unwrap_or(existing.snapshot_pool.as_deref().unwrap_or(""));
+        let dataset = req
+            .snapshot_dataset
+            .as_deref()
+            .unwrap_or(existing.snapshot_dataset.as_deref().unwrap_or(""));
+        if let Err(error) = ResticService::validate_snapshot_dataset(pool, dataset) {
+            return ResponseHelper::json_error(error.to_string());
+        }
+    } else if req
+        .source_paths
+        .as_deref()
+        .unwrap_or(&existing.source_paths)
+        .is_empty()
+    {
+        return ResponseHelper::json_error(
+            "No source paths configured for this repository".to_string(),
+        );
+    }
+    if req.repository.is_some() || req.password.is_some() {
+        let mut candidate = existing.clone();
+        if let Some(repository) = req.repository.as_deref() {
+            candidate.repository = repository.to_string();
+        }
+        if let Some(password) = req.password.as_deref() {
+            candidate.password = password.to_string();
+        }
+        match ResticService::run_restic_op(
+            "restic repository verification",
+            Some(RESTIC_QUERY_TIMEOUT),
+            move || ResticService::list_snapshots(&candidate).map(|_| ()),
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(e) => {
+                return ResponseHelper::json_error(format!(
+                    "Repository location or password could not be verified: {e}"
+                ))
+            }
+        }
+    }
     match repo
         .update(
             &id,
@@ -419,9 +476,12 @@ pub async fn handle_restic_repo_update(
         )
         .await
     {
-        Ok(Some(r)) => ResponseHelper::json_success(r),
-        Ok(None) => ResponseHelper::json_error("Repository not found".to_string()),
-        Err(e) => ResponseHelper::json_error(format!("Failed to update repo: {}", e)),
+        Ok(Some(r)) => ResponseHelper::json_success(redact_repo(r)),
+        Ok(None) => ResponseHelper::json_error_with_status(
+            axum::http::StatusCode::NOT_FOUND,
+            "Repository not found".to_string(),
+        ),
+        Err(e) => ResponseHelper::json_internal_error(format!("Failed to update repo: {}", e)),
     }
 }
 
@@ -462,7 +522,7 @@ pub async fn handle_restic_snapshots_list(
     let repo_config = match repo_repo.get_by_id(&repo_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return ResponseHelper::json_error("Repository not found".to_string()),
-        Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => return ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     };
 
     let cfg = repo_config.clone();
@@ -499,7 +559,7 @@ pub async fn handle_restic_backup_create(
     let repo_config = match repo_repo.get_by_id(&req.repo_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return ResponseHelper::json_error("Repository not found".to_string()),
-        Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => return ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     };
 
     // Everything is validated before the run slot is taken, so a rejected
@@ -531,7 +591,7 @@ pub async fn handle_restic_backup_create(
                     .to_string(),
             );
         }
-        if let Err(e) = ResticService::validate_backup_path(&dataset) {
+        if let Err(e) = ResticService::validate_snapshot_dataset(&pool, &dataset) {
             return ResponseHelper::json_error(e.to_string());
         }
         (pool, dataset)
@@ -561,6 +621,11 @@ pub async fn handle_restic_backup_create(
         return ResponseHelper::json_unavailable(
             "restic CLI is not installed or not found in PATH",
         );
+    }
+    if !repo_config.snapshot_create_before_backup {
+        if let Err(e) = ResticService::validate_backup_sources_exist(&repo_config.source_paths) {
+            return ResponseHelper::json_error(e.to_string());
+        }
     }
 
     let source = if repo_config.snapshot_create_before_backup {
@@ -610,8 +675,16 @@ pub async fn handle_restic_backup_create(
     let task_job_id = job_id.clone();
     let task_repo = repo_config.clone();
     let task_pool = state.db.pool();
-    let exclude = req.exclude_patterns.clone();
-    let tags = req.tags.clone();
+    // `apply_retention` needs the AppState (it reads the policy table), so the
+    // handle is moved into the task rather than borrowed from `state`.
+    let state_for_run = Arc::clone(&state);
+    // An omitted override inherits the repository defaults, exactly like a
+    // scheduled run. An explicitly supplied value still replaces the default.
+    let exclude = req
+        .exclude_patterns
+        .clone()
+        .or_else(|| repo_config.exclude_patterns.clone());
+    let tags = req.tags.clone().or_else(|| repo_config.tags.clone());
     tokio::spawn(async move {
         // Released when this task ends, whatever the outcome.
         let _run_lock = run_lock;
@@ -688,6 +761,11 @@ pub async fn handle_restic_backup_create(
                     "Backup completed for repository '{}' ({} files, {} bytes added)",
                     task_repo.name, result.total_files_processed, result.data_added_bytes
                 ));
+                // The repository's retention policy applies to a manual run
+                // exactly as it does to a scheduled one — otherwise "keep 3
+                // snapshots" was only true for the scheduler, and pressing
+                // *Run backup* by hand grew the repository past its own cap.
+                crate::restic_scheduler::apply_retention(&state_for_run, &task_repo).await;
             }
             Err(msg) if msg == "__cancelled__" => {
                 if let Some(id) = db_job_id.as_deref() {
@@ -769,7 +847,7 @@ pub async fn handle_restic_mount_create(
     let repo_config = match repo_repo.get_by_id(&id).await {
         Ok(Some(r)) => r,
         Ok(None) => return ResponseHelper::json_error("Repository not found".to_string()),
-        Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => return ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     };
     let repo_name = repo_config.name.clone();
 
@@ -858,7 +936,7 @@ pub async fn handle_restic_restore(
     let repo_config = match repo_repo.get_by_id(&req.repo_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return ResponseHelper::json_error("Repository not found".to_string()),
-        Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => return ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     };
 
     // `snapshot_id` and `target` reach restic's argv: validate them before
@@ -887,7 +965,6 @@ pub async fn handle_restic_restore(
     }
 
     let job_id = ProgressEmitter::restore(&req.snapshot_id, &req.target);
-    ProgressEmitter::progress(&job_id, 5.0, "Starting restore...");
 
     let cancel_id = job_id.clone();
     ProgressEmitter::register_cancel_hook(
@@ -1000,7 +1077,7 @@ pub async fn handle_restic_check(
     let repo_config = match repo_repo.get_by_id(&req.repo_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return ResponseHelper::json_error("Repository not found".to_string()),
-        Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => return ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     };
 
     let job_id = ProgressEmitter::verify(&repo_config.name);
@@ -1036,7 +1113,31 @@ pub async fn handle_restic_check(
     ProgressEmitter::clear_cancel_hook(&job_id);
 
     match result {
+        Ok(result) if result.hit_lock_contention() => {
+            // The check never ran: another restic process holds the repository
+            // lock past the wait. The repository is not broken, and the last
+            // real verdict must survive, so this is a "busy, retry" answer —
+            // never a failed check and never a `record_check(false)`.
+            ProgressEmitter::fail(&job_id, RESTIC_CHECK_BUSY);
+            ResponseHelper::json_error(RESTIC_CHECK_BUSY.to_string())
+        }
         Ok(result) => {
+            // The repository card's "Last check" badge reads these columns. A
+            // manual check used to leave them untouched, so "Verify integrity"
+            // answered healthy while the card still said "Never checked" — the
+            // operator had no way to tell the check had run. A cancelled or
+            // failed-to-start run keeps the previous verdict (below), because
+            // it produced none.
+            if let Err(e) = repo_repo
+                .record_check(
+                    &repo_config.id,
+                    result.healthy,
+                    result.errors.first().map(String::as_str),
+                )
+                .await
+            {
+                tracing::warn!("Could not record the manual check verdict: {e}");
+            }
             ProgressEmitter::complete(
                 &job_id,
                 if result.healthy {
@@ -1074,7 +1175,7 @@ pub async fn handle_restic_stats(
     let repo_config = match repo_repo.get_by_id(&repo_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return ResponseHelper::json_error("Repository not found".to_string()),
-        Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => return ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     };
 
     let cfg = repo_config.clone();
@@ -1101,7 +1202,7 @@ pub async fn handle_restic_forget(
     let repo_config = match repo_repo.get_by_id(&req.repo_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return ResponseHelper::json_error("Repository not found".to_string()),
-        Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => return ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     };
 
     // Refused before restic is spawned: a call with no rule at all used to
@@ -1160,7 +1261,7 @@ pub async fn handle_restic_prune(
     let repo_config = match repo_repo.get_by_id(&repo_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return ResponseHelper::json_error("Repository not found".to_string()),
-        Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => return ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     };
 
     let cfg = repo_config.clone();
@@ -1187,7 +1288,7 @@ pub async fn handle_restic_unlock(
     let repo_config = match repo_repo.get_by_id(&repo_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return ResponseHelper::json_error("Repository not found".to_string()),
-        Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => return ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     };
 
     let cfg = repo_config.clone();
@@ -1246,7 +1347,7 @@ pub async fn handle_restic_snapshot_delete(
     let repo_config = match repo_repo.get_by_id(repo_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return ResponseHelper::json_error("Repository not found".to_string()),
-        Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => return ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     };
 
     let cfg = repo_config.clone();
@@ -1323,7 +1424,7 @@ pub async fn handle_restic_reminders(
     let sched_repo = ResticScheduleRepository::new(state.db.pool());
     let repos = match repo_repo.list_all().await {
         Ok(r) => r,
-        Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => return ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     };
     let now = chrono::Utc::now().timestamp();
     let mut reminders = Vec::new();
@@ -1383,7 +1484,7 @@ pub async fn handle_restic_restore_plan(
     let repo_config = match repo_repo.get_by_id(&params.repo_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return ResponseHelper::json_error("Repository not found".to_string()),
-        Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => return ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     };
     let cfg = repo_config.clone();
     let snap = params.snapshot_id.clone();
@@ -1688,11 +1789,16 @@ pub async fn handle_restic_schedule_create(
     match repo_repo.get_by_id(&req.repo_id).await {
         Ok(Some(_)) => {}
         Ok(None) => return ResponseHelper::json_error("Repository not found".to_string()),
-        Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => return ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     }
 
     let next_run = match compute_next_run(&req.cron_expression, chrono::Utc::now()) {
-        Ok(next) => next,
+        Ok(Some(next)) => next,
+        Ok(None) => {
+            return ResponseHelper::json_error(
+                "Cron expression has no future occurrence".to_string(),
+            )
+        }
         Err(e) => return ResponseHelper::json_error(format!("Invalid cron expression: {}", e)),
     };
 
@@ -1704,7 +1810,7 @@ pub async fn handle_restic_schedule_create(
             req.name.trim(),
             req.cron_expression.trim(),
             enabled,
-            next_run.map(|d| d.to_rfc3339()).as_deref(),
+            Some(next_run.to_rfc3339()).as_deref(),
         )
         .await
     {
@@ -1738,7 +1844,12 @@ pub async fn handle_restic_schedule_update(
     // for the stale next_run_at to be reached first.
     let next_run_override = if let Some(ref expr) = req.cron_expression {
         match compute_next_run(expr, chrono::Utc::now()) {
-            Ok(next) => Some(next.map(|d| d.to_rfc3339())),
+            Ok(Some(next)) => Some(Some(next.to_rfc3339())),
+            Ok(None) => {
+                return ResponseHelper::json_error(
+                    "Cron expression has no future occurrence".to_string(),
+                )
+            }
             Err(e) => return ResponseHelper::json_error(format!("Invalid cron expression: {}", e)),
         }
     } else {
@@ -1780,10 +1891,15 @@ pub async fn handle_restic_schedule_set_enabled(
         let existing = match schedule_repo.get_by_id(&id).await {
             Ok(Some(s)) => s,
             Ok(None) => return ResponseHelper::json_error("Schedule not found".to_string()),
-            Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+            Err(e) => return ResponseHelper::json_internal_error(format!("Database error: {}", e)),
         };
         match compute_next_run(&existing.cron_expression, chrono::Utc::now()) {
-            Ok(next) => Some(next.map(|d| d.to_rfc3339())),
+            Ok(Some(next)) => Some(Some(next.to_rfc3339())),
+            Ok(None) => {
+                return ResponseHelper::json_error(
+                    "Cron expression has no future occurrence".to_string(),
+                )
+            }
             Err(e) => return ResponseHelper::json_error(format!("Invalid cron expression: {}", e)),
         }
     } else {

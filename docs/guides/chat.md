@@ -35,8 +35,15 @@ See [RAG Knowledge Base](./rag.md) for the RAG endpoints (`/api/rag/*`).
   `chatSetModel` (no more auto-apply on `change`); install/pull remain
   immediate actions.
 - `frontend/src/routes/Desktop.svelte`: `chat` entry in the `apps` list.
-- `frontend/src/lib/services/api.ts`: `chatSend`, `chatSendStream`, `chatListModels`,
-  `chatPullModel`, `chatGetModel`, `chatSetModel`, `chatRecommendModels`.
+- `frontend/src/lib/services/api.ts`: `chatSendStream`, `chatListModels`,
+  `chatPullModel`, `chatSetModel`, `chatRecommendModels` (there is no
+  `chatGetModel` — the active model comes with `chatListModels`'s `current`).
+- `frontend/src/routes/Chat.svelte` keeps the conversation history in
+  `localStorage` under `ollama_conversations:<username>`. It used to be one
+  global `ollama_conversations` key, so on a shared browser every household
+  account read the previous one's chats — including what they had asked about
+  their own files. The key follows the signed-in account and the list reloads
+  when it changes.
 - The external-agent (MCP) gateway is **not** configured here: its card lives
   in Settings → AI Assistant (`frontend/src/lib/components/settings/McpCard.svelte`).
   It used to be a side panel of this screen (`components/chat/McpPanel.svelte`,
@@ -70,7 +77,26 @@ See [RAG Knowledge Base](./rag.md) for the RAG endpoints (`/api/rag/*`).
 - Server-side chat messages — the `/chat/*` error strings and the pull
   success message — are **English**; the UI owns the localised copy. They used
   to be French-only (`src/handlers/chat.rs`), which leaked French into a German
-  or Spanish session.
+  or Spanish session. Two of them had crept back by 2026-11-29
+  (`"Session invalide ou manquante"` on `/chat/models`, `"Impossible de
+  contacter Ollama: …"`) and are English again.
+- **Only a chat-capable model can be the active model.** `GET /chat/models`
+  returns every installed model with Ollama's `capabilities`, including the
+  knowledge base's embedding model (`nomic-embed-text`) — the Knowledge Base
+  card matches it against that list, so the list must stay complete. But the
+  embedding model answers `400 … does not support chat`, so `PUT /chat/model`
+  refuses it (`chat_model_refusal`) and both the Settings select and the Chat
+  status badge skip any entry whose capabilities exclude `completion`. An empty
+  capability list (an older daemon) fails **open**: the model stays usable.
+  Before this, Settings offered `nomic-embed-text` as a "model", and choosing it
+  made every message fail.
+- **The system prompt names only shipped applications.** It lists the catalog
+  `Desktop.svelte` actually mounts and tells the model to answer from the
+  supplied context rather than describe a screen from memory. It used to
+  advertise "Media: HLS streaming, transcoding", which HomeVault does not have;
+  told a screen exists, the model described it, and the 2026-11-29 live pass got
+  an invented SMB-share form (an IP-address field, chmod, a `proxy.ini`) out of
+  that licence. Changing the app list means changing this prompt.
 - `handle_chat_models_pull` streams Ollama's `POST /api/pull` NDJSON
   (`stream: true`), emitting a **determinate** `ollama_pull` `PROGRESS_MANAGER`
   job (`completed`/`total` → `%`) for the desktop [activity taskbar](./activity.md).
@@ -106,6 +132,16 @@ entries span 0.4 GB (`qwen3:0.6b`, 1 GB RAM floor) to 5.2 GB (`qwen3:8b`,
 strings carried by `MODEL_CATALOG`; the card renders them as-is, so a non-French
 operator reads French copy in the recommendation list. The names, RAM/VRAM
 floors and sizes — the actionable parts — are language-neutral.
+
+**Known gap — small models still embellish.** Retrieval now hands the model the
+right guide with a procedure in it (see [RAG](./rag.md)), and the system prompt
+forbids inventing a field, an IP address or a port. `gemma3:1b`, the default for
+a 1 GB host, still adds plausible-but-wrong detail on top of a correct answer:
+asked *"Comment créer un partage SMB ?"* on 2026-11-29 it named the real screen,
+button, Name field and Comment field, then invented a "Type de partage" value
+and a volume size. A 4B/7B model follows the same context closely. This is a
+model-capability limit, not a retrieval or prompt defect — do not "fix" it by
+removing the context, which only makes the answers worse.
 
 The embedding model used by the knowledge base is separate
 (`nomic-embed-text`, see [RAG](./rag.md)) — it is not part of the five, and the

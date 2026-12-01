@@ -543,11 +543,10 @@ async fn test_dhcp_start_is_admin_only() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
-/// `POST /storage/guided-redundancy/apply/{id}` creates arrays once it is
-/// implemented. It is admin-only from the start so the privilege boundary does
-/// not have to be renegotiated later.
+/// `POST /storage/guided-redundancy/apply/{id}` creates arrays; the admin
+/// boundary is asserted before the destructive path runs.
 #[tokio::test]
-async fn test_guided_redundancy_apply_is_admin_only_and_says_not_implemented() {
+async fn test_guided_redundancy_apply_is_admin_only() {
     let h = setup().await;
     let (mut router, admin, member) = signed_in(&h).await;
 
@@ -571,7 +570,8 @@ async fn test_guided_redundancy_apply_is_admin_only_and_says_not_implemented() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // An admin gets the honest answer, not a 404 to guess about.
+    // An admin reaches the handler; an unknown recommendation is a named 400,
+    // never a silent creation and never the old 501.
     let (status, payload) = send(
         &mut router,
         Method::POST,
@@ -580,12 +580,13 @@ async fn test_guided_redundancy_apply_is_admin_only_and_says_not_implemented() {
         Some(json!({"confirmed": true})),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{payload}");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
+    assert_eq!(payload["success"], json!(false), "{payload}");
     assert!(
         payload["message"]
             .as_str()
             .unwrap_or_default()
-            .contains("not implemented"),
-        "the refusal must say what is missing: {payload}"
+            .contains("Unknown or no-longer-applicable"),
+        "the refusal must say what is wrong: {payload}"
     );
 }

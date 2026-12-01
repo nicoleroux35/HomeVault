@@ -60,6 +60,8 @@
   let failed = $state(false);
   /** Rows whose cancellation has been requested (button shown disabled). */
   let cancelling = $state<string[]>([]);
+  /** Why the last cancel was refused — shown above the list. */
+  let cancelError = $state('');
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   /** The audit trail, loaded when the section is first opened (HV-ADV-02). */
@@ -124,13 +126,18 @@
   async function cancel(kind: 'upload' | 'job', id: string, cancelPath: string | null) {
     if (cancelling.includes(id)) return;
     cancelling = [...cancelling, id];
+    cancelError = '';
     try {
+      let cancelRes: { success?: boolean; message?: string; error?: string } | null = null;
       if (kind === 'upload') {
-        await api.uploadSessionAbort(id);
+        cancelRes = await api.uploadSessionAbort(id);
       } else if (cancelPath) {
         // `cancelPath` is API-relative (`/progress/{id}`); the client prefixes
         // `/api`, so the session token and contract header come along.
-        await api.delete(cancelPath);
+        cancelRes = await api.delete(cancelPath);
+      }
+      if (cancelRes && cancelRes.success === false) {
+        cancelError = cancelRes.message || cancelRes.error || $t('explorer.cancel_failed');
       }
       // Re-read immediately so the row disappears now instead of on the next
       // tick — feedback for a click must not wait for a poll.
@@ -194,7 +201,7 @@
         data-testid={`transfer-tab-${z.id}`}
         aria-pressed={zone === z.id}
         class="flex min-h-11 items-center gap-1.5 rounded-lg border px-3 text-c-sm cursor-pointer transition-colors {zone === z.id
-          ? 'border-[var(--hv-primary)] bg-[var(--hv-primary-light)] text-[var(--hv-primary)] font-semibold'
+          ? 'border-[var(--hv-primary)] bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)] font-semibold'
           : 'border-[var(--hv-shell-border-soft)] bg-transparent text-[var(--hv-shell-text-2)] hover:bg-[var(--hv-subtle-hover)]'}"
         onclick={() => (zone = z.id)}
       >
@@ -215,6 +222,12 @@
     <p class="m-0 flex items-center gap-2 text-c-sm text-[var(--hv-danger)]" role="status">
       <IconAlertCircle size={15} aria-hidden="true" />
       {$t('explorer.transfer_load_failed')}
+    </p>
+  {/if}
+  {#if cancelError}
+    <p class="m-0 flex items-center gap-2 text-c-sm text-[var(--hv-danger)]" role="alert" data-testid="transfer-cancel-error">
+      <IconAlertCircle size={15} aria-hidden="true" />
+      {cancelError}
     </p>
   {/if}
 

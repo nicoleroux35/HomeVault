@@ -686,8 +686,19 @@ impl QuotaService {
         if filesystem == "xfs" {
             return Ok(());
         }
+        // **Already on is success.** `quotaon` is *not* idempotent on ext4 with
+        // external quota files: it answers `EBUSY` ("Périphérique ou ressource
+        // occupé") while the quotas are active. The old code read that as "not
+        // activated" and went on to run `quotacheck -cugm -f`, which rebuilds
+        // `aquota.user` from current usage — silently **wiping every per-user
+        // limit** — before failing with the same EBUSY, so the configured limit
+        // was never applied. Verified on a loopback ext4 mounted
+        // `usrquota,grpquota`.
+        if Self::accounting_is_active(mount_point).await {
+            return Ok(());
+        }
         let on = run_privileged("quotaon", &["-u", mount_point], QUERY_TIMEOUT_SECS).await?;
-        if on.status.success() {
+        if on.status.success() || Self::accounting_is_active(mount_point).await {
             return Ok(());
         }
         // First use on this mount: build the quota files from current usage,
@@ -705,13 +716,26 @@ impl QuotaService {
             )));
         }
         let on = run_privileged("quotaon", &["-u", mount_point], QUERY_TIMEOUT_SECS).await?;
-        if !on.status.success() {
-            return Err(QuotaError::CommandFailed(format!(
-                "quotaon: {}",
-                String::from_utf8_lossy(&on.stderr).trim()
-            )));
+        if on.status.success() || Self::accounting_is_active(mount_point).await {
+            return Ok(());
         }
-        Ok(())
+        Err(QuotaError::CommandFailed(format!(
+            "quotaon: {}",
+            String::from_utf8_lossy(&on.stderr).trim()
+        )))
+    }
+
+    /// Whether user quota accounting is already active on `mount_point`.
+    ///
+    /// `repquota -u` reads the very quota file the kernel enforces: it only
+    /// answers when accounting is on for that mount. `quotaon -p` cannot be
+    /// used as a probe — it exits **1** when quotas *are* enabled and 0 when
+    /// they are not, with a locale-dependent sentence.
+    async fn accounting_is_active(mount_point: &str) -> bool {
+        match run_privileged("repquota", &["-u", mount_point], QUERY_TIMEOUT_SECS).await {
+            Ok(out) => out.status.success(),
+            Err(_) => false,
+        }
     }
 
     async fn read_repquota(
@@ -731,14 +755,37 @@ impl QuotaService {
     }
 
     async fn run_setquota(args: &[String]) -> Result<(), QuotaError> {
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = run_privileged("setquota", &args, APPLY_TIMEOUT_SECS).await?;
+        let argv = Self::setquota_argv(args)?;
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let out = run_command("sudo", &argv, APPLY_TIMEOUT_SECS).await?;
         if !out.status.success() {
             return Err(QuotaError::CommandFailed(
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),
             ));
         }
         Ok(())
+    }
+
+    /// The `sudo` argv for one `setquota` call.
+    ///
+    /// `setquota_args` returns the **program name first** (that is the shape
+    /// its unit test asserts), so it has to be split off here: passing the whole
+    /// vector to `run_privileged("setquota", …)` produced
+    /// `sudo -n setquota setquota -u <user> …` and the daemon read the binary
+    /// name as the username — `setquota: l'utilisateur setquota n'existe pas`
+    /// — so no limit was ever applied (found 2026-11-21 on a loopback ext4
+    /// mounted `usrquota,grpquota`).
+    fn setquota_argv(args: &[String]) -> Result<Vec<String>, QuotaError> {
+        let (program, rest) = args
+            .split_first()
+            .ok_or_else(|| QuotaError::CommandFailed("empty setquota argument list".to_string()))?;
+        if program != "setquota" {
+            return Err(QuotaError::CommandFailed(format!(
+                "unexpected setquota program name: {program}"
+            )));
+        }
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        Ok(privileged_argv("setquota", &rest))
     }
 
     async fn zfs_get_userquota(
@@ -1164,5 +1211,42 @@ alice     --  20480  10485760 10485760          10    0     0\n";
                 "invalid_username",
             ]
         );
+    }
+
+    // --- `setquota` invocation (2026-11-21) ---
+
+    #[test]
+    fn setquota_argv_strips_the_program_name() {
+        // `sudo -n setquota setquota -u alice …` made the daemon read the
+        // binary name as the username ("l'utilisateur setquota n'existe pas"),
+        // so no quota was ever applied on a real quota mount.
+        let args = QuotaService::setquota_args("alice", 2097152, "/mnt/quota");
+        let argv = QuotaService::setquota_argv(&args).expect("argv");
+        assert_eq!(
+            argv,
+            vec![
+                "-n",
+                "setquota",
+                "-u",
+                "alice",
+                "2097152",
+                "2097152",
+                "0",
+                "0",
+                "/mnt/quota"
+            ],
+            "{argv:?}"
+        );
+        assert_eq!(
+            argv.iter().filter(|a| a.as_str() == "setquota").count(),
+            1,
+            "the program name must appear once, after `sudo -n`"
+        );
+    }
+
+    #[test]
+    fn setquota_argv_refuses_an_empty_or_foreign_list() {
+        assert!(QuotaService::setquota_argv(&[]).is_err());
+        assert!(QuotaService::setquota_argv(&["repquota".to_string()]).is_err());
     }
 }

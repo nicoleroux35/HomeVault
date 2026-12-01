@@ -61,7 +61,7 @@ WebSocket is a nested router built by `src/handlers/vm.rs::create_vm_router`.
 | `vm/{name}/start` | PUT | waits for the operation (up to 40 s); a wait that expires answers `success:true` "still starting" + the operation id |
 | `vm/{name}/stop` | PUT | graceful, then a forced retry if the guest ignores it (a wait that expired counts as "ignored") |
 | `vm/{name}/restart` | PUT | graceful, forced retry fallback |
-| `vm/{name}/config` | PUT | `{ cpu_cores?, memory_mb? }` — merged with `PATCH`, needs a reboot |
+| `vm/{name}/config` | PUT | `{ cpu_cores?, memory_mb? }` — merged with `PATCH`, needs a reboot. A **memory increase on a running VM** is refused up-front with `400 "Stop the machine before increasing its memory."` (Incus cannot grow a guest's RAM without a stop; its own sentence — prefixed with `Incus returned HTTP 500:` — used to reach the drawer verbatim, 2026-11-21) |
 | `vm/{name}/snapshots` | GET/POST | list / create (`{ name, stateful? }`) |
 | `vm/{name}/snapshots/{snap}/restore` | POST | stops if running → restores → restarts if it was running |
 | `vm/{name}/snapshots/{snap}` | DELETE | |
@@ -411,6 +411,15 @@ protocol as the Terminal app).
   45 s) orphaned the instance and duplicated it on retry. A **synchronous**
   reply has no operation status and classifies as `Completed`; reading its
   missing `status_code` as `0` reported successful creates as failed.
+- **A running VM's memory only grows after a stop.** `handle_vm_config` compares
+  the requested `limits.memory` with the instance's current one and refuses the
+  increase *before* the Incus call (`memory_growth_needs_stop`, unit-tested).
+  Shrinking stays allowed; CPU changes keep going to Incus. Do not push this
+  back to the provider's raw refusal: it is English, names an HTTP status and
+  cannot be localised.
+- **`IncusError::Http` displays the provider's reason only.** The HTTP code is
+  kept for `status_code()`; `"Incus returned HTTP 500: …"` is not a sentence a
+  person can act on (2026-11-21).
 - Never wrap a `/wait` in `DEFAULT_TIMEOUT` — use `wait_budget(timeout_secs)`
   (Incus' own `?timeout=` plus `WAIT_GRACE_SECS`). The ceiling must sit above
   Incus', or the transport fires first and a slow-but-fine operation looks
@@ -452,6 +461,18 @@ protocol as the Terminal app).
   the rest of HomeVault.
 - `frontend/src/lib/components/theme/PathPickerField.svelte` — the ISO / driver
   file pickers (`mode="file"`).
+- `frontend/src/routes/VirtualMachines.svelte` keeps a **local authed fetch**
+  (the Docker screen's old pattern) instead of those wrappers; its `call()`
+  must therefore run every `message` through `localizeServerMessage`, exactly
+  like `api.ts`'s `parseResponse` does, or backend/Incus refusals reach a French
+  drawer verbatim (fixed 2026-11-21). Migrating the screen onto the `api.ts`
+  wrappers is the follow-up; until then, any new `res.message` display there
+  inherits that localisation.
+  **Success banners are client-owned copy**: the server answers English prose
+  (`"web" was stopped.`), so `act()`/`restoreSnap()` render their own translated
+  sentence instead of echoing `res.data`. The one exception is a wait that has
+  not finished — the operation id it names is actionable — which
+  `vm.still_working` re-states in the reader's language with that id spliced in.
 - `frontend/src/lib/services/api.ts` — `getVm*` / `createVm` / `updateVmConfig`
   / `*VmSnapshot` / `getVmConsoleTicket` / `getVmScreenTicket`.
 - i18n: `src/i18n/*.toml` `[vm]` (4 locales at parity); `vm.os_*` /

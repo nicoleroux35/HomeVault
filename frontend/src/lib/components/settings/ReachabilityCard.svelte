@@ -24,6 +24,7 @@
   import { t } from '$lib/stores/i18n';
   import SettingsCard from './SettingsCard.svelte';
   import { cn } from '$lib/utils.js';
+  import { localizeReachabilityCheck } from '$lib/utils/serverMessages';
   import {
     settingsRowLabel,
     settingsHint,
@@ -33,9 +34,14 @@
 
   let { class: klass = '' }: { class?: string } = $props();
 
+  // The API names each sentence with a stable `code` + `params` and ships the
+  // English `detail`/`fix` as a fallback; `localizeReachabilityCheck` renders
+  // the reader's language from the code (see serverMessages.ts).
   interface Check {
     id: string;
+    code?: string;
     state: 'ok' | 'warn' | 'fail';
+    params?: Record<string, string>;
     detail: string;
     fix: string | null;
   }
@@ -89,21 +95,26 @@
     {:else}
       <div class={summaryClass(overall)} data-testid="reachability-summary">
         <strong>{$t('settings.reachability_state')}</strong>
-        <span>{overall}</span>
+        <span>{$t('settings.reachability_state_' + overall)}</span>
         <span class="reach-counts" data-testid="reachability-counts">
-          {counts.ok} ok · {counts.warn} warn · {counts.fail} fail
+          {$t('settings.reachability_counts', {
+            ok: String(counts.ok),
+            warn: String(counts.warn),
+            fail: String(counts.fail)
+          })}
         </span>
       </div>
 
       <ul class="reach-list" data-testid="reachability-list">
         {#each checks as check (check.id)}
-          <li class={itemClass(check.state)} data-testid="reachability-check" data-check-id={check.id} data-state={check.state}>
+          {@const text = localizeReachabilityCheck(check)}
+          <li class={itemClass(check.state)} data-testid="reachability-check" data-check-id={check.id} data-check-code={check.code} data-state={check.state}>
             <span class="reach-dot" aria-hidden="true"></span>
             <div class="min-w-0">
               <span class={settingsRowLabel}>{$t('settings.reachability_check_' + check.id.replace(/\./g, '_'))}</span>
-              <p class={settingsHint}>{check.detail}</p>
-              {#if check.fix}
-                <p class="reach-fix">{$t('settings.reachability_fix')} {check.fix}</p>
+              <p class={settingsHint}>{text.detail}</p>
+              {#if text.fix}
+                <p class="reach-fix">{$t('settings.reachability_fix')} {text.fix}</p>
               {/if}
             </div>
           </li>

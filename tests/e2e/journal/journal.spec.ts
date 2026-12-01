@@ -280,6 +280,64 @@ test.describe('3 — Filters', () => {
     expect(request.url()).toContain('search=homevault');
   });
 
+  /**
+   * The bug this pins (live, 2026-11-28): `JournalExportQuery` flattens
+   * `JournalQuery`, and `serde_urlencoded` buffers a flattened map as strings —
+   * so the numeric filters (`priority`, `limit`, `offset`) could not be read
+   * from the query string and the endpoint answered the framework's generic
+   * `400 The request is not valid.`.
+   *
+   * `Journal.svelte`'s Export button sends `priority` for the System (journald)
+   * source, so **exporting the system journal always failed**, and the failure
+   * surfaced only as the generic `journal.export_failed` sentence — no filter
+   * was named, so there was nothing to fix from the screen. `3.1b` above could
+   * not catch it: it only asserts the request URL.
+   *
+   * Asserted on the `app` source on purpose. The `system` source is refused
+   * with `400 "The journal could not be read: …"` on an unprivileged E2E
+   * server, **with or without** the numeric filters — that is the documented
+   * host-permission degradation, not this bug, and asserting a `200` there
+   * would make the test depend on passwordless sudo. What must hold on every
+   * host is that the numeric filters reach the read instead of being rejected
+   * by the extractor: a filter refusal says "The request is not valid." and
+   * names no field, so the two are distinguishable.
+   */
+  test('3.1c — the export accepts the numeric filters it documents', async ({ page }) => {
+    await openJournal(page, adminTokens);
+    // The system source is the one whose Export button sends `priority`; the
+    // request shape is what regressed, so select it and inspect the request.
+    await win(page).locator('#jr-source').selectOption('system');
+    await win(page).locator('[data-testid="journal-apply"]').click();
+    await expect(
+      win(page).locator('[data-testid="journal-list"], [data-testid="journal-empty"], [data-testid="journal-error"]').first(),
+    ).toBeVisible({ timeout: 20_000 });
+
+    const systemExport = page.waitForResponse(
+      (r) => r.url().includes('/api/journal/export') && r.url().includes('source=system'),
+      { timeout: 20_000 },
+    );
+    await win(page).locator('[data-testid="journal-export"]').click();
+    const systemResponse = await systemExport;
+    expect(systemResponse.url()).toContain('priority=');
+    // Whatever this host can do, the extractor must not be the reason it fails.
+    const systemBody = await systemResponse.text().catch(() => '');
+    expect(
+      systemBody,
+      'a documented numeric filter must never be refused by the extractor',
+    ).not.toContain('The request is not valid.');
+
+    // The filter acceptance itself, on a source every host can read.
+    const status = await page.evaluate(async () => {
+      const token = localStorage.getItem('session-token') || '';
+      const r = await fetch('/api/journal/export?source=app&format=csv&priority=6&limit=50', {
+        headers: { 'x-session-token': token },
+      });
+      return { status: r.status, body: (await r.text()).slice(0, 120) };
+    });
+    expect(status.status, status.body).toBe(200);
+    expect(status.body).toContain('timestamp,unit,priority,pid,message');
+  });
+
   test('3.2 — Enter in the search box triggers a query', async ({ page }) => {
     await openJournal(page, adminTokens);
     let hit = false;
@@ -320,6 +378,67 @@ test.describe('3 — Filters', () => {
     await win(page).locator('[data-testid="journal-apply"]').click();
     await expect(page.locator('[data-testid="journal-search-truncated"]')).toBeVisible();
     await expect(win(page).locator('[data-testid="journal-list"]')).toBeVisible();
+  });
+
+  /**
+   * The complement of 3.3, and the defect it did not cover: when the bounded
+   * window filled up and *no* line in it matched, the screen showed the plain
+   * empty state — "No log entries match the current filters." — which claims
+   * the whole log was searched. Only the newest `limit × 20` lines were, so an
+   * older match could exist and the operator was told there was none. The
+   * empty state must name the bounded window too (live defect, 2026-11-29:
+   * `source=auth&search=<never used term>` answered `data: []` with
+   * `search_truncated: true` and the screen said "Nothing matches").
+   */
+  test('3.4 — an empty result from a bounded search names the window instead of claiming nothing matches', async ({ page }) => {
+    await openJournal(page, adminTokens);
+    await page.route('**/api/journal/entries*', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          data: [],
+          meta: { scanned: 4000, limit: 200, search_truncated: true },
+        }),
+      });
+    });
+    await win(page).locator('#jr-search').fill('never-logged-term');
+    await win(page).locator('[data-testid="journal-apply"]').click();
+
+    const empty = page.locator('[data-testid="journal-empty"]');
+    await expect(empty).toBeVisible();
+    // The honest sentence, not the "nothing matches" one.
+    await expect(empty).toContainText(/bounded window|older entries/i);
+    await expect(win(page).locator('[data-testid="journal-list"]')).toHaveCount(0);
+  });
+
+  /**
+   * The other half of the pair: a source whose whole content fits the scan
+   * window has really been searched end to end, so its empty state must stay
+   * the plain sentence — the bounded-window warning would be a lie there and
+   * would teach the operator to distrust the honest one.
+   */
+  test('3.5 — an empty result from a fully scanned search keeps the plain "nothing matches" sentence', async ({ page }) => {
+    await openJournal(page, adminTokens);
+    await page.route('**/api/journal/entries*', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          data: [],
+          meta: { scanned: 12, limit: 200, search_truncated: false },
+        }),
+      });
+    });
+    await win(page).locator('#jr-search').fill('never-logged-term');
+    await win(page).locator('[data-testid="journal-apply"]').click();
+
+    const empty = page.locator('[data-testid="journal-empty"]');
+    await expect(empty).toBeVisible();
+    await expect(empty).toContainText(/no log entries match/i);
+    await expect(empty).not.toContainText(/bounded window/i);
   });
 });
 
@@ -395,6 +514,7 @@ test.describe('6 — Navigation', () => {
 
 test.describe('7 — Responsive', () => {
   for (const [w, h] of [
+    [320, 740],
     [360, 740],
     [768, 1024],
     [1920, 1080],
@@ -406,6 +526,34 @@ test.describe('7 — Responsive', () => {
       expect(overflow).toBeLessThanOrEqual(2);
     });
   }
+
+  /**
+   * WCAG 2.2 §1.4.10 (reflow) asks for 320 CSS px, and the first viewport
+   * that broke it was exactly that one: the window left the toolbar 286px of
+   * content box, while the admin pair "Clear logs" + "Auto-cleanup" measures
+   * 302px and neither cluster could wrap, so the last button's right edge
+   * landed 12px outside the window (`scrollWidth - clientWidth = 12`). The
+   * same button therefore had 12px of its 44px target clipped, and the page
+   * scrolled sideways.
+   */
+  test('7.320 — the admin toolbar actions stay fully inside a 320px window', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 740 });
+    await openJournal(page, adminTokens);
+    for (const testid of ['journal-clear', 'journal-settings']) {
+      const btn = win(page).locator(`[data-testid="${testid}"]`);
+      await expect(btn, testid).toBeVisible();
+      const fits = await btn.evaluate((el) => {
+        const page_ = el.closest('[data-testid="journal-page"]')!.getBoundingClientRect();
+        const box = el.getBoundingClientRect();
+        return box.right <= page_.right + 1 && box.left >= page_.left - 1;
+      });
+      expect(fits, `${testid} must not be clipped by the window`).toBe(true);
+      // 44px is the accessibility baseline for a pointer target, and the
+      // shared toolbar shape keeps 48 — assert the floor, not the exact value.
+      const h = (await btn.boundingBox())!.height;
+      expect(h, `${testid} target height`).toBeGreaterThanOrEqual(44);
+    }
+  });
 });
 
 // ===========================================================================
@@ -611,6 +759,54 @@ test.describe('11 — Edge cases', () => {
         .first(),
     ).toBeVisible();
     await expect(win(page)).toBeVisible();
+  });
+
+  /**
+   * The gap this pins (live, 2026-11-28): the entry row's copy is a
+   * double-click / Enter action with no other visible effect, and `copyEntry`
+   * swallowed its result in an empty `catch`. A successful copy and a blocked
+   * one looked identical — a silent click, which simplicity rule 5 forbids —
+   * while `journal.copied` sat unused in all four locale files.
+   */
+  test('11.3 — copying an entry confirms itself (and reports a refusal)', async ({ page }) => {
+    await openJournal(page, adminTokens);
+
+    // Stub the clipboard: `clipboard-read` is not a grantable permission in
+    // Firefox, and the point of the test is the screen's feedback, not the
+    // platform's clipboard. One controllable stub, so the refusal case below
+    // does not have to fight an own property that shadows the prototype.
+    await page.evaluate(() => {
+      let stored = '';
+      (window as unknown as { __failClipboard: boolean }).__failClipboard = false;
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: (t: string) =>
+            (window as unknown as { __failClipboard: boolean }).__failClipboard
+              ? Promise.reject(new Error('denied'))
+              : ((stored = t), Promise.resolve()),
+          readText: () => Promise.resolve(stored),
+        },
+      });
+    });
+
+    const row = win(page).locator('[data-testid="journal-entry"]').first();
+    await row.focus();
+    await row.press('Enter');
+    // A toast, not a silent click.
+    await expect(page.locator('[data-sonner-toast][data-type="success"]').last()).toBeVisible({ timeout: 8000 });
+    const clip = await page.evaluate(() => navigator.clipboard.readText());
+    expect(clip.length).toBeGreaterThan(10);
+
+    // A refusal is surfaced too, never swallowed.
+    await page.evaluate(() => {
+      (window as unknown as { __failClipboard: boolean }).__failClipboard = true;
+    });
+    await row.focus();
+    await row.press('Enter');
+    await expect(
+      page.locator('[data-sonner-toast][data-type="error"]').last(),
+    ).toContainText(/could not copy|impossible de copier/i, { timeout: 8000 });
   });
 });
 

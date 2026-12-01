@@ -1,7 +1,7 @@
 # Transfer Quotas
 
 **Purpose:** Admin-configurable upload/download byte caps per user or per
-group (value + unit of MB/TB/PB, or disabled), counted over a lifetime or a
+group (value + unit of MB/GB/TB/PB, or disabled), counted over a lifetime or a
 calendar **day / week / month** window, enforced against real File Explorer
 transfers. Settable from the Users and Groups pages.
 
@@ -168,6 +168,10 @@ lifetime quota).
   (`users-quota-resets`).
 - `frontend/src/routes/Groups.svelte` — the same pattern, for groups
   (`groups-quota-period` / `groups-quota-resets`).
+- **The unit menu is MB / GB / TB / PB** in both editors. GB was missing, so a
+  whole-gigabyte quota had to be entered as a four-digit MB figure; a saved
+  value reopens in the largest unit that represents it exactly
+  (`bytesToQuotaValue`), so "5 GB" stays "5 GB" rather than becoming "5120 MB".
 - `frontend/src/routes/Explorer.svelte` — `handleDownload` calls
   `api.downloadFile()`, which first mints a **download ticket**
   (`POST /explorer/download-ticket`) — the server checks the caller's quota
@@ -204,8 +208,11 @@ dedicated destination of the Users rail's **Quota view** button, and it fronts
   (upload, download). A direction with `*_enabled === false` reads
   **Unlimited**; otherwise it shows `used of limit` plus a real progress bar
   fed by `*_used_bytes` — the figure the Users overview modal ignores.
-- Filters: all / users / groups. A counter line reports the row count and how
-  many subjects actually carry a limit.
+- Filters: all / users / groups. A counter line (`quotas.count`,
+  `%subjects% · %limited% with a limit`) reports the row count — users **and**
+  groups, hence "subject(s)" — and how many subjects actually carry a limit. It
+  used to reuse `users.list_count` + `users.sheet_quota`, so the Groups filter
+  read "0 user(s) · Transfer quotas (0)".
 - **Deliberate duplication:** `formatBytes()` is a second copy of
   `Users.svelte`'s (both use `Intl.NumberFormat` with `style: 'unit'` so units
   and the decimal separator follow the UI language). Lifting it into a shared

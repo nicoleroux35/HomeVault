@@ -60,6 +60,26 @@ import type {
   DockerVolume,
 } from '$lib/types/docker';
 import { notifyContractMismatch } from '$lib/stores/contract';
+import { localizeServerMessage } from '$lib/utils/serverMessages';
+
+/** Only one redirect per expired session, even with several calls in flight. */
+let sessionExpiredNotified = false;
+
+/** Last-resort sentence when a failure carried no readable body. */
+function statusFallback(status: number): string {
+  switch (status) {
+    case 401: return 'Authentication required.';
+    case 403: return 'You do not have permission to do that.';
+    case 404: return 'Not found.';
+    case 405: return 'Method not allowed for this endpoint.';
+    case 413: return 'The request is too large.';
+    case 415: return 'Unsupported content type.';
+    case 429: return 'Too many requests — wait a moment and try again.';
+    default: return status >= 500
+      ? 'The server could not complete the request.'
+      : 'The request could not be completed.';
+  }
+}
 
 /** One row of the desktop background-activity taskbar (`GET /api/activity`). */
 export interface ActivityTask {
@@ -288,6 +308,7 @@ class ApiClient {
    * so they survive page reloads.
    */
   setTokens(sessionToken: string, csrfToken: string) {
+    sessionExpiredNotified = false;
     this.sessionToken = sessionToken;
     this.csrfToken = csrfToken;
     localStorage.setItem('session-token', sessionToken);
@@ -427,11 +448,66 @@ class ApiClient {
    * (HTTP 426, see `src/middleware/contract.rs`) so the shell can prompt a
    * reload instead of the request silently failing.
    */
+  private endSession() {
+    const hadToken = !!(this.sessionToken ?? localStorage.getItem('session-token'));
+    this.clearTokens();
+    if (hadToken && !sessionExpiredNotified) {
+      sessionExpiredNotified = true;
+      window.dispatchEvent(new CustomEvent('hv-session-expired'));
+    }
+  }
+
   private async parseResponse<T>(response: Response): Promise<ApiResponse<T>> {
     if (response.status === 426) {
       notifyContractMismatch();
     }
-    return await response.json();
+
+    // A session that expired mid-use must return to the login screen instead
+    // of every later call failing silently. A 401 with no stored token is the
+    // login form's own wrong-password answer: leave that alone.
+    if (response.status === 401) {
+      this.endSession();
+    }
+    // A CSRF refusal means the stored token/CSRF pair no longer belongs to the
+    // same session (two sign-ins in two tabs can interleave them). Nothing was
+    // mutated, so the honest recovery is to sign in again — reloading kept the
+    // mismatched pair and every save kept failing.
+    if (response.status === 403) {
+      const body = await response.clone().text().catch(() => '');
+      if (/csrf/i.test(body)) this.endSession();
+    }
+
+    // `headers` is absent on lightweight test doubles; treat that as JSON.
+    const contentType = response.headers?.get?.('content-type') ?? '';
+    let data: any;
+    if (!contentType || contentType.includes('application/json')) {
+      data = await response.json().catch(() => null);
+    } else {
+      // A proxy or a framework refusal can answer text/plain (or nothing):
+      // `await response.json()` used to throw and the screen showed
+      // "Unexpected end of JSON input" instead of the reason.
+      const text = (await response.text().catch(() => '')).trim();
+      data = {
+        success: false,
+        error: text || statusFallback(response.status),
+        message: text || statusFallback(response.status),
+      };
+    }
+    if (!data) {
+      data = { success: false, error: statusFallback(response.status) };
+    }
+
+    // The backend answers in English (no request-scoped locale): translate its
+    // user-facing sentences once here, so every screen (and every toast) shows
+    // the interface language instead of raw handler text. Unknown text passes
+    // through unchanged.
+    if (data && typeof data === 'object') {
+      if (typeof data.message === 'string') data.message = localizeServerMessage(data.message);
+      else if (typeof data.error === 'string' && data.success === false) {
+        data.error = localizeServerMessage(data.error);
+      }
+    }
+    return data;
   }
 
   /**
@@ -1155,8 +1231,14 @@ class ApiClient {
   }
 
   /** Uncached catalog read — the catalog tab, where an install must show up. */
-  async getDockerCatalogList() {
-    return this.get<DockerCatalogApp[]>('/docker/catalog', { cache: false });
+  /** `lang` is the active UI language: the card's description comes from the
+   *  manifest's `description_fr/_de/_es`, and the server has no request-scoped
+   *  locale of its own. */
+  async getDockerCatalogList(lang?: string) {
+    return this.get<DockerCatalogApp[]>(
+      lang ? `/docker/catalog?lang=${encodeURIComponent(lang)}` : '/docker/catalog',
+      { cache: false },
+    );
   }
 
   async getDockerCatalogUpdates() {
@@ -1558,6 +1640,39 @@ class ApiClient {
 
   // Notifications
 
+  /**
+   * The notification channels as the server holds them. The aggregate
+   * `GET /settings` carries neither `webhook_format` nor the SMS channel, so
+   * the Settings screen has to read this one before it can show — or preserve
+   * — a configured channel: a draft seeded from defaults would PUT an empty
+   * endpoint/recipient over the stored one on the next save.
+   *
+   * The SMS half is redacted (`token_set` says whether a credential exists;
+   * the token itself never leaves the server). `cache: false`: this is the
+   * same resource the Save writes, so a cached copy would resurrect a value
+   * the admin just changed.
+   */
+  async getNotificationSettings() {
+    return this.get<{
+      email?: string | null;
+      enable_alerts?: boolean | null;
+      alert_threshold?: number | null;
+      smtp_enabled?: boolean | null;
+      webhook_url?: string | null;
+      webhook_enabled?: boolean | null;
+      webhook_format?: string | null;
+      event_toggles?: Record<string, boolean> | null;
+      sms?: {
+        enabled: boolean;
+        endpoint: string;
+        body_template: string;
+        recipient: string;
+        extra_headers: Array<[string, string]>;
+        token_set: boolean;
+      } | null;
+    }>('/settings/notifications', { cache: false });
+  }
+
   async updateNotificationSettings(data: {
     email?: string;
     enable_alerts?: boolean;
@@ -1609,6 +1724,19 @@ class ApiClient {
   }
 
   // Updates
+
+  /**
+   * Update preferences as stored, `release_manifest` included. The aggregate
+   * `GET /settings` omits it, and the Settings screen always sends the field
+   * back: a draft seeded blank would clear a configured signed-release channel
+   * the first time any update preference is saved.
+   */
+  async getUpdateSettings() {
+    return this.get<{ check_frequency?: string | null; release_manifest?: string | null }>(
+      '/settings/update',
+      { cache: false },
+    );
+  }
 
   async updateUpdateSettings(data: { check_frequency?: string; release_manifest?: string }) {
     return this.put('/settings/update', data);
@@ -2023,6 +2151,11 @@ class ApiClient {
    * Answers `{ notifications, total, limit, offset }`; `read_at` is the
    * caller's per-user read timestamp.
    */
+  /** Authoritative unread badge count (`GET /notifications/unread-count`). */
+  async getNotificationsUnreadCount() {
+    return this.get<{ count: number }>('/notifications/unread-count', { cache: false });
+  }
+
   async getNotifications(limit = 50, offset = 0) {
     return this.get(`/notifications?limit=${limit}&offset=${offset}`, { cache: false });
   }
@@ -2433,6 +2566,13 @@ class ApiClient {
     destination: string;
     dest_path?: string;
     /**
+     * The admin's "delete extra files" choice: `true` runs `rclone sync`
+     * (destination made identical), `false`/omitted runs `rclone copy`
+     * (destination-only files kept). Persisted so a scheduled run cannot
+     * invent a destructive intent the admin never expressed.
+     */
+    delete_extras?: boolean;
+    /**
      * Cadence (ROADMAP 16.4). Omitted = `none`: the job only runs when asked,
      * which is what every job created before the scheduler existed does.
      */
@@ -2482,7 +2622,29 @@ class ApiClient {
   }
 
   /**
-   * Connect to SSE stream for job progress
+   * Last known state of a progress job.
+   *
+   * The stream is best-effort: a job can finish without broadcasting its
+   * terminal event, and a subscriber that arrived too late has nothing to
+   * replay. Callers that must refresh a screen when a run ends poll this.
+   */
+  async getProgressStatus(jobId: string) {
+    return this.get<ProgressEvent>(`/progress/${encodeURIComponent(jobId)}/status`, {
+      cache: false,
+    });
+  }
+
+  /**
+   * Connect to the SSE stream for job progress.
+   *
+   * Deliberately **not** `EventSource`: that API cannot send headers, and the
+   * stream is guarded by `require_auth`, so every subscription answered `401`
+   * — the progress island never left "running", and the callbacks that refresh
+   * a screen once a job settles never ran (a successful backup left the
+   * "not backed up for — days" banner on screen). Reading the stream through
+   * `fetch` keeps the session token in a header instead of the URL (a token in
+   * a query string leaks into access logs) and reuses the same SSE framing
+   * axum emits: `event: <name>` + `data: <json>` separated by a blank line.
    */
   subscribeToProgress(
     jobId: string,
@@ -2491,40 +2653,63 @@ class ApiClient {
     onError?: (error: Event) => void
   ): () => void {
     const url = this.getProgressUrl(jobId);
-    const eventSource = new EventSource(url);
+    const controller = new AbortController();
 
-    eventSource.addEventListener('progress', (e: MessageEvent) => {
+    const dispatch = (name: string, data: string) => {
+      if (!data) return;
+      let event: ProgressEvent;
       try {
-        const event = JSON.parse(e.data) as ProgressEvent;
-        onProgress(event);
+        event = JSON.parse(data) as ProgressEvent;
       } catch {
         console.error('Failed to parse progress event');
+        return;
       }
-    });
-
-    eventSource.addEventListener('done', (e: MessageEvent) => {
-      try {
-        const event = JSON.parse(e.data) as ProgressEvent;
-        onDone?.(event);
-        eventSource.close();
-      } catch {
-        console.error('Failed to parse done event');
-      }
-    });
-
-    eventSource.addEventListener('error', (e: MessageEvent) => {
-      onError?.(e);
-      eventSource.close();
-    });
-
-    eventSource.addEventListener('heartbeat', () => {
-      // Connection is alive
-    });
-
-    // Return cleanup function
-    return () => {
-      eventSource.close();
+      if (name === 'done') onDone?.(event);
+      else onProgress(event);
     };
+
+    void (async () => {
+      try {
+        const token = this.sessionToken ?? localStorage.getItem('session-token');
+        const headers: Record<string, string> = { Accept: 'text/event-stream' };
+        if (token) headers['X-Session-Token'] = token;
+        const res = await fetch(url, { headers, signal: controller.signal });
+        if (!res.ok || !res.body) {
+          onError?.(new Event('error'));
+          return;
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let done = false;
+        while (!done) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          buffer += decoder.decode(chunk.value, { stream: true });
+          let split = buffer.indexOf('\n\n');
+          while (split >= 0) {
+            const frame = buffer.slice(0, split);
+            buffer = buffer.slice(split + 2);
+            let name = 'message';
+            const data: string[] = [];
+            for (const line of frame.split('\n')) {
+              if (line.startsWith('event:')) name = line.slice(6).trim();
+              else if (line.startsWith('data:')) data.push(line.slice(5).trim());
+            }
+            if (name === 'done' || name === 'failed' || name === 'cancelled') done = true;
+            dispatch(name, data.join('\n'));
+            split = buffer.indexOf('\n\n');
+          }
+        }
+        // The stream ended: settle so a caller that never saw a terminal
+        // event still refreshes instead of leaving the row "running".
+        if (!controller.signal.aborted && !done) onError?.(new Event('error'));
+      } catch (e) {
+        if (!controller.signal.aborted) onError?.(e as Event);
+      }
+    })();
+
+    return () => controller.abort();
   }
 
   /** Unified background-activity feed for the desktop taskbar. */
@@ -2885,6 +3070,18 @@ class ApiClient {
 
   getExplorerWatchUrl(ticket: string, path: string) {
     return `${this.baseUrl}/explorer/watch?ticket=${encodeURIComponent(ticket)}&path=${encodeURIComponent(path)}`;
+  }
+
+  /**
+   * Read a path's POSIX permissions.
+   *
+   * Answers `{ permissions, mode }`: `permissions` is the owner triad the list
+   * column shows (`rw-`), `mode` the real octal mode (`644`). The chmod dialog
+   * must offer `mode` — rebuilding one from the triad dropped the group and
+   * other bits (a 0664 file was proposed as `006`, 2026-11-22).
+   */
+  async getPermissions(path: string) {
+    return this.get(`/explorer/permissions?path=${encodeURIComponent(path)}`, { cache: false });
   }
 
   async setPermissions(path: string, mode: string) {
@@ -3722,8 +3919,8 @@ class ApiClient {
     return this.get<{ version: string }>('/restic/version');
   }
 
-  async resticListRepos(includePassword = false) {
-    return this.get<ResticRepo[]>(`/restic/repos?include_password=${includePassword}`);
+  async resticListRepos() {
+    return this.get<ResticRepo[]>('/restic/repos');
   }
 
   async resticCreateRepo(data: {
@@ -3740,6 +3937,22 @@ class ApiClient {
     snapshot_create_before_backup?: boolean;
   }) {
     return this.post('/restic/repos', data);
+  }
+
+  async resticUpdateRepo(id: string, data: {
+    name?: string;
+    repository?: string;
+    password?: string;
+    retention_policy_id?: string;
+    source_paths?: string[];
+    exclude_patterns?: string;
+    tags?: string;
+    snapshot_source?: string;
+    snapshot_pool?: string;
+    snapshot_dataset?: string;
+    snapshot_create_before_backup?: boolean;
+  }) {
+    return this.put(`/restic/repos/${encodeURIComponent(id)}`, data);
   }
 
   async resticDeleteRepo(id: string) {
@@ -4554,6 +4767,35 @@ class ApiClient {
 
   async restoreConfigBackup(file: Blob, passphrase?: string) {
     return this.configBackupUpload('/settings/config-backup/restore', file, passphrase);
+  }
+
+  /** FIAB-04: automatic off-machine export of the database + configuration. */
+  async getOffsiteExport() {
+    return this.get('/settings/offsite-export', { cache: false });
+  }
+
+  async updateOffsiteExport(settings: {
+    enabled: boolean;
+    repository_id: string | null;
+    interval_hours: number;
+  }) {
+    return this.put('/settings/offsite-export', settings);
+  }
+
+  async runOffsiteExport() {
+    return this.post('/settings/offsite-export/run', {});
+  }
+
+  /** FIAB-21: local, redacted diagnostic bundle (admin only). */
+  async downloadDiagnostics(): Promise<Blob> {
+    const response = await fetch(`${this.baseUrl}/settings/diagnostics`, {
+      headers: this.getHeaders(),
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body?.message || body?.error || `HTTP ${response.status}`);
+    }
+    return await response.blob();
   }
 
   /** Per-share size quota (admin-only): state, usage and support. */

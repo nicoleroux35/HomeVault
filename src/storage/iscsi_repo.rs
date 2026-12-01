@@ -362,13 +362,29 @@ impl IscsiRepository {
     }
 
     pub async fn delete_target(&self, id: i64) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        // Explicit child cleanup rather than relying on `ON DELETE CASCADE`
+        // alone. `PRAGMA foreign_keys = ON` is applied by `Database` on a
+        // single pooled connection, so a later connection may run without it;
+        // an orphaned `iscsi_luns` row then keeps `backstore_lun_count`
+        // non-zero forever, and the backstore becomes undeletable with a
+        // "still used" refusal that names no target.
+        for table in ["iscsi_portals", "iscsi_luns", "iscsi_acls"] {
+            let sql = match table {
+                "iscsi_portals" => "DELETE FROM iscsi_portals WHERE target_id = ?",
+                "iscsi_luns" => "DELETE FROM iscsi_luns WHERE target_id = ?",
+                _ => "DELETE FROM iscsi_acls WHERE target_id = ?",
+            };
+            sqlx::query(sql).bind(id).execute(tx.as_mut()).await?;
+        }
         let result = sqlx::query("DELETE FROM iscsi_targets WHERE id = ?")
             .bind(id)
-            .execute(self.pool.as_ref())
+            .execute(tx.as_mut())
             .await?;
         if result.rows_affected() == 0 {
             return Err(DbError::NotFound);
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -500,5 +516,132 @@ impl IscsiRepository {
             .await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    /// A schema with the three child tables but **without**
+    /// `PRAGMA foreign_keys`, which is how a pool connection that never ran
+    /// `Database::configure_sqlite` behaves (see `delete_target`).
+    async fn repo() -> IscsiRepository {
+        let pool = Arc::new(
+            SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .unwrap(),
+        );
+        for sql in [
+            "CREATE TABLE iscsi_backstores (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+             name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, path TEXT NOT NULL, \
+             size_bytes INTEGER NOT NULL, readonly INTEGER NOT NULL, write_policy TEXT, \
+             emulate_fua INTEGER, unmap INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+            "CREATE TABLE iscsi_targets (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+             iqn TEXT NOT NULL, enabled INTEGER NOT NULL, created_at TEXT NOT NULL, \
+             updated_at TEXT NOT NULL)",
+            "CREATE TABLE iscsi_portals (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+             target_id INTEGER NOT NULL, address TEXT NOT NULL, port INTEGER NOT NULL, \
+             FOREIGN KEY (target_id) REFERENCES iscsi_targets(id) ON DELETE CASCADE)",
+            "CREATE TABLE iscsi_luns (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+             target_id INTEGER NOT NULL, lun INTEGER NOT NULL, backstore_id INTEGER NOT NULL, \
+             FOREIGN KEY (target_id) REFERENCES iscsi_targets(id) ON DELETE CASCADE, \
+             FOREIGN KEY (backstore_id) REFERENCES iscsi_backstores(id))",
+            "CREATE TABLE iscsi_acls (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+             target_id INTEGER NOT NULL, initiator_iqn TEXT NOT NULL, userid TEXT, \
+             chap_secret_sealed TEXT, created_at TEXT NOT NULL, \
+             FOREIGN KEY (target_id) REFERENCES iscsi_targets(id) ON DELETE CASCADE)",
+        ] {
+            sqlx::query(sql).execute(pool.as_ref()).await.unwrap();
+        }
+        // Deliberately `PRAGMA foreign_keys = OFF` — SQLite's own default, and
+        // the state of any pooled connection that never ran
+        // `Database::configure_sqlite` (which applies the pragma once, to one
+        // connection). Without this the test pool would happen to enforce the
+        // cascade and hide the defect `delete_target` had.
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(pool.as_ref())
+            .await
+            .unwrap();
+        IscsiRepository::new(pool)
+    }
+
+    async fn target_with_children(repo: &IscsiRepository) -> (i64, i64) {
+        let store = repo
+            .create_backstore(
+                "data",
+                "fileio",
+                "/tmp/data.img",
+                1024,
+                false,
+                "writethrough",
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        let target = repo
+            .create_target(&IscsiTargetInput {
+                iqn: "iqn.2026-11.local.homevault:disk0".into(),
+                enabled: true,
+                portals: vec![("127.0.0.1".into(), 3260)],
+                luns: vec![(0, store.id)],
+                acls: vec![IscsiAclInput {
+                    initiator_iqn: "iqn.2026-11.local.client:laptop".into(),
+                    userid: Some("homevault".into()),
+                    chap_secret_sealed: None,
+                }],
+            })
+            .await
+            .unwrap();
+        assert_eq!(repo.backstore_lun_count(store.id).await.unwrap(), 1);
+        (target.id, store.id)
+    }
+
+    /// The bug this pins (live, 2026-11-28): `delete_target` relied on the
+    /// schema's `ON DELETE CASCADE` alone, but `PRAGMA foreign_keys = ON` runs
+    /// on a single pooled connection. On a connection that never received it,
+    /// deleting a target left its `iscsi_luns` rows behind — `backstore_lun_count`
+    /// then stayed non-zero, and the backstore could never be deleted
+    /// ("still used by …") with no target left to name.
+    #[tokio::test]
+    async fn delete_target_purges_its_children_without_relying_on_the_cascade() {
+        let repo = repo().await;
+        let (target_id, store_id) = target_with_children(&repo).await;
+
+        repo.delete_target(target_id).await.unwrap();
+
+        assert_eq!(
+            repo.backstore_lun_count(store_id).await.unwrap(),
+            0,
+            "the LUN row must not outlive its target: otherwise the backstore \
+             becomes permanently undeletable"
+        );
+        let (portals,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM iscsi_portals")
+            .fetch_one(repo.pool.as_ref())
+            .await
+            .unwrap();
+        let (acls,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM iscsi_acls")
+            .fetch_one(repo.pool.as_ref())
+            .await
+            .unwrap();
+        assert_eq!((portals, acls), (0, 0), "every child table must be cleaned");
+        assert!(repo.find_target(target_id).await.unwrap().is_none());
+
+        // And the backstore itself is now freely deletable.
+        repo.delete_backstore(store_id).await.unwrap();
+        assert!(repo.list_backstores().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_target_still_reports_a_missing_row() {
+        let repo = repo().await;
+        assert!(matches!(
+            repo.delete_target(999).await,
+            Err(DbError::NotFound)
+        ));
     }
 }

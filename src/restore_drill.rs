@@ -133,6 +133,40 @@ pub async fn run(
     }
 }
 
+/// Run the drill from the command line (`homevault --restore-drill`).
+///
+/// A bare-metal rehearsal has a fresh install and **no admin session**, so the
+/// HTTP route is not reachable yet. This opens the database read-only from the
+/// given base directory (the one a restore would use) and returns the same
+/// report the Settings card shows. Nothing is restored or written; only the
+/// report is printed by the caller.
+pub async fn run_offline(
+    base_dir: &Path,
+    passphrase: Option<&str>,
+) -> Result<RestoreDrillReport, String> {
+    let data_dir = base_dir.join("data");
+    let database = data_dir.join("homevault.db");
+    let options = SqliteConnectOptions::new()
+        .filename(&database)
+        .read_only(true)
+        .create_if_missing(false);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .map_err(|e| format!("cannot open {} read-only: {e}", database.display()))?;
+
+    let report = run(
+        &data_dir.join("backups"),
+        &data_dir.join("config-backups"),
+        &pool,
+        passphrase,
+    )
+    .await;
+    pool.close().await;
+    Ok(report)
+}
+
 /// Temporary directory removed on drop. `tempfile` is a dev-dependency only,
 /// and the drill runs in the server process, so it owns this small guard.
 struct DrillTemp(PathBuf);
@@ -589,6 +623,44 @@ mod tests {
     fn test_newest_file_returns_none_for_an_empty_directory() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(newest_file(tmp.path(), "db").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_run_offline_reads_the_database_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let database = data.join("homevault.db");
+        let pool = SqlitePool::connect(&format!("sqlite:{}?mode=rwc", database.display()))
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE restic_backup_jobs (\
+             id INTEGER PRIMARY KEY, status TEXT NOT NULL, started_at TEXT, \
+             finished_at TEXT, error_message TEXT)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO restic_backup_jobs (status, started_at, finished_at) \
+             VALUES ('success', ?1, ?1)",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let report = run_offline(tmp.path(), None).await.unwrap();
+        assert!(!report.ready, "no snapshots or archive exist yet");
+        assert!(
+            report.data_backup.ok && report.data_backup.verified,
+            "the offline drill must read the backup history it was given: {:?}",
+            report.data_backup
+        );
+        assert!(!report.database.ok);
+        assert!(!report.config.ok);
     }
 
     #[test]

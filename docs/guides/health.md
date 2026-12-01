@@ -180,6 +180,20 @@ Per-check contracts that are easy to regress (all fixed 2026-10-22):
   "no SMART data" — never reintroduce one. Results are cached 600 s
   (`DISK_SMART_CACHE`).
 
+## Local diagnostic bundle (FIAB-21, 2026-11-19)
+
+Settings → System → **Diagnostic bundle** downloads one JSON file with the
+version, the host/kernel/OS, the nine health checks, the supervised scheduler
+state, `lsblk`/`zpool`/`mdadm`/`df`, the redacted settings and the last 300
+`journalctl` lines for `homevault`. It is **local only**: nothing is uploaded,
+and the file is generated only when an administrator clicks the button.
+
+Credential-shaped keys are replaced with `[redacted]` recursively, and any
+journal line mentioning a password, token, secret, authorization header, CSRF
+value or private key is replaced by a marker. The command outputs are bounded
+(20 s each), so a missing tool or a wedged host degrades one section to `null`
+instead of hanging the download.
+
 ## Security Advisor (QW-10 / DSM-18)
 
 Health answers "is the machine running?". The Security / Firewall / Antivirus /

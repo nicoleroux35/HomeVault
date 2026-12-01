@@ -220,6 +220,20 @@ derived per file and matter for correctness:
   - none for `serve_dist_file` (`/manifest.json`, `/favicon.svg`, `/sw.js`) and
     none for `serve_spa` (`index.html`): a stale `index.html` or `sw.js` would
     strand an upgraded client on the previous release.
+  - **The service worker honours the same rule** (2026-11-22):
+    `frontend/public/sw.js` answers a navigation (`request.mode ===
+    'navigate'`, or an `Accept: text/html` request) **network-first**, and only
+    falls back to the cache when the network fails. It used to serve every
+    same-origin GET cache-first, so the cached document kept pinning an open
+    tab to the build that wrote it: after an upgrade the old shell asked for
+    content-hashed chunks the new binary no longer embeds, every app window
+    that was not already open failed with "this window could not be loaded",
+    and a reload returned the same cached shell. The cache names carry
+    `SW_VERSION` (`homevault-*-v2`), so `activate` drops every previous cache
+    and a client that hit this recovers instead of keeping the poisoned
+    entries. Guards: `handlers::spa::tests::the_service_worker_never_serves_the_document_cache_first`
+    and `…_cache_names_carry_a_version` read the shipped source, because no
+    browser test drives a worker's cache policy.
 
 **Pre-compressed variants.** `frontend/scripts/precompress-dist.mjs` (npm
 `postbuild`, so it runs after every `vite build`) writes a `.br` and a `.gz`
@@ -391,6 +405,45 @@ redirected **to the log file only** and whiptail draws on its own channel:
 
 `ask()` is the single prompt primitive: `--yes` and a missing terminal both take
 the documented default, so an unattended run never blocks.
+
+### Package probes — `pkg_installed` / `pkg_available` (2026-11-22)
+
+Both probes live **above** the `HV_LIB_ONLY` early return so
+`installer/tests/*.test.sh` can source and exercise them.
+
+- `pkg_installed` reads `dpkg-query -f='${db:Status-Status}'` and requires
+  exactly `installed`: a package left in the `config-files` state (removed,
+  configuration kept) answers positively to `dpkg -s` but is **not** usable, and
+  treating it as installed skipped the real install and shipped the feature
+  dead.
+- `pkg_available` reads the whole `apt-cache policy` and rejects a
+  `Candidate: (none)` line. It used to be `… | grep -q "Candidate: [^(]"`,
+  which is **false for every package** under the script's own
+  `set -euo pipefail`: `grep -q` exits on its first match, `apt-cache` dies of
+  SIGPIPE, and `pipefail` reports the pipeline as failed. Every alternate-name
+  decision then took its fallback branch on exactly the releases where that
+  fallback has been removed — `p7zip-full` instead of `7zip` (Debian 12+ /
+  Ubuntu 23.04+), `exfat-utils` instead of `exfatprogs` (Ubuntu 24.04), Docker
+  Compose skipping the distro's `docker-compose-v2` and adding Docker's
+  third-party repository every time, and `ensure_incus_repo` adding
+  bookworm-backports / Zabbly even when Incus was in the base repositories. The
+  same hazard applied to `sudo_is_classic` (`sudo -V | grep -qi 'sudo-rs'`),
+  where a SIGPIPE-read failure looks like "classic sudo" and skips the switch
+  that every sudoers grant depends on.
+
+The rule for anything added later: **never** `… | grep -q` under `pipefail`
+when the producer can write more than a line — capture into a variable and test
+it. `installer/tests/dependency-probes.test.sh` (CI: `installer.yml`) exercises
+both helpers under `set -euo pipefail` against real dpkg/apt and pins the shape
+of the alternate-name guards; `src/dependencies.rs` keeps the same assertion in
+`cargo test`, together with `test_every_dependency_package_is_in_install_sh`
+and `test_every_commanded_binary_has_an_install_source`.
+
+On any given host the outcome is one of three, per package: already installed,
+`apt-get install` from the configured repositories, or a **guarded fallback**
+skipped in favour of an available primary (7zip→p7zip-full,
+exfatprogs→exfat-utils, docker-compose-v2→docker-compose-plugin,
+base-repo incus→Zabbly/backports, virtiofsd only where packaged).
 
 Five steps, in order (`STEP_TOTAL` in the script):
 

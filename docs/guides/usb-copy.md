@@ -60,8 +60,10 @@ devices. Creating, editing, deleting a rule and starting a copy are
 1. Resolve the device's mount point; mount it through `udisksctl` when it is
    not already mounted.
 2. Copy `source_path` — a folder **or a single file** inside the device — into
-   `destination_path` (an absolute path on the appliance). A single file keeps
-   its own name under the destination folder.
+   `destination_path` (an absolute path on the appliance). A leading slash is
+   device-relative: `/DCIM` means `<mount>/DCIM`, and `/` means the device root,
+   never the host root. A single file keeps its own name under the destination
+   folder.
 3. When `verify_checksums` is on, read every copied file back and compare a
    **SHA-256** of source and destination (same size is not enough), collecting
    every mismatch into one error. A mismatch fails the copy; the caller never
@@ -121,7 +123,10 @@ night?" is answerable without reading the journal. One row per run, not per
 file: a photo import would otherwise flood the table.
 
 A profile matches a device on its **UUID**, not its `/dev/sdX` name, which
-changes between reboots.
+changes between reboots. Discovery walks the full `lsblk -J` tree (partitions
+are nested under `children`) and accepts the native JSON shapes: `rm` is a
+boolean and `size` is a number. `last_run` is exposed as an RFC3339 string;
+legacy `{secs_since_epoch,nanos_since_epoch}` profile documents still load.
 
 ## What the screen shows, and why
 
@@ -141,6 +146,20 @@ changes between reboots.
 | `tests/usb_copy_integration.rs` | device listing, the validation surface, legacy profile JSON loading with the FIAB-13/FIAB-26 defaults, snake_case literals for every strategy/conflict, retention bounds |
 | `tests/phase4_auth_integration.rs` | `401` without a session, `403` for a member on every mutation, admin never refused |
 | `frontend/src/routes/UsbCopy.svelte` | covered by `npm run check` |
+
+## Real USB acceptance (2026-11-25)
+
+The app was exercised against a real kernel USB mass-storage device created
+with `g_mass_storage` + `usbip-vudc` + `vhci-hcd`. The host saw `/dev/sdc1` with
+`RM=1`, `TRAN=usb`, a FAT32 UUID and an automatic mount — no `lsblk` shim or
+mocked endpoint was used.
+
+Verified through the real API and desktop screen: device discovery, `/DCIM`
+and `/` source resolution, SHA-256 verified incremental copy (including a
+second run copying zero files), photo import flattened to `YYYY/MM/`, mirror
+stale-file deletion without touching `.versions`, versioned recovery,
+conflict rename, RFC3339 last-run display, in-dialog validation errors and
+automatic unmount/power-off.
 
 ## Related
 

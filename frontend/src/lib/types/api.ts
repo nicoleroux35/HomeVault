@@ -114,6 +114,8 @@ export interface DbBackupStatus {
   backups: DbBackupEntry[];
   total_size_bytes: number;
   directory: string;
+  /** SQLite `PRAGMA synchronous`: `NORMAL` (default) or `FULL` (FIAB-23). */
+  synchronous: string;
 }
 
 /** One line of the non-destructive restore drill (P2-9). */

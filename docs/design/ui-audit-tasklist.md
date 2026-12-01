@@ -428,6 +428,21 @@ use stylelint + grep gates + Playwright instead.
   *Instruction:* "Add an automated accessibility
   test that runs axe-core via `@axe-core/playwright` against all 27 screens and
   fails the build on violations."
+  **Burn-down 2026-11-28:** cleared the `color-contrast` entries for `users`,
+  `metrics`, `quotas`, `shares` and `docker` by moving label text from
+  `--hv-primary` to `--hv-primary-700` on the 10% `--hv-primary-light` tint.
+  The tint composites to `#eaf1fa`, on which `--hv-primary` reads 4.23:1 —
+  below the 4.5:1 text bar — while `--hv-primary-700` reads 5.51:1. Because
+  that failure is a property of the token pair rather than of one screen, the
+  same swap was applied to every `bg-[--hv-primary-light] +
+  text-[--hv-primary]` pair (47 occurrences across 20 files: StatCard, Restic,
+  CloudSync, Chat, Storage, Explorer, VirtualMachines, Syncthing, Network,
+  Raid, Account, Users, VPN, Dashboard, Downloader, Settings, AppUsageBreakdown,
+  TransferTray, RescueEmailCard). Those five screens now hold an empty
+  baseline; the gate is green with the entries removed, so the fixes are
+  guarded, not frozen. `users` also carried a dead `.bg-[var(--hv-primary)]`
+  entry for a switch that only exists inside an unopened sheet, which axe never
+  scans — dropped with the rest.
 - [x] **D3 — Visual regression at 3 widths** (closes W15, guards W2/W3, covers
   V2). **Done 2026-11-11:** `tests/e2e/design/visual.spec.ts` +
   `playwright.visual.config.ts` screenshot the shell and all 31 app windows at

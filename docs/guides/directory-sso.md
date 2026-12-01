@@ -419,6 +419,41 @@ An outage is not a wrong password: keeping it out of the lockout ladder is what
 lets an admin retry as soon as the server is back, instead of waiting out a ban
 they did not earn.
 
+### Refusals are shown in the reader's language (2026-11-22)
+
+Both families of message are English on the wire — the API has no request-scoped
+locale — and the screen printed them verbatim in a French UI:
+
+- **Runtime outages** (`DirectoryError::Unavailable`/`Refused`,
+  `OidcError::*`): mapped in `frontend/src/lib/utils/serverMessages.ts`
+  (`directory.unavailable_login`, `directory.refused`,
+  `directory.idp_unavailable_login`, `oidc.err_refused`, …). The parenthesised
+  transport reason stays as `%detail%`: an `io::Error` is not prose.
+- **Settings refusals** (`directory::validate`, `oidc::validate`,
+  `saml::validate`, the metadata import): one rule per sentence, including the
+  ones that interpolate a label (`The %what% attribute '…'`). Those labels
+  (`login name`, `The callback URL`, `display-name`, …) are translated by the
+  same recursion, so `The identity provider sign-on URL must use https://`
+  becomes "L'URL de connexion du fournisseur d'identité doit utiliser https://"
+  and not a half-English sentence.
+
+The English sentence stays the API's `message` (it is what the audit log and the
+diagnostic bundle record); only the rendering changes.
+
+### A failed read never becomes a write (2026-11-22)
+
+The three forms (LDAP/AD, OIDC, SAML) are always rendered, including when their
+`GET` failed. Before this pass a failed read left them showing empty defaults
+with Save enabled, so one click replaced the stored provider configuration —
+host, base DN, issuer, certificates — with blanks.
+
+`routes/Directory.svelte` now keeps `loadFailed.{directory,oidc,saml}`. A
+provider whose read failed gets a `data-testid="directory-save-blocked"` warning
+naming the rule and its Save button is disabled (the other providers stay
+saveable: they loaded). The flag clears on the next successful read, so
+**Reload** is the way back. E2E `1.6` forces a `500` on `GET /api/directory`,
+asserts the banner, the blocked-hint and that the OIDC half is still saveable.
+
 ## Security notes
 
 - **Least privilege:** every route is `require_admin`; the routes sit behind the

@@ -138,7 +138,7 @@ pub async fn handle_list_access(
     let repo = ResourceShareRepository::new(state.db.pool());
     match repo.list_all(q.member.as_deref()).await {
         Ok(grants) => ResponseHelper::json_success(grants),
-        Err(e) => ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     }
 }
 
@@ -181,7 +181,9 @@ pub async fn handle_my_access(State(state): State<Arc<AppState>>, headers: Heade
         ] {
             match repo.list_for_member(&username, Some(kind)).await {
                 Ok(list) => *bucket = list,
-                Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+                Err(e) => {
+                    return ResponseHelper::json_internal_error(format!("Database error: {}", e))
+                }
             }
         }
 
@@ -192,7 +194,9 @@ pub async fn handle_my_access(State(state): State<Arc<AppState>>, headers: Heade
         for group in &groups {
             match repo.list_groups_all(Some(group)).await {
                 Ok(list) => inherited.extend(list),
-                Err(e) => return ResponseHelper::json_error(format!("Database error: {}", e)),
+                Err(e) => {
+                    return ResponseHelper::json_internal_error(format!("Database error: {}", e))
+                }
             }
         }
     }
@@ -314,7 +318,7 @@ pub async fn handle_list_group_access(
     let repo = ResourceShareRepository::new(state.db.pool());
     match repo.list_groups_all(q.group.as_deref()).await {
         Ok(grants) => ResponseHelper::json_success(grants),
-        Err(e) => ResponseHelper::json_error(format!("Database error: {}", e)),
+        Err(e) => ResponseHelper::json_internal_error(format!("Database error: {}", e)),
     }
 }
 

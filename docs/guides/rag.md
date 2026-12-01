@@ -45,7 +45,7 @@ context block to the system prompt. Falls back to plain prompt on embedding fail
 | Source | ID prefix | Content |
 |--------|-----------|---------|
 | App catalog | `catalog:<app_id>` | Manifest fields: name, description (4 langs), category, developer, website, port, GPU, arch |
-| Feature docs | `feature:<name>` | **80** feature docs — **one per guide in `docs/guides/`**, minus `design-system.md` and `development.md` (developer-only, deliberately excluded). The Explorer entry includes per-user file tags and tag-filtered global search; `snmp-agent` (the appliance's own agent) is separate from the SNMP client described under Settings; `email-oauth` is the Gmail/Microsoft 365 token flow under Notifications, and `remote-mounts` is the File Explorer's CIFS/NFS locations panel. `hardware-testing` documents the opt-in VM suite and the client-side SMB/NFS and WireGuard proofs. The ids are not always the guide's filename (`backup` ← `backup-restic.md`, `virtual-machines` ← `vm.md`, `setup` ← `setup-wizard.md`, `cloudsync` ← `cloud-sync.md`, `directory-sso` ← `directory-sso.md`, `disaster-recovery` ← `disaster-recovery.md`, `failure-injection` ← `failure-injection.md`, `hardware-testing` ← `hardware-testing.md`, `traffic-control`/`iscsi`/`scheduled-tasks`/`metrics`/`power`/`dhcp`/`fan-control`/`ups-server`/`guided-redundancy`/`iso-mount`/`sms`/`snmp-agent`/`file-tags`/`local-dns`/`reverse-proxy`/`upnp`/`web-push`/`content-index`/`email-oauth`/`remote-mounts` match their file names; `local-dns` is the appliance's own resolver, separate from the DHCP server it shares a daemon with). Full list, and the id → guide mapping that is asserted in both directions: `src/rag_indexers.rs::tests::FEATURE_GUIDES`. |
+| Feature docs | `feature:<name>` | **81** feature docs — **one per guide in `docs/guides/`**, minus `design-system.md` and `development.md` (developer-only, deliberately excluded). The Explorer entry includes per-user file tags and tag-filtered global search; `snmp-agent` (the appliance's own agent) is separate from the SNMP client described under Settings; `email-oauth` is the Gmail/Microsoft 365 token flow under Notifications, and `remote-mounts` is the File Explorer's CIFS/NFS locations panel. `hardware-testing` documents the opt-in VM suite and the client-side SMB/NFS and WireGuard proofs. The ids are not always the guide's filename (`backup` ← `backup-restic.md`, `virtual-machines` ← `vm.md`, `setup` ← `setup-wizard.md`, `cloudsync` ← `cloud-sync.md`, `directory-sso` ← `directory-sso.md`, `disaster-recovery` ← `disaster-recovery.md`, `failure-injection` ← `failure-injection.md`, `hardware-testing` ← `hardware-testing.md`, `traffic-control`/`iscsi`/`scheduled-tasks`/`metrics`/`power`/`dhcp`/`fan-control`/`ups-server`/`guided-redundancy`/`iso-mount`/`sms`/`snmp-agent`/`file-tags`/`local-dns`/`reverse-proxy`/`upnp`/`web-push`/`content-index`/`email-oauth`/`remote-mounts` match their file names; `local-dns` is the appliance's own resolver, separate from the DHCP server it shares a daemon with). Full list, and the id → guide mapping that is asserted in both directions: `src/rag_indexers.rs::tests::FEATURE_GUIDES`. |
 | i18n translations | `i18n:<lang>:<section>` | All TOML keys grouped by section, per language (en/fr/de/es), read from `i18n::embedded_translation_sources()` — the bundles compiled into the binary |
 
 ## Frontend
@@ -93,7 +93,38 @@ context block to the system prompt. Falls back to plain prompt on embedding fail
 - `chunk_text` splits on word boundaries at ~400 tokens with 80-token overlap.
 - `cosine_similarity` returns 0.0 for mismatched lengths or zero norms.
 - Embedding vectors are serialized as f32 little-endian BLOBs in SQLite.
-- `build_rag_context` caps output at 3000 chars to avoid prompt overflow.
+- `build_rag_context` caps output at 8000 chars, and each passage at 1400
+  chars, to avoid prompt overflow. The budget was 3000 until 2026-11-29, which
+  against an index whose chunks average ~2 400 characters delivered **one or
+  two** of the five retrieved passages to the model: the retrieval worked and
+  the prompt then threw it away. One entry per document, and the length check
+  is per entry (the old loop counted an entry it had not pushed, so it never
+  fell back to a shorter one). Truncation is on a character boundary and ends
+  with `…`, so multi-byte text is never split.
+- **Search ranks by documentation tier before cosine similarity**
+  (`source_tier` in `src/rag.rs`): `feature:` (how a screen works) beats
+  `catalog:` (an app card) which beats `i18n:` (raw translation keys), with
+  **one chunk per document** — `top_k` is the number of distinct documents the
+  model is handed. A score-only ranking is unusable across
+  languages: on a real host (2026-11-29) the French question *"Comment créer un
+  partage SMB dans HomeVault ?"* scored **0.71** for `i18n:fr:shares`, **0.53**
+  for `catalog:baikal`, and **0.46** for `feature:shares` — the guide that
+  actually describes the screen, because it is written in English. The model was
+  handed translation keys and invented a share form (an IP-address field,
+  chmod, a `proxy.ini`); the assistant answers from the guide now. Translation
+  keys remain searchable when no guide is relevant.
+- **Cross-language bridge** (`search_similar`): a non-English question embeds
+  near the `i18n:<lang>:<section>` dump of the screen it asks about and far
+  from the English guide, so the tier ordering alone returned five *unrelated*
+  guides (`feature:settings`, `feature:backup-target`…) and never
+  `feature:shares`. The section id **is** the guide id, so the guide named by
+  the best key dump is attached with that dump's score. Two deterministic rules
+  keep it honest: only the single best key is used, and only when the section
+  actually has a `feature:` guide — a "Restic" question leads the `restic`
+  section, which has no guide of its own, so `feature:backup` keeps its own
+  (correct) score instead of a wrong screen being forced in. Verified live:
+  "partage SMB" → `shares`, "ajouter un utilisateur" → `users` (French **and**
+  German), "sauvegarder avec Restic" → `backup`.
 - Index status uses upsert (`INSERT … ON CONFLICT`) — a fresh DB gets a baseline
   row on first index.
 - `index_all` is unit-tested (`test_index_all_populates_knowledge_base` in

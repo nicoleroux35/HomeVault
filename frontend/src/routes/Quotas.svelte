@@ -267,7 +267,7 @@
           onclick={() => (filter = f.id)}
           class={cn(
             'inline-flex items-center gap-2 h-9 px-4 border-none rounded-lg bg-transparent text-[var(--hv-shell-text-2)] text-c-base font-medium cursor-pointer transition-colors hover:bg-[var(--hv-shell-border-soft)]',
-            filter === f.id && 'bg-[var(--hv-primary-selected-bg)] text-[var(--hv-primary)] font-semibold',
+            filter === f.id && 'bg-[var(--hv-primary-selected-bg)] text-[var(--hv-primary-700)] font-semibold',
           )}
         >
           {$t(f.label)}
@@ -278,7 +278,7 @@
 
   <div class="hv-quotas-body flex flex-col gap-4 max-w-[1100px]">
     <p data-testid="quotas-count" class="m-0 text-c-label text-[var(--hv-shell-text)]">
-      {$t('users.list_count', { count: String(filtered.length) })} · {$t('users.sheet_quota')} ({limitedCount})
+      {$t('quotas.count', { subjects: String(filtered.length), limited: String(limitedCount) })}
     </p>
 
     {#if loading}

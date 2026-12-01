@@ -39,3 +39,5 @@ jobs:
         run: bash installer/tests/upgrade-rollback.test.sh
       - name: Classic sudo on sudo-rs hosts (Ubuntu 26.04)
         run: bash installer/tests/classic-sudo.test.sh
+      - name: Package probes (pkg_installed / pkg_available under pipefail)
+        run: bash installer/tests/dependency-probes.test.sh

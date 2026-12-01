@@ -33,7 +33,9 @@
     IconSettings, IconEye, IconEyeOff, IconChevronDown, IconDeviceDesktop, IconPackages,
     IconArchive, IconDownload,
   } from '$lib/icons/lucide';
+  import { onMount } from 'svelte';
   import { t, translate } from '$lib/stores/i18n';
+  import { localizeServerMessage } from '$lib/utils/serverMessages';
   import { onAppVisible } from '$lib/utils/autoRevalidate';
   import { activateOnEnterOrSpace } from '$lib/utils/activateOnEnterOrSpace';
   import WindowHeader from '$lib/components/desktop/WindowHeader.svelte';
@@ -92,9 +94,20 @@
         method, headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
-      return await res.json();
+      const data: Envelope<T> = await res.json();
+      // This screen keeps its own fetch (the Docker pattern); it must still
+      // translate the backend's English refusals like `api.ts` does, or an
+      // Incus/capability sentence lands verbatim in a French drawer (found
+      // 2026-11-21 with the running-VM memory refusal).
+      if (data && typeof data.message === 'string') {
+        data.message = localizeServerMessage(data.message);
+      }
+      return data;
     } catch (e) {
-      return { success: false, message: e instanceof Error ? e.message : 'Network error' };
+      return {
+        success: false,
+        message: translate('common.network_error'),
+      };
     }
   }
 
@@ -244,7 +257,14 @@
     }
   }
 
-  onAppVisible(load, { pollMs: 8000 });
+  // Load once on mount (onAppVisible only reacts to focus/visibility and its
+  // timer, so a bare call left the list blank until the first 8 s poll) and
+  // return the teardown: without it the poll kept querying /vm/* after the
+  // window closed.
+  onMount(() => {
+    load();
+    return onAppVisible(load, { pollMs: 8000 });
+  });
 
   $effect(() => {
     // Deep link: ?vm_screen=<name> (opened via the screen's "new tab"
@@ -287,7 +307,18 @@
     const res = await call('PUT', `/vm/${encodeURIComponent(name)}/${action}`);
     busyName = null;
     if (res.success) {
-      setBanner('ok', typeof res.data === 'string' ? res.data : translate('vm.action_ok'));
+      // The server answers English prose ("… was stopped."); the screen owns
+      // its copy, so it names the action in the reader's language. The one
+      // exception is a wait that has not finished: its operation id is the
+      // actionable part, so it is kept (and the sentence localised).
+      const raw = typeof res.data === 'string' ? res.data : '';
+      const operation = raw.match(/\/?1\.0\/operations\/[^\s)]+/)?.[0];
+      if (operation) {
+        setBanner('ok', translate('vm.still_working', { name, operation }));
+      } else {
+        const key = action === 'start' ? 'vm.started' : action === 'stop' ? 'vm.stopped_action' : 'vm.restarted';
+        setBanner('ok', translate(key, { name }));
+      }
     } else {
       setBanner('error', res.message || translate('vm.action_failed'));
     }
@@ -331,7 +362,7 @@
     const res = await call('PUT', `/vm/${encodeURIComponent(detail.name)}/config`, {
       cpu_cores: cpu, memory_mb: mem,
     });
-    if (res.success) setBanner('ok', typeof res.data === 'string' ? res.data : translate('vm.action_ok'));
+    if (res.success) setBanner('ok', translate('vm.action_ok'));
     else setBanner('error', res.message || translate('vm.action_failed'));
     await Promise.all([load(), refreshDetail()]);
   }
@@ -355,7 +386,7 @@
     busyName = detail.name;
     const res = await call('POST', `/vm/${encodeURIComponent(detail.name)}/snapshots/${encodeURIComponent(s.name)}/restore`);
     busyName = null;
-    if (res.success) setBanner('ok', typeof res.data === 'string' ? res.data : translate('vm.action_ok'));
+    if (res.success) setBanner('ok', translate('vm.snap_restored', { name: detail.name, snapshot: s.name }));
     else setBanner('error', res.message || translate('vm.action_failed'));
     await Promise.all([load(), refreshDetail()]);
   }
@@ -682,7 +713,7 @@
     <div data-testid="vm-list" class="flex flex-col gap-2.5">
       {#each creating as name (name)}
         <div data-testid="vm-card-creating" class={cn(vmCard, 'vm-card-creating cursor-default')}>
-          <span class="grid place-items-center w-8 h-8 rounded-[9px] flex-none bg-[var(--hv-shell-border-soft)] text-[var(--hv-shell-text-2)]"><IconLoader2 class="vm-spin" size={20} strokeWidth={1.8} /></span>
+          <span class="grid place-items-center w-8 h-8 rounded-badge flex-none bg-[var(--hv-shell-border-soft)] text-[var(--hv-shell-text-2)]"><IconLoader2 class="vm-spin" size={20} strokeWidth={1.8} /></span>
           <div class="flex-1 min-w-0">
             <div data-testid="vm-card-name" class={vmCardName}>{name}</div>
             <div class="text-xs text-[var(--hv-shell-text-2)]">{$t('vm.creating_sub')}</div>
@@ -693,7 +724,7 @@
 
       {#each machines as m (m.name)}
         <div data-testid="vm-card" class={vmCard} onclick={() => openDetail(m.name)} role="button" tabindex="0" onkeydown={(e) => activateOnEnterOrSpace(e, () => openDetail(m.name))}>
-          <span class={cn('grid place-items-center w-8 h-8 rounded-[9px] flex-none', m.running ? 'bg-[var(--hv-success-bg)] text-[var(--hv-success)]' : m.status === 'error' ? 'bg-[var(--hv-error-bg)] text-[var(--hv-error)]' : 'bg-[var(--hv-shell-border-soft)] text-[var(--hv-shell-text-2)]')}>
+          <span class={cn('grid place-items-center w-8 h-8 rounded-badge flex-none', m.running ? 'bg-[var(--hv-success-bg)] text-[var(--hv-success)]' : m.status === 'error' ? 'bg-[var(--hv-error-bg)] text-[var(--hv-error)]' : 'bg-[var(--hv-shell-border-soft)] text-[var(--hv-shell-text-2)]')}>
             {#if m.kind === 'container'}<IconBox size={20} strokeWidth={1.8} />{:else}<IconServer size={20} strokeWidth={1.8} />{/if}
           </span>
           <div class="flex-1 min-w-0">
@@ -757,7 +788,7 @@
     {:else}
       <div class="flex-1 min-h-0 overflow-y-auto p-4">
         <div class="flex items-center gap-3 mb-3">
-          <span class={cn('grid place-items-center w-8 h-8 rounded-[9px] flex-none', detail.running ? 'bg-[var(--hv-success-bg)] text-[var(--hv-success)]' : detail.status === 'error' ? 'bg-[var(--hv-error-bg)] text-[var(--hv-error)]' : 'bg-[var(--hv-shell-border-soft)] text-[var(--hv-shell-text-2)]')}>
+          <span class={cn('grid place-items-center w-8 h-8 rounded-badge flex-none', detail.running ? 'bg-[var(--hv-success-bg)] text-[var(--hv-success)]' : detail.status === 'error' ? 'bg-[var(--hv-error-bg)] text-[var(--hv-error)]' : 'bg-[var(--hv-shell-border-soft)] text-[var(--hv-shell-text-2)]')}>
             {#if detail.kind === 'container'}<IconBox size={20} strokeWidth={1.8} />{:else}<IconServer size={20} strokeWidth={1.8} />{/if}
           </span>
           <div>
@@ -872,7 +903,7 @@
             {#each osOptions as o (o.id)}
               {@const bk = `vm.os_${o.id.replace(/[.\-]/g, '_')}`}
               <button type="button" data-testid="vm-os" class:sel={wOs === o.id} class={cn('flex flex-col items-start gap-0.5 p-3 rounded-lg border border-[var(--hv-shell-border)] bg-[var(--hv-shell-card)] text-left cursor-pointer', wOs === o.id && 'border-[var(--hv-primary)] bg-[var(--hv-primary-light)]')} onclick={() => pickOs(o.id)}>
-                <span class="vm-os-label text-c-base font-semibold text-[var(--hv-shell-text-strong)]">{o.label}{#if o.recommended}<span data-testid="vm-os-reco" class="ml-1 px-1.5 py-0.5 rounded bg-[var(--hv-success-bg)] text-[var(--hv-success)] text-micro font-bold uppercase">{$t('vm.w_recommended')}</span>{/if}{#if o.iso_only}<span data-testid="vm-os-iso" class="ml-1 px-1.5 py-0.5 rounded bg-[var(--hv-primary-light)] text-[var(--hv-primary)] text-micro font-bold uppercase">{$t('vm.w_iso_badge')}</span>{/if}</span>
+                <span class="vm-os-label text-c-base font-semibold text-[var(--hv-shell-text-strong)]">{o.label}{#if o.recommended}<span data-testid="vm-os-reco" class="ml-1 px-1.5 py-0.5 rounded bg-[var(--hv-success-bg)] text-[var(--hv-success)] text-micro font-bold uppercase">{$t('vm.w_recommended')}</span>{/if}{#if o.iso_only}<span data-testid="vm-os-iso" class="ml-1 px-1.5 py-0.5 rounded bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)] text-micro font-bold uppercase">{$t('vm.w_iso_badge')}</span>{/if}</span>
                 <span class="vm-os-blurb text-c-xs text-[var(--hv-shell-text-2)]">{ $t(bk) === bk ? o.blurb : $t(bk)}</span>
               </button>
             {/each}
@@ -882,8 +913,8 @@
         <fieldset class="vm-field border-0 p-0 m-0">
           <legend class="mb-1.5 text-xs font-semibold text-[var(--hv-shell-text-strong)]">{$t('vm.w_iso_os')}</legend>
           <div data-testid="vm-kind-toggle" class="flex gap-1.5 p-1.5 rounded-xl bg-[var(--hv-shell-border-soft)]">
-            <button type="button" class:sel={wIsoOs === 'linux'} class={cn(vmKindToggleBtn, wIsoOs === 'linux' && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]')} onclick={() => setIsoOs('linux')}>{$t('vm.iso_linux')}</button>
-            <button type="button" class:sel={wIsoOs === 'windows'} class={cn(vmKindToggleBtn, wIsoOs === 'windows' && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]')} onclick={() => setIsoOs('windows')}>{$t('vm.iso_windows')}</button>
+            <button type="button" class:sel={wIsoOs === 'linux'} class={cn(vmKindToggleBtn, wIsoOs === 'linux' && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]')} onclick={() => setIsoOs('linux')}>{$t('vm.iso_linux')}</button>
+            <button type="button" class:sel={wIsoOs === 'windows'} class={cn(vmKindToggleBtn, wIsoOs === 'windows' && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]')} onclick={() => setIsoOs('windows')}>{$t('vm.iso_windows')}</button>
           </div>
           <span class={vmFieldHint}>{wIsoOs === 'windows' ? $t('vm.iso_windows_hint') : $t('vm.iso_linux_hint')}</span>
         </fieldset>
@@ -987,8 +1018,8 @@
             <fieldset class="vm-field border-0 p-0 m-0">
               <legend class="mb-1.5 text-xs font-semibold text-[var(--hv-shell-text-strong)]">{$t('vm.w_kind')}</legend>
               <div data-testid="vm-kind-toggle" class="flex gap-1.5 p-1.5 rounded-lg bg-[var(--hv-shell-glass)]">
-                <button type="button" class:sel={wKind === 'vm'} class={cn(vmKindToggleBtn, wKind === 'vm' && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]')} onclick={() => { wKind = 'vm'; if (selectedOs && !selectedOs.kinds.includes('vm')) pickOs(osForKind[0]?.id ?? wOs); }}>{$t('vm.kind_vm')}</button>
-                <button type="button" class:sel={wKind === 'container'} class={cn(vmKindToggleBtn, wKind === 'container' && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary)]')} onclick={() => { wKind = 'container'; if (selectedOs && !selectedOs.kinds.includes('container')) pickOs(osForKind[0]?.id ?? wOs); }}>{$t('vm.kind_container')}</button>
+                <button type="button" class:sel={wKind === 'vm'} class={cn(vmKindToggleBtn, wKind === 'vm' && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]')} onclick={() => { wKind = 'vm'; if (selectedOs && !selectedOs.kinds.includes('vm')) pickOs(osForKind[0]?.id ?? wOs); }}>{$t('vm.kind_vm')}</button>
+                <button type="button" class:sel={wKind === 'container'} class={cn(vmKindToggleBtn, wKind === 'container' && 'bg-[var(--hv-primary-light)] text-[var(--hv-primary-700)]')} onclick={() => { wKind = 'container'; if (selectedOs && !selectedOs.kinds.includes('container')) pickOs(osForKind[0]?.id ?? wOs); }}>{$t('vm.kind_container')}</button>
               </div>
               <span class={vmFieldHint}>{$t('vm.w_kind_hint')}</span>
             </fieldset>
@@ -1017,7 +1048,7 @@
 {#if snapOpen}
   <Modal open={snapOpen} title={$t('vm.snap_new')} size="md" onclose={() => snapOpen = false}>
     {#snippet children()}
-      <label class={vmField}><span class={vmFieldLabel}>{$t('vm.snap_name')}</span><input type="text" class={textInput} bind:value={snapName} placeholder="avant-mise-a-jour" autocapitalize="off" spellcheck="false" /><span class={vmFieldHint}>{$t('vm.snap_name_hint')}</span></label>
+      <label class={vmField}><span class={vmFieldLabel}>{$t('vm.snap_name')}</span><input type="text" class={textInput} bind:value={snapName} placeholder={$t('vm.snap_name_placeholder')} autocapitalize="off" spellcheck="false" /><span class={vmFieldHint}>{$t('vm.snap_name_hint')}</span></label>
     {/snippet}
     {#snippet footer()}
       <div class="flex gap-2.5 justify-end">
@@ -1113,7 +1144,7 @@
       <p class="m-0 text-c-label text-[var(--hv-shell-text-2)]">{$t('vm.exports_hint')}</p>
 
       {#if incusOk === false}
-        <p class="m-0 px-3 py-2 rounded-lg bg-[var(--hv-warning-bg,#fff8e1)] text-[var(--hv-warning)] text-c-xs font-semibold" data-testid="vm-export-unavailable">
+        <p class="m-0 px-3 py-2 rounded-lg bg-[var(--hv-warning-bg)] text-[var(--hv-warning)] text-c-xs font-semibold" data-testid="vm-export-unavailable">
           {$t('vm.unavailable_desc')}
         </p>
       {/if}

@@ -922,9 +922,14 @@ pub async fn handle_iscsi_backstore_delete(
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
         if let Err(e) = ok {
-            return ResponseHelper::json_error(format!(
-                "The backstore could not be removed from the host: {e}"
-            ));
+            // A metadata-only backstore has no configfs object yet. targetcli
+            // answers "No storage object named …"; that is already the desired
+            // state, not a reason to keep an undeletable SQLite row.
+            if !iscsi::is_missing_targetcli_object(&e) {
+                return ResponseHelper::json_error(format!(
+                    "The backstore could not be removed from the host: {e}"
+                ));
+            }
         }
     }
 
