@@ -51,7 +51,7 @@
     "jsdom": "^31.0.0",
     "lightningcss": "^1.29.3",
     "postcss": "^8.5.29",
-    "shadcn-svelte": "^1.8.0",
+    "shadcn-svelte": "^1.8.2",
     "svelte": "^5.57.3",
     "svelte-check": "^4.4.8",
     "tailwindcss": "^4.3.1",
