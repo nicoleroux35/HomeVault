@@ -81,7 +81,7 @@ url = "2"
 async-stream = "0.3"
 # Avatar generation (offline - all generation is local PRNG, no API calls)
 dicebear-core = "10.7.0"
-dicebear-styles = { version = "10.6.0", features = ["miniavs"] }
+dicebear-styles = { version = "11.1.0", features = ["miniavs"] }
 # Native PTY for the web terminal
 portable-pty = "0.9"
 bytes = "1"
