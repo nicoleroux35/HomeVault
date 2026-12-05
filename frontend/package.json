@@ -35,7 +35,7 @@
     "lint:ui": "node scripts/lint-i18n.mjs && node scripts/lint-tokens.mjs"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^7.1.2",
+    "@sveltejs/vite-plugin-svelte": "^7.3.2",
     "@tailwindcss/postcss": "^4.3.1",
     "@testing-library/jest-dom": "^7.0.1",
     "@testing-library/svelte": "^5.4.2",
