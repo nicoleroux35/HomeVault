@@ -973,9 +973,9 @@ checksum = "b1d6fec82b9247276a9074f50088eab63fddf4017d380ccd25733a0058c530a6"
 
 [[package]]
 name = "dicebear-styles"
-version = "10.6.0"
+version = "11.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db4dc8a6f047810b9e9160b236753550d71cb1560413b1ef14777db2254d1c79"
+checksum = "df499ace3320b69ae6f7b68e351a8032409f5f20e405d2c4bffe67bbb0e3d65f"
 
 [[package]]
 name = "digest"
